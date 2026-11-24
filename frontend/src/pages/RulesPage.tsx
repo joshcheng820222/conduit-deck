@@ -1,0 +1,933 @@
+import { useMemo, useState } from 'react';
+import {
+  ArrowRight,
+  HelpCircle,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Route,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import { api } from '../api/client';
+import type {
+  ForwardRule,
+  HealthLevel,
+  NodeView,
+  RuleDiagHop,
+  RuleDiagResponse,
+  RuleGroup,
+  RuleLatencyReport,
+  RuleMode,
+} from '../api/types';
+import {
+  formatBytes,
+  formatNodeHealthMetrics,
+  lbLabel,
+  protocolLabel,
+  RULE_GROUP_OPTIONS,
+  ruleGroupLabel,
+  worstHealthLevel,
+} from '../utils/format';
+import {
+  Badge,
+  ConfirmDialog,
+  EmptyState,
+  HealthIndicator,
+  TableSkeleton,
+} from '../components/ui';
+
+interface RulesPageProps {
+  rules: ForwardRule[];
+  nodes: NodeView[];
+  ruleLatencies?: RuleLatencyReport[];
+  loading: boolean;
+  onCreate: () => void;
+  onEdit: (rule: ForwardRule) => void;
+  onChanged: () => void;
+  onNotify: (tone: 'ok' | 'err', text: string) => void;
+}
+
+function renderLatencyCell(lat: RuleLatencyReport | undefined) {
+  if (!lat) {
+    return (
+      <div>
+        <div className="text-[var(--text-muted)]">等待上报</div>
+        <div className="text-[11px] text-[var(--text-muted)]">10s × 60 均值</div>
+      </div>
+    );
+  }
+  if (lat.avg_ms === null) {
+    return (
+      <div>
+        <div style={{ color: 'var(--err)' }} className="font-medium">
+          探测超时
+        </div>
+        <div className="text-[11px] text-[var(--text-muted)]">
+          丢包 {lat.loss_pct.toFixed(0)}% ({lat.samples}/60)
+        </div>
+      </div>
+    );
+  }
+  const toneColor =
+    lat.avg_ms <= 50 ? 'var(--ok)' : lat.avg_ms <= 150 ? 'var(--warn)' : 'var(--err)';
+  const currentLabel = lat.last_ms !== null ? `${lat.last_ms.toFixed(1)}ms` : '超时';
+  return (
+    <div>
+      <div style={{ color: toneColor }} className="font-medium">
+        {lat.avg_ms.toFixed(1)} ms
+      </div>
+      <div className="text-[11px] text-[var(--text-muted)]">
+        当前 {currentLabel} · {lat.samples}/60
+        {lat.loss_pct > 0 ? ` · 丢包 ${lat.loss_pct.toFixed(0)}%` : ''}
+      </div>
+    </div>
+  );
+}
+
+function renderRuleHealthCell(
+  rule: ForwardRule,
+  entry: NodeView | undefined,
+  exit: NodeView | undefined,
+  egress: NodeView | undefined,
+  lat: RuleLatencyReport | undefined,
+) {
+  const pathOnline =
+    rule.enabled &&
+    Boolean(entry?.online) &&
+    (rule.mode !== 'ix_chain' || Boolean(exit?.online)) &&
+    (!rule.egress_node_id || Boolean(egress?.online));
+  if (!pathOnline) {
+    return <span className="text-[var(--text-muted)]">—</span>;
+  }
+
+  const entryHealth = entry?.security_health ?? null;
+  const exitHealth = rule.mode === 'ix_chain' ? (exit?.security_health ?? null) : null;
+  const egressHealth = rule.egress_node_id ? (egress?.security_health ?? null) : null;
+
+  let latLevel: HealthLevel | null = null;
+  let latLine: string | null = null;
+  if (lat && lat.samples > 0) {
+    if (lat.avg_ms === null) {
+      latLevel = 'crit';
+      latLine = `端内探测全部超时 (丢包 ${lat.loss_pct.toFixed(0)}%)`;
+    } else if (lat.loss_pct >= 15) {
+      latLevel = 'crit';
+      latLine = `端内严重丢包 (${lat.loss_pct.toFixed(0)}%)`;
+    } else if (
+      lat.avg_ms >= 5 &&
+      lat.last_ms !== null &&
+      lat.last_ms > lat.avg_ms * 2.5 &&
+      lat.last_ms - lat.avg_ms > 35
+    ) {
+      latLevel = 'crit';
+      latLine = `端内延迟骤增 (当前 ${lat.last_ms.toFixed(1)}ms vs 均值 ${lat.avg_ms.toFixed(1)}ms)`;
+    } else if (lat.loss_pct >= 2) {
+      latLevel = 'warn';
+      latLine = `端内出现丢包 (${lat.loss_pct.toFixed(0)}%)`;
+    } else if (
+      lat.avg_ms >= 5 &&
+      lat.last_ms !== null &&
+      lat.last_ms > lat.avg_ms * 1.6 &&
+      lat.last_ms - lat.avg_ms > 18
+    ) {
+      latLevel = 'warn';
+      latLine = `端内延迟偏高 (当前 ${lat.last_ms.toFixed(1)}ms vs 均值 ${lat.avg_ms.toFixed(1)}ms)`;
+    } else {
+      latLevel = 'ok';
+      const cur = lat.last_ms !== null ? `${lat.last_ms.toFixed(1)}ms` : '—';
+      latLine = `端内延迟正常: 当前 ${cur} / 均值 ${lat.avg_ms.toFixed(1)}ms`;
+    }
+  }
+
+  if (rule.egress_node_id) {
+    if (!egressHealth && latLevel === null) {
+      return (
+        <HealthIndicator
+          state="pending"
+          labelOverride="待测"
+          tooltip="等待出口节点内核遥测与端内延迟采样上报"
+        />
+      );
+    }
+    const lines: string[] = [];
+    if (egressHealth) {
+      lines.push(
+        ...formatNodeHealthMetrics(egressHealth, `出口 ${egress?.name ?? ''}`.trim()),
+      );
+    }
+    if (latLine) {
+      lines.push(latLine);
+    }
+    if (exitHealth && exitHealth.level !== 'ok') {
+      const s = exitHealth.reasons.length > 0 ? exitHealth.reasons.join('；') : '异常';
+      lines.push(
+        `参考·IX 出口 ${exit?.name ?? ''} 当前${exitHealth.level === 'crit' ? '异常' : '警戒'}: ${s}`,
+      );
+    }
+    if (entryHealth && entryHealth.level !== 'ok') {
+      const s = entryHealth.reasons.length > 0 ? entryHealth.reasons.join('；') : '异常';
+      lines.push(
+        `参考·入口 ${entry?.name ?? ''} 当前${entryHealth.level === 'crit' ? '异常' : '警戒'}: ${s}`,
+      );
+    }
+    const combinedLevel = worstHealthLevel(egressHealth?.level, latLevel);
+    return <HealthIndicator state={combinedLevel} tooltip={lines.join('\n')} />;
+  }
+
+  if (rule.mode === 'ix_chain') {
+    if (!exitHealth && latLevel === null) {
+      return (
+        <HealthIndicator
+          state="pending"
+          labelOverride="待测"
+          tooltip="等待 IX 出口节点内核遥测与端内延迟采样上报"
+        />
+      );
+    }
+    const lines: string[] = [];
+    if (exitHealth) {
+      lines.push(...formatNodeHealthMetrics(exitHealth, `IX 出口 ${exit?.name ?? ''}`.trim()));
+    }
+    if (latLine) {
+      lines.push(latLine);
+    }
+    if (entryHealth && entryHealth.level !== 'ok') {
+      const entrySummary =
+        entryHealth.reasons.length > 0 ? entryHealth.reasons.join('；') : '异常';
+      lines.push(
+        `参考·入口 ${entry?.name ?? ''} 当前${entryHealth.level === 'crit' ? '异常' : '警戒'}: ${entrySummary}`,
+      );
+    }
+    const combinedLevel = worstHealthLevel(exitHealth?.level, latLevel);
+    return <HealthIndicator state={combinedLevel} tooltip={lines.join('\n')} />;
+  }
+
+  if (!entryHealth && latLevel === null) {
+    return (
+      <HealthIndicator
+        state="pending"
+        labelOverride="待测"
+        tooltip="等待节点内核安全遥测与端内延迟采样上报"
+      />
+    );
+  }
+
+  const lines: string[] = [];
+  if (entryHealth) {
+    lines.push(...formatNodeHealthMetrics(entryHealth, entry?.name?.trim()));
+  }
+  if (latLine) {
+    lines.push(latLine);
+  }
+
+  const combinedLevel = worstHealthLevel(entryHealth?.level, latLevel);
+  return <HealthIndicator state={combinedLevel} tooltip={lines.join('\n')} />;
+}
+
+function DiagHopCard({ hop }: { hop: RuleDiagHop }) {
+  const okCount = hop.results.filter((r) => r.ok).length;
+  const totalCount = hop.results.length;
+  const titleText =
+    hop.hop_index > 0 ? `${hop.node_name} (hop=${hop.hop_index})` : hop.node_name;
+
+  return (
+    <div
+      style={{
+        borderColor: 'var(--border)',
+        backgroundColor: 'var(--bg-surface)',
+      }}
+      className="overflow-hidden rounded-lg border"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <span
+            className="h-2 w-2 shrink-0 rounded-full"
+            style={{
+              backgroundColor: hop.ok ? 'var(--ok)' : 'var(--err)',
+            }}
+          />
+          <span className="font-semibold text-[13.5px] text-[var(--text-primary)]">
+            {titleText}
+          </span>
+          {hop.node_region && (
+            <span className="text-[11.5px] text-[var(--text-muted)]">
+              [{hop.node_region}]
+            </span>
+          )}
+        </div>
+        <Badge tone="accent" className="font-mono text-[11px]">
+          NODE: {hop.node_id}
+        </Badge>
+      </div>
+
+      <div className="px-4 pb-3.5">
+        <div
+          style={{ borderColor: 'var(--border)' }}
+          className="overflow-hidden rounded-md border text-[12.5px]"
+        >
+          <table className="w-full border-collapse text-left">
+            <thead>
+              <tr
+                style={{
+                  borderColor: 'var(--border)',
+                  backgroundColor: 'var(--bg-muted)',
+                }}
+                className="border-b text-[12px] font-medium text-[var(--text-secondary)]"
+              >
+                <th className="w-16 px-3 py-1.5">名称</th>
+                <th className="px-3 py-1.5">诊断结果详情</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td className="px-3 py-2.5 align-top font-mono text-[var(--text-secondary)]">
+                  0
+                </td>
+                <td className="px-3 py-2.5 align-top font-mono text-[12px] leading-relaxed">
+                  {hop.error ? (
+                    <div style={{ color: 'var(--err)' }}>{hop.error}</div>
+                  ) : totalCount === 0 ? (
+                    <div className="text-[var(--text-muted)]">无检测目标</div>
+                  ) : (
+                    <div className="space-y-0.5">
+                      <div className="text-[var(--text-secondary)]">
+                        目标地址数: {okCount}/{totalCount}
+                      </div>
+                      {hop.results.map((item, idx) => (
+                        <div
+                          key={`${item.target}-${idx}`}
+                          style={{
+                            color: item.ok ? 'var(--text-primary)' : 'var(--err)',
+                          }}
+                        >
+                          {item.ok
+                            ? `[${idx}] 用时 ${item.latency_ms ?? 0} ms 地址: ${item.target}`
+                            : `[${idx}] 失败 地址: ${item.target} (${item.error || '连接失败'})`}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function RulesPage({
+  rules,
+  nodes,
+  ruleLatencies = [],
+  loading,
+  onCreate,
+  onEdit,
+  onChanged,
+  onNotify,
+}: RulesPageProps) {
+  const [query, setQuery] = useState('');
+  const [modeFilter, setModeFilter] = useState<'all' | RuleMode>('all');
+  const [groupFilter, setGroupFilter] = useState<'all' | RuleGroup>('all');
+  const [deleting, setDeleting] = useState<ForwardRule | null>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
+  const [diagRule, setDiagRule] = useState<ForwardRule | null>(null);
+  const [diagBusy, setDiagBusy] = useState(false);
+  const [diagResult, setDiagResult] = useState<RuleDiagResponse | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
+
+  const runDiagnose = async (rule: ForwardRule) => {
+    setDiagRule(rule);
+    setDiagBusy(true);
+    setDiagResult(null);
+    setDiagError(null);
+    try {
+      const res = await api.diagnoseRule(rule.id);
+      setDiagResult(res);
+    } catch (err) {
+      setDiagError(err instanceof Error ? err.message : '诊断请求失败');
+    } finally {
+      setDiagBusy(false);
+    }
+  };
+
+  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const latencyMap = useMemo(
+    () => new Map(ruleLatencies.map((l) => [l.rule_id, l])),
+    [ruleLatencies],
+  );
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return rules.filter((r) => {
+      if (modeFilter !== 'all' && r.mode !== modeFilter) return false;
+      const g = r.rule_group || 'other';
+      if (groupFilter !== 'all' && g !== groupFilter) return false;
+      if (!q) return true;
+      const entryName = nodeMap.get(r.entry_node_id)?.name ?? '';
+      const exitName = r.exit_node_id ? (nodeMap.get(r.exit_node_id)?.name ?? '') : '';
+      const egressName = r.egress_node_id
+        ? (nodeMap.get(r.egress_node_id)?.name ?? '')
+        : '';
+      const targetsStr = r.targets.map((t) => `${t.host}:${t.port}`).join(' ');
+      return (
+        r.name.toLowerCase().includes(q) ||
+        ruleGroupLabel(g).toLowerCase().includes(q) ||
+        entryName.toLowerCase().includes(q) ||
+        exitName.toLowerCase().includes(q) ||
+        egressName.toLowerCase().includes(q) ||
+        String(r.listen_port).includes(q) ||
+        targetsStr.toLowerCase().includes(q)
+      );
+    });
+  }, [rules, modeFilter, groupFilter, query, nodeMap]);
+
+  const handleToggle = async (rule: ForwardRule) => {
+    setBusyId(rule.id);
+    try {
+      await api.toggleRule(rule.id);
+      onNotify('ok', rule.enabled ? `已暂停 ${rule.name}` : `已启用 ${rule.name}`);
+      onChanged();
+    } catch (err) {
+      onNotify('err', err instanceof Error ? err.message : '切换失败');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!deleting) return;
+    setBusyId(deleting.id);
+    try {
+      await api.deleteRule(deleting.id);
+      onNotify('ok', `已删除规则 ${deleting.name}`);
+      setDeleting(null);
+      onChanged();
+    } catch (err) {
+      onNotify('err', err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
+            专线规则
+          </h1>
+          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
+            一屏编排入口前置、IX 中继端口、逐规则出站源 IP 绑定与多目标故障转移
+          </p>
+        </div>
+        <button
+          type="button"
+          className="rd-btn-primary"
+          onClick={onCreate}
+          disabled={nodes.length === 0}
+        >
+          <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+          新建规则
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
+          className="inline-flex rounded-md border p-0.5"
+        >
+          {(
+            [
+              { key: 'all', label: `全部 (${rules.length})` },
+              {
+                key: 'ix_chain',
+                label: `IX 专线 (${rules.filter((r) => r.mode === 'ix_chain').length})`,
+              },
+              {
+                key: 'direct',
+                label: `单跳直连 (${rules.filter((r) => r.mode === 'direct').length})`,
+              },
+            ] as const
+          ).map((tab) => {
+            const active = modeFilter === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setModeFilter(tab.key)}
+                style={{
+                  backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
+                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                }}
+                className="rounded px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="relative w-full sm:w-64">
+          <Search
+            className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
+            strokeWidth={1.75}
+          />
+          <input
+            className="rd-input pl-8 h-8 text-[12.5px]"
+            placeholder="搜索规则 / 分组 / 节点 / 端口..."
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+      </div>
+
+      {/* Group filter pills */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setGroupFilter('all')}
+          style={{
+            backgroundColor: groupFilter === 'all' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+            borderColor: groupFilter === 'all' ? 'var(--accent)' : 'var(--border)',
+            color: groupFilter === 'all' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
+          }}
+          className="rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+        >
+          全部分组 ({rules.length})
+        </button>
+        {RULE_GROUP_OPTIONS.map((opt) => {
+          const cnt = rules.filter((r) => (r.rule_group || 'other') === opt.value).length;
+          const active = groupFilter === opt.value;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => setGroupFilter(opt.value)}
+              style={{
+                backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                borderColor: active ? 'var(--accent)' : 'var(--border)',
+                color: active ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
+              }}
+              className="rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+            >
+              {opt.label} ({cnt})
+            </button>
+          );
+        })}
+      </div>
+
+      {loading && rules.length === 0 ? (
+        <TableSkeleton rows={5} cols={8} />
+      ) : filtered.length === 0 ? (
+        <EmptyState
+          icon={<Route className="h-5 w-5" strokeWidth={1.75} />}
+          title={rules.length === 0 ? '还没有配置任何转发规则' : '没有匹配的规则'}
+          description={
+            nodes.length === 0
+              ? '请先前往节点管理添加入口与 IX 出口节点。'
+              : rules.length === 0
+                ? '点击右上角“新建规则”，支持单跳直连或前置 → IX 双跳专线自动下发。'
+                : '试试清空搜索关键字或切换拓扑筛选。'
+          }
+          action={
+            rules.length === 0 && nodes.length > 0 ? (
+              <button type="button" className="rd-btn-primary" onClick={onCreate}>
+                <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+                新建规则
+              </button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="rd-surface overflow-x-auto">
+          <table className="w-full border-collapse text-left">
+            <thead>
+              <tr
+                style={{ borderColor: 'var(--border)' }}
+                className="border-b text-[12px] font-medium text-[var(--text-secondary)]"
+              >
+                <th className="px-4 py-2.5 whitespace-nowrap">规则</th>
+                <th className="px-4 py-2.5 whitespace-nowrap">协议与策略</th>
+                <th className="px-4 py-2.5 whitespace-nowrap">链路编排（入口 → IX 出口 → 目标）</th>
+                <th
+                  className="px-4 py-2.5 text-right whitespace-nowrap"
+                  title="由规则入口节点每 10 秒 TCP 探测真实下一跳（IX 出口或直连目标）一次，取最近 60 次平均延迟"
+                >
+                  端内延迟
+                </th>
+                <th
+                  className="px-4 py-2.5 text-center whitespace-nowrap"
+                  title="综合出口/入口节点内核安全遥测（DDoS、SYN 半连接、丢包、SSH 扫段）与端内延迟波动"
+                >
+                  出口健康度
+                </th>
+                <th className="px-4 py-2.5 text-right whitespace-nowrap">流量 (↑ / ↓)</th>
+                <th className="px-4 py-2.5 text-center whitespace-nowrap">启用</th>
+                <th className="px-4 py-2.5 text-right whitespace-nowrap">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border)] text-[13px]">
+              {filtered.map((rule) => {
+                const entry = nodeMap.get(rule.entry_node_id);
+                const exit = rule.exit_node_id ? nodeMap.get(rule.exit_node_id) : undefined;
+                const egress = rule.egress_node_id
+                  ? nodeMap.get(rule.egress_node_id)
+                  : undefined;
+                const enabledTargets = rule.targets.filter((t) => t.enabled);
+
+                return (
+                  <tr
+                    key={rule.id}
+                    className={`hover:bg-[var(--bg-muted)]/60 ${
+                      !rule.enabled ? 'opacity-65' : ''
+                    }`}
+                  >
+                    <td className="px-4 py-3 align-top">
+                      <div className="font-medium text-[var(--text-primary)]">
+                        {rule.name}
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                        <Badge tone={rule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
+                          {rule.mode === 'ix_chain'
+                            ? rule.egress_node_id
+                              ? 'IX + 出口三跳'
+                              : 'IX 专线'
+                            : rule.egress_node_id
+                              ? '通用 + 出口'
+                              : '直连'}
+                        </Badge>
+                        <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
+                        {rule.remark && (
+                          <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[160px]">
+                            {rule.remark}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3 align-top">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <Badge tone="neutral">{protocolLabel(rule.protocol)}</Badge>
+                        <Badge tone="neutral">{lbLabel(rule.load_balance_strategy)}</Badge>
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {rule.ix_proxy_protocol && (
+                          <Badge tone="ok">内网 PP v2</Badge>
+                        )}
+                        {rule.egress_proxy_protocol && (
+                          <Badge tone="ok">出口 PP v2</Badge>
+                        )}
+                        {rule.proxy_protocol_send !== 'off' && (
+                          <Badge tone="warn">落地 PP {rule.proxy_protocol_send}</Badge>
+                        )}
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3 align-top font-mono text-[12px]">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          style={{
+                            backgroundColor: 'var(--bg-muted)',
+                            borderColor: 'var(--border)',
+                          }}
+                          className="rounded border px-2 py-0.5 text-[var(--text-primary)]"
+                        >
+                          {entry?.name ?? `#${rule.entry_node_id}`}:{rule.listen_port}
+                          {rule.entry_outbound_ip && (
+                            <span className="ml-1 text-[var(--text-muted)]">
+                              [{rule.entry_outbound_ip}]
+                            </span>
+                          )}
+                        </span>
+
+                        {rule.mode === 'ix_chain' && exit && (
+                          <>
+                            <ArrowRight
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                              strokeWidth={1.75}
+                            />
+                            <span
+                              style={{
+                                backgroundColor: 'var(--accent-soft)',
+                                color: 'var(--accent-soft-fg)',
+                              }}
+                              className="rounded px-2 py-0.5 font-medium"
+                            >
+                              {exit.name}:{rule.ix_port}
+                              {rule.exit_outbound_ip && (
+                                <span className="ml-1 opacity-85">
+                                  [出:{rule.exit_outbound_ip}]
+                                </span>
+                              )}
+                            </span>
+                          </>
+                        )}
+
+                        {egress && (
+                          <>
+                            <ArrowRight
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                              strokeWidth={1.75}
+                            />
+                            <span
+                              style={{
+                                backgroundColor: 'var(--ok-soft)',
+                                color: 'var(--ok-soft-fg)',
+                              }}
+                              className="rounded px-2 py-0.5 font-medium"
+                            >
+                              {egress.name}:{rule.egress_port}
+                              {rule.egress_outbound_ip && (
+                                <span className="ml-1 opacity-85">
+                                  [出:{rule.egress_outbound_ip}]
+                                </span>
+                              )}
+                            </span>
+                          </>
+                        )}
+
+                        <ArrowRight
+                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                          strokeWidth={1.75}
+                        />
+
+                        <span className="text-[var(--text-secondary)]">
+                          {enabledTargets.map((t) => `${t.host}:${t.port}`).join(', ')}
+                        </span>
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular whitespace-nowrap">
+                      {rule.enabled ? (
+                        renderLatencyCell(latencyMap.get(rule.id))
+                      ) : (
+                        <span className="text-[var(--text-muted)]">—</span>
+                      )}
+                    </td>
+
+                    <td className="px-4 py-3 align-top text-center whitespace-nowrap">
+                      {renderRuleHealthCell(
+                        rule,
+                        entry,
+                        exit,
+                        egress,
+                        latencyMap.get(rule.id),
+                      )}
+                    </td>
+
+                    <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular text-[var(--text-secondary)] whitespace-nowrap">
+                      <div>↑ {formatBytes(rule.upload_bytes)}</div>
+                      <div className="text-[var(--text-muted)]">
+                        ↓ {formatBytes(rule.download_bytes)}
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3 align-top text-center">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={rule.enabled}
+                        aria-label={`切换 ${rule.name} 启用状态`}
+                        disabled={busyId === rule.id}
+                        onClick={() => handleToggle(rule)}
+                        style={{
+                          backgroundColor: rule.enabled
+                            ? 'var(--accent)'
+                            : 'var(--border-strong)',
+                        }}
+                        className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer"
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                            rule.enabled ? 'translate-x-4.5' : 'translate-x-1'
+                          }`}
+                        />
+                      </button>
+                    </td>
+
+                    <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => runDiagnose(rule)}
+                          title="逐跳链路诊断"
+                          aria-label={`诊断链路 ${rule.name}`}
+                          className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent)] cursor-pointer"
+                        >
+                          <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onEdit(rule)}
+                          aria-label={`编辑 ${rule.name}`}
+                          className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleting(rule)}
+                          aria-label={`删除 ${rule.name}`}
+                          className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {diagRule && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`诊断结果 #${diagRule.id}`}
+        >
+          <div
+            className="fixed inset-0 bg-black/45"
+            onClick={() => !diagBusy && setDiagRule(null)}
+          />
+          <div
+            style={{
+              backgroundColor: 'var(--bg-surface-solid)',
+              borderColor: 'var(--border)',
+              boxShadow: 'var(--shadow-drawer)',
+            }}
+            className="relative z-10 flex max-h-[88vh] w-full max-w-2xl flex-col rounded-xl border"
+          >
+            <div
+              style={{ borderColor: 'var(--border)' }}
+              className="flex items-center justify-between gap-3 border-b px-5 py-3.5"
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
+                  诊断结果 (#{diagRule.id})
+                </h2>
+                <Badge tone={diagRule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
+                  {diagRule.mode === 'ix_chain'
+                    ? diagRule.egress_node_id
+                      ? 'IX + 出口三跳'
+                      : 'IX 双跳'
+                    : diagRule.egress_node_id
+                      ? '通用 + 出口双跳'
+                      : '单跳直连'}
+                </Badge>
+                <span className="truncate text-[12.5px] text-[var(--text-secondary)]">
+                  {diagRule.name}
+                </span>
+              </div>
+            </div>
+
+            <div className="space-y-4 overflow-y-auto px-5 py-4">
+              {diagBusy ? (
+                <div className="flex flex-col items-center justify-center gap-2.5 py-12 text-[13px] text-[var(--text-secondary)]">
+                  <RefreshCw
+                    className="h-5 w-5 animate-spin text-[var(--accent)]"
+                    strokeWidth={1.75}
+                  />
+                  <span>正在向入口及出口节点下发逐跳连通性测试…</span>
+                </div>
+              ) : diagError ? (
+                <div
+                  style={{
+                    backgroundColor: 'var(--err-soft)',
+                    color: 'var(--err-soft-fg)',
+                  }}
+                  className="rounded-lg px-4 py-3 text-[13px]"
+                >
+                  {diagError}
+                </div>
+              ) : diagResult ? (
+                <>
+                  <div className="space-y-2">
+                    <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                      入口诊断 (Inbound)
+                    </h3>
+                    <DiagHopCard hop={diagResult.inbound} />
+                  </div>
+
+                  {diagResult.outbounds.length > 0 && (
+                    <div className="space-y-2">
+                      <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                        出口诊断 (Outbounds)
+                      </h3>
+                      <div className="space-y-2.5">
+                        {diagResult.outbounds.map((hop) => (
+                          <DiagHopCard
+                            key={`${hop.hop_index}-${hop.node_id}`}
+                            hop={hop}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                      面板反馈 (Backend)
+                    </h3>
+                    <div
+                      style={{
+                        borderColor: 'var(--border)',
+                        backgroundColor: 'var(--bg-surface)',
+                      }}
+                      className="space-y-1 rounded-lg border px-4 py-3 font-mono text-[12.5px] text-[var(--text-primary)]"
+                    >
+                      <div>发出任务  {diagResult.backend.sent}</div>
+                      <div>发出失败  {diagResult.backend.failed}</div>
+                      <div>回收任务  {diagResult.backend.received}</div>
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </div>
+
+            <div
+              style={{ borderColor: 'var(--border)' }}
+              className="flex items-center justify-end gap-2 border-t px-5 py-3"
+            >
+              <button
+                type="button"
+                disabled={diagBusy}
+                onClick={() => runDiagnose(diagRule)}
+                className="rd-btn-secondary"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${diagBusy ? 'animate-spin' : ''}`}
+                  strokeWidth={1.75}
+                />
+                重新检测
+              </button>
+              <button
+                type="button"
+                disabled={diagBusy}
+                onClick={() => setDiagRule(null)}
+                className="rd-btn-primary"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        title={`删除规则「${deleting?.name ?? ''}」？`}
+        description="删除后面板会立刻通知入口和 IX 出口节点释放对应监听端口。"
+        busy={busyId === deleting?.id}
+        onConfirm={handleDelete}
+        onCancel={() => setDeleting(null)}
+      />
+    </div>
+  );
+}

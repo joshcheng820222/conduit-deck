@@ -1,0 +1,543 @@
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use conduit_deck_shared::models::{ListenerError, LoadBalanceStrategy, Protocol};
+use conduit_deck_shared::protocol::{ListenerConfig, NodeConfigResponse, ProxyProtocolConfig};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+use super::outbound::{bind_tcp_listener, bind_udp_socket, parse_listen_ip};
+use super::selector::TargetSelector;
+use super::{tcp, udp};
+use crate::config::NodeConfig;
+use crate::metrics::{ConnectionTracker, TrafficCounter};
+
+type ListenerKey = (u16, Protocol);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeSpec {
+    pub rule_id: i64,
+    pub target: String,
+    pub protocol: Protocol,
+    pub source_ipv4: Option<Ipv4Addr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListenerFingerprint {
+    rule_id: i64,
+    targets: Vec<String>,
+    load_balance_strategy: LoadBalanceStrategy,
+    outbound_bind_ipv4: Option<String>,
+    proxy_protocol: ProxyProtocolConfig,
+}
+
+impl ListenerFingerprint {
+    fn from_listener(l: &ListenerConfig) -> Self {
+        Self {
+            rule_id: l.rule_id,
+            targets: l.targets.clone(),
+            load_balance_strategy: l.load_balance_strategy,
+            outbound_bind_ipv4: l.outbound_bind_ipv4.clone(),
+            proxy_protocol: l.proxy_protocol.clone(),
+        }
+    }
+}
+
+struct ManagedListener {
+    handle: JoinHandle<()>,
+    fingerprint: ListenerFingerprint,
+}
+
+pub struct ForwarderManager {
+    listeners: HashMap<ListenerKey, ManagedListener>,
+    counter: Arc<TrafficCounter>,
+    connections: Arc<ConnectionTracker>,
+    listener_errors: Arc<Mutex<Vec<ListenerError>>>,
+    listen_ipv4: String,
+    listen_ipv6: String,
+    default_outbound_ipv4: Option<Ipv4Addr>,
+}
+
+impl ForwarderManager {
+    pub fn new(
+        counter: Arc<TrafficCounter>,
+        connections: Arc<ConnectionTracker>,
+        cfg: &NodeConfig,
+    ) -> Self {
+        Self {
+            listeners: HashMap::new(),
+            counter,
+            connections,
+            listener_errors: Arc::new(Mutex::new(Vec::new())),
+            listen_ipv4: cfg.listen_ipv4.clone(),
+            listen_ipv6: cfg.listen_ipv6.clone(),
+            default_outbound_ipv4: cfg.default_outbound_ipv4,
+        }
+    }
+
+    pub async fn take_listener_errors(&self) -> Vec<ListenerError> {
+        self.listener_errors.lock().await.drain(..).collect()
+    }
+
+    pub async fn apply_config(&mut self, config: &NodeConfigResponse) {
+        let dead: Vec<ListenerKey> = self
+            .listeners
+            .iter()
+            .filter(|(_, m)| m.handle.is_finished())
+            .map(|(k, _)| *k)
+            .collect();
+        let mut dead_rule_ids = Vec::new();
+        for key in dead {
+            if let Some(m) = self.listeners.remove(&key) {
+                dead_rule_ids.push(m.fingerprint.rule_id);
+            }
+        }
+
+        let active_keys: HashSet<ListenerKey> = config
+            .listeners
+            .iter()
+            .filter(|l| l.protocol != Protocol::TcpUdp)
+            .map(|l| (l.port, l.protocol))
+            .collect();
+
+        let desired_rule_ids: HashSet<i64> = config.listeners.iter().map(|l| l.rule_id).collect();
+        for rid in dead_rule_ids {
+            if !desired_rule_ids.contains(&rid)
+                && !self
+                    .listeners
+                    .values()
+                    .any(|m| m.fingerprint.rule_id == rid)
+            {
+                self.counter.prune_rule(rid);
+            }
+        }
+
+        let mut to_stop: Vec<ListenerKey> = self
+            .listeners
+            .keys()
+            .filter(|k| !active_keys.contains(k))
+            .copied()
+            .collect();
+
+        for l in &config.listeners {
+            if l.protocol == Protocol::TcpUdp {
+                continue;
+            }
+            let key = (l.port, l.protocol);
+            if let Some(m) = self.listeners.get(&key) {
+                if m.fingerprint != ListenerFingerprint::from_listener(l) {
+                    to_stop.push(key);
+                }
+            }
+        }
+
+        for key in to_stop {
+            if let Some(m) = self.listeners.remove(&key) {
+                m.handle.abort();
+                let _ = m.handle.await;
+                let rid = m.fingerprint.rule_id;
+                if !desired_rule_ids.contains(&rid)
+                    && !self
+                        .listeners
+                        .values()
+                        .any(|live| live.fingerprint.rule_id == rid)
+                {
+                    self.counter.prune_rule(rid);
+                }
+            }
+        }
+
+        for listener in &config.listeners {
+            if listener.protocol == Protocol::TcpUdp {
+                continue;
+            }
+            let key = (listener.port, listener.protocol);
+            if self.listeners.contains_key(&key) {
+                continue;
+            }
+
+            let source_ipv4 = match listener.outbound_bind_ipv4 {
+                Some(ref raw) => match raw.trim().parse::<Ipv4Addr>() {
+                    Ok(ip) => Some(ip),
+                    Err(e) => {
+                        self.listener_errors.lock().await.push(ListenerError {
+                            port: listener.port,
+                            protocol: listener.protocol.as_str().to_string(),
+                            error: format!("invalid outbound_bind_ipv4 '{raw}': {e}"),
+                        });
+                        continue;
+                    }
+                },
+                None => self.default_outbound_ipv4,
+            };
+
+            let ip_v4 = parse_listen_ip(&self.listen_ipv4);
+            let ip_v6 = parse_listen_ip(&self.listen_ipv6);
+            let targets = listener.targets.clone();
+            let selector = Arc::new(TargetSelector::new(
+                listener.load_balance_strategy,
+                targets.len(),
+            ));
+            let counter = Arc::clone(&self.counter);
+            let connections = Arc::clone(&self.connections);
+            let port = listener.port;
+            let rule_id = listener.rule_id;
+            let proto_str = listener.protocol.as_str().to_string();
+
+            let handle = match listener.protocol {
+                Protocol::Tcp => {
+                    let mut v4_listener = None;
+                    let mut v6_listener = None;
+                    if let Some(ip4) = ip_v4 {
+                        match bind_tcp_listener(ip4, port) {
+                            Ok(l) => v4_listener = Some(l),
+                            Err(e) => {
+                                tracing::error!("TCP IPv4 bind {}:{} failed: {}", ip4, port, e);
+                                self.listener_errors.lock().await.push(ListenerError {
+                                    port,
+                                    protocol: proto_str.clone(),
+                                    error: format!("IPv4: {e}"),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(ip6) = ip_v6 {
+                        match bind_tcp_listener(ip6, port) {
+                            Ok(l) => v6_listener = Some(l),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "TCP IPv6 bind [{}]:{} failed: {} — IPv4 continues",
+                                    ip6,
+                                    port,
+                                    e
+                                );
+                                self.listener_errors.lock().await.push(ListenerError {
+                                    port,
+                                    protocol: proto_str.clone(),
+                                    error: format!("IPv6: {e}"),
+                                });
+                            }
+                        }
+                    }
+                    if v4_listener.is_none() && v6_listener.is_none() {
+                        continue;
+                    }
+                    let pp = Arc::new(listener.proxy_protocol.clone());
+                    tokio::spawn(async move {
+                        type SrvResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+                        let (tgt4, sel4, ctr4, cn4, pp4) = (
+                            targets.clone(),
+                            Arc::clone(&selector),
+                            Arc::clone(&counter),
+                            Arc::clone(&connections),
+                            Arc::clone(&pp),
+                        );
+                        let v4_fut = async move {
+                            if let Some(l) = v4_listener {
+                                tcp::serve_tcp_listener(
+                                    l,
+                                    tgt4,
+                                    sel4,
+                                    ctr4,
+                                    cn4,
+                                    rule_id,
+                                    source_ipv4,
+                                    pp4,
+                                )
+                                .await
+                            } else {
+                                std::future::pending::<SrvResult>().await
+                            }
+                        };
+                        let v6_fut = async move {
+                            if let Some(l) = v6_listener {
+                                tcp::serve_tcp_listener(
+                                    l,
+                                    targets,
+                                    selector,
+                                    counter,
+                                    connections,
+                                    rule_id,
+                                    source_ipv4,
+                                    pp,
+                                )
+                                .await
+                            } else {
+                                std::future::pending::<SrvResult>().await
+                            }
+                        };
+                        tokio::select! {
+                            r = v4_fut => {
+                                if let Err(e) = r {
+                                    tracing::error!("TCP v4 listener ended (rule {}): {}", rule_id, e);
+                                }
+                            }
+                            r = v6_fut => {
+                                if let Err(e) = r {
+                                    tracing::error!("TCP v6 listener ended (rule {}): {}", rule_id, e);
+                                }
+                            }
+                        }
+                    })
+                }
+                Protocol::Udp => {
+                    let mut v4_sock = None;
+                    let mut v6_sock = None;
+                    if let Some(ip4) = ip_v4 {
+                        match bind_udp_socket(ip4, port) {
+                            Ok(s) => v4_sock = Some(Arc::new(s)),
+                            Err(e) => {
+                                tracing::error!("UDP IPv4 bind {}:{} failed: {}", ip4, port, e);
+                                self.listener_errors.lock().await.push(ListenerError {
+                                    port,
+                                    protocol: proto_str.clone(),
+                                    error: format!("IPv4: {e}"),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(ip6) = ip_v6 {
+                        match bind_udp_socket(ip6, port) {
+                            Ok(s) => v6_sock = Some(Arc::new(s)),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "UDP IPv6 bind [{}]:{} failed: {} — IPv4 continues",
+                                    ip6,
+                                    port,
+                                    e
+                                );
+                                self.listener_errors.lock().await.push(ListenerError {
+                                    port,
+                                    protocol: proto_str.clone(),
+                                    error: format!("IPv6: {e}"),
+                                });
+                            }
+                        }
+                    }
+                    if v4_sock.is_none() && v6_sock.is_none() {
+                        continue;
+                    }
+                    tokio::spawn(async move {
+                        type SrvResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+                        let (tgt4, sel4, ctr4, cn4) = (
+                            targets.clone(),
+                            Arc::clone(&selector),
+                            Arc::clone(&counter),
+                            Arc::clone(&connections),
+                        );
+                        let v4_fut = async move {
+                            if let Some(s) = v4_sock {
+                                udp::serve_udp_listener(
+                                    s,
+                                    tgt4,
+                                    sel4,
+                                    ctr4,
+                                    cn4,
+                                    rule_id,
+                                    source_ipv4,
+                                )
+                                .await
+                            } else {
+                                std::future::pending::<SrvResult>().await
+                            }
+                        };
+                        let v6_fut = async move {
+                            if let Some(s) = v6_sock {
+                                udp::serve_udp_listener(
+                                    s,
+                                    targets,
+                                    selector,
+                                    counter,
+                                    connections,
+                                    rule_id,
+                                    source_ipv4,
+                                )
+                                .await
+                            } else {
+                                std::future::pending::<SrvResult>().await
+                            }
+                        };
+                        tokio::select! {
+                            r = v4_fut => {
+                                if let Err(e) = r {
+                                    tracing::error!("UDP v4 listener ended (rule {}): {}", rule_id, e);
+                                }
+                            }
+                            r = v6_fut => {
+                                if let Err(e) = r {
+                                    tracing::error!("UDP v6 listener ended (rule {}): {}", rule_id, e);
+                                }
+                            }
+                        }
+                    })
+                }
+                Protocol::TcpUdp => continue,
+            };
+
+            let fp = ListenerFingerprint::from_listener(listener);
+            self.listeners
+                .insert(key, ManagedListener { handle, fingerprint: fp });
+            let _ = SocketAddr::from(([0, 0, 0, 0], port));
+        }
+    }
+
+    pub fn probe_specs(&self) -> Vec<ProbeSpec> {
+        let mut by_rule: HashMap<i64, ProbeSpec> = HashMap::new();
+        for ((_, proto), m) in &self.listeners {
+            let Some(target) = m
+                .fingerprint
+                .targets
+                .iter()
+                .find(|t| !t.trim().is_empty())
+                .cloned()
+            else {
+                continue;
+            };
+            let source_ipv4 = m
+                .fingerprint
+                .outbound_bind_ipv4
+                .as_deref()
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                .or(self.default_outbound_ipv4);
+            match by_rule.get(&m.fingerprint.rule_id) {
+                Some(existing) if existing.protocol == Protocol::Tcp => {}
+                _ => {
+                    by_rule.insert(
+                        m.fingerprint.rule_id,
+                        ProbeSpec {
+                            rule_id: m.fingerprint.rule_id,
+                            target,
+                            protocol: *proto,
+                            source_ipv4,
+                        },
+                    );
+                }
+            }
+        }
+        let mut specs: Vec<ProbeSpec> = by_rule.into_values().collect();
+        specs.sort_by_key(|s| s.rule_id);
+        specs
+    }
+
+    pub async fn shutdown(&mut self) {
+        for (_, m) in self.listeners.drain() {
+            m.handle.abort();
+            let _ = m.handle.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conduit_deck_shared::models::ProxyProtocolVersion;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn test_cfg() -> NodeConfig {
+        NodeConfig {
+            panel_url: "http://127.0.0.1:18900".into(),
+            token: "test-token".into(),
+            poll_interval: 5,
+            listen_ipv4: "127.0.0.1".into(),
+            listen_ipv6: String::new(),
+            default_outbound_ipv4: None,
+            control_proxy: None,
+            cache_path: std::path::PathBuf::from("test-cache.json"),
+        }
+    }
+
+    fn free_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn two_hop_ix_chain_forwards_tcp_with_proxy_protocol_v2() {
+        // Echo server that verifies incoming PROXY protocol v2 header, strips it,
+        // and echoes back both the parsed client IP presence and payload.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = echo_listener.accept().await.unwrap();
+            let pp = crate::forwarder::proxy_protocol::read_header(&mut s)
+                .await
+                .unwrap();
+            assert!(pp.src.is_some());
+            let mut payload = pp.leftover;
+            let mut buf = [0u8; 64];
+            if payload.is_empty() {
+                let n = s.read(&mut buf).await.unwrap();
+                payload.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(&payload).await.unwrap();
+        });
+
+        let entry_port = free_port();
+        let ix_port = free_port();
+
+        let cfg = test_cfg();
+        let entry_counter = Arc::new(TrafficCounter::new());
+        let exit_counter = Arc::new(TrafficCounter::new());
+        let mut entry_mgr =
+            ForwarderManager::new(Arc::clone(&entry_counter), Arc::new(ConnectionTracker::new()), &cfg);
+        let mut exit_mgr =
+            ForwarderManager::new(Arc::clone(&exit_counter), Arc::new(ConnectionTracker::new()), &cfg);
+
+        entry_mgr
+            .apply_config(&NodeConfigResponse {
+                revision: 1,
+                listeners: vec![ListenerConfig {
+                    rule_id: 7,
+                    port: entry_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec![format!("127.0.0.1:{ix_port}")],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: Some("127.0.0.1".into()),
+                    proxy_protocol: ProxyProtocolConfig {
+                        send: ProxyProtocolVersion::V2,
+                        accept: false,
+                        trusted: vec![],
+                    },
+                }],
+            })
+            .await;
+
+        exit_mgr
+            .apply_config(&NodeConfigResponse {
+                revision: 1,
+                listeners: vec![ListenerConfig {
+                    rule_id: 7,
+                    port: ix_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec![echo_addr.to_string()],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: Some("127.0.0.1".into()),
+                    proxy_protocol: ProxyProtocolConfig {
+                        send: ProxyProtocolVersion::V2,
+                        accept: true,
+                        trusted: vec!["127.0.0.1".into()],
+                    },
+                }],
+            })
+            .await;
+
+        let mut client = TcpStream::connect(format!("127.0.0.1:{entry_port}"))
+            .await
+            .unwrap();
+        client.write_all(b"IX-TUNNEL-OK").await.unwrap();
+        let mut reply = [0u8; 32];
+        let n = client.read(&mut reply).await.unwrap();
+        assert_eq!(&reply[..n], b"IX-TUNNEL-OK");
+
+        let deltas = entry_counter.drain_deltas();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].rule_id, 7);
+        assert_eq!(deltas[0].upload, 12);
+        assert_eq!(deltas[0].download, 12);
+
+        entry_mgr.shutdown().await;
+        exit_mgr.shutdown().await;
+    }
+}

@@ -1,0 +1,543 @@
+use crate::models::{
+    ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
+    Protocol, ProxyProtocolVersion, RuleGroup, RuleMode, RuleTarget,
+};
+use serde::{Deserialize, Serialize};
+
+pub const CONFIG_PROTOCOL_VERSION: u32 = 1;
+
+// === Node <-> Panel Wire Protocol ===
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProxyProtocolConfig {
+    #[serde(default)]
+    pub send: ProxyProtocolVersion,
+    #[serde(default)]
+    pub accept: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted: Vec<String>,
+}
+
+impl ProxyProtocolConfig {
+    pub fn is_off(&self) -> bool {
+        self.send == ProxyProtocolVersion::Off && !self.accept
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenerConfig {
+    pub rule_id: i64,
+    pub port: u16,
+    pub protocol: Protocol,
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub load_balance_strategy: LoadBalanceStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_bind_ipv4: Option<String>,
+    #[serde(default, skip_serializing_if = "ProxyProtocolConfig::is_off")]
+    pub proxy_protocol: ProxyProtocolConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeConfigResponse {
+    pub revision: u64,
+    pub listeners: Vec<ListenerConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagTargetSpec {
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_bind_ipv4: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagTargetResult {
+    pub target: String,
+    pub ok: bool,
+    pub latency_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum WsServerMessage {
+    ConfigChanged,
+    ConfigSnapshot(NodeConfigResponse),
+    Ping,
+    TermOpen {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TermInput {
+        session_id: String,
+        data_b64: String,
+    },
+    TermResize {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TermClose {
+        session_id: String,
+    },
+    DiagProbe {
+        request_id: String,
+        targets: Vec<DiagTargetSpec>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum WsNodeMessage {
+    TermOutput {
+        session_id: String,
+        data_b64: String,
+    },
+    TermClosed {
+        session_id: String,
+        reason: String,
+    },
+    DiagResult {
+        request_id: String,
+        results: Vec<DiagTargetResult>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficDelta {
+    pub rule_id: i64,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleLatencyReport {
+    pub rule_id: i64,
+    pub target: String,
+    pub last_ms: Option<f32>,
+    pub avg_ms: Option<f32>,
+    pub samples: u16,
+    pub loss_pct: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthLevel {
+    #[default]
+    Ok,
+    Warn,
+    Crit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NodeSecurityHealth {
+    pub level: HealthLevel,
+    pub rx_pps: u64,
+    pub rx_drop_per_sec: u64,
+    pub syn_recv: u32,
+    pub syncookies_per_sec: u64,
+    pub udp_no_ports_per_sec: u64,
+    pub tcp_attempt_fails_per_sec: u64,
+    pub ssh_scan_per_min: u32,
+    #[serde(default)]
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeStatusReport {
+    pub node_version: String,
+    pub cpu_usage: f32,
+    pub mem_usage: f32,
+    pub active_connections: u32,
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub interfaces: Vec<NodeInterfaceInfo>,
+    #[serde(default)]
+    pub listener_errors: Vec<ListenerError>,
+    #[serde(default)]
+    pub traffic: Vec<TrafficDelta>,
+    #[serde(default)]
+    pub occupied_tcp_ports: Vec<u16>,
+    #[serde(default)]
+    pub occupied_udp_ports: Vec<u16>,
+    #[serde(default)]
+    pub rule_latencies: Vec<RuleLatencyReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_health: Option<NodeSecurityHealth>,
+}
+
+// === Admin Auth API ===
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub password: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub token: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+// === Admin Nodes API ===
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateNodeRequest {
+    pub name: String,
+    pub role: NodeRole,
+    #[serde(default)]
+    pub ip_stack: IpStack,
+    #[serde(default)]
+    pub public_ip: String,
+    #[serde(default)]
+    pub private_ip: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub line_tag: String,
+    #[serde(default = "default_port_range")]
+    pub port_range: String,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default)]
+    pub is_po_intranet: bool,
+    #[serde(default)]
+    pub proxy_protocol: String,
+    #[serde(default)]
+    pub proxy_host: String,
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
+    #[serde(default)]
+    pub proxy_username: String,
+    #[serde(default)]
+    pub proxy_password: String,
+}
+
+fn default_port_range() -> String {
+    "10000-60000".to_string()
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct UpdateNodeRequest {
+    pub name: Option<String>,
+    pub role: Option<NodeRole>,
+    pub ip_stack: Option<IpStack>,
+    pub public_ip: Option<String>,
+    pub private_ip: Option<String>,
+    pub region: Option<String>,
+    pub line_tag: Option<String>,
+    pub port_range: Option<String>,
+    pub remark: Option<String>,
+    pub is_po_intranet: Option<bool>,
+    pub proxy_protocol: Option<String>,
+    pub proxy_host: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub proxy_port: Option<Option<u16>>,
+    pub proxy_username: Option<String>,
+    pub proxy_password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeRuntimeView {
+    pub online: bool,
+    pub last_seen: Option<String>,
+    pub node_version: Option<String>,
+    pub cpu_usage: Option<f32>,
+    pub mem_usage: Option<f32>,
+    pub active_connections: u32,
+    pub uptime_secs: Option<u64>,
+    pub interfaces: Vec<NodeInterfaceInfo>,
+    pub listener_errors: Vec<ListenerError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_health: Option<NodeSecurityHealth>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeView {
+    #[serde(flatten)]
+    pub node: Node,
+    #[serde(flatten)]
+    pub runtime: NodeRuntimeView,
+    pub rule_count: usize,
+}
+
+// === Admin Rules API ===
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateRuleRequest {
+    pub name: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    pub mode: RuleMode,
+    pub protocol: Protocol,
+    pub entry_node_id: i64,
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub entry_outbound_ip: Option<String>,
+    #[serde(default)]
+    pub exit_node_id: Option<i64>,
+    #[serde(default)]
+    pub ix_port: Option<u16>,
+    #[serde(default)]
+    pub exit_outbound_ip: Option<String>,
+    #[serde(default)]
+    pub egress_node_id: Option<i64>,
+    #[serde(default)]
+    pub egress_port: Option<u16>,
+    #[serde(default)]
+    pub egress_outbound_ip: Option<String>,
+    #[serde(default)]
+    pub egress_proxy_protocol: bool,
+    pub targets: Vec<RuleTarget>,
+    #[serde(default)]
+    pub load_balance_strategy: LoadBalanceStrategy,
+    #[serde(default)]
+    pub proxy_protocol_send: ProxyProtocolVersion,
+    #[serde(default)]
+    pub ix_proxy_protocol: bool,
+    #[serde(default)]
+    pub rule_group: RuleGroup,
+    #[serde(default)]
+    pub remark: String,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct UpdateRuleRequest {
+    pub name: Option<String>,
+    pub enabled: Option<bool>,
+    pub mode: Option<RuleMode>,
+    pub protocol: Option<Protocol>,
+    pub entry_node_id: Option<i64>,
+    pub listen_port: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub entry_outbound_ip: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub exit_node_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub ix_port: Option<Option<u16>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub exit_outbound_ip: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub egress_node_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub egress_port: Option<Option<u16>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub egress_outbound_ip: Option<Option<String>>,
+    pub egress_proxy_protocol: Option<bool>,
+    pub targets: Option<Vec<RuleTarget>>,
+    pub load_balance_strategy: Option<LoadBalanceStrategy>,
+    pub proxy_protocol_send: Option<ProxyProtocolVersion>,
+    pub ix_proxy_protocol: Option<bool>,
+    pub rule_group: Option<RuleGroup>,
+    pub remark: Option<String>,
+}
+
+// === Overview ===
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OverviewResponse {
+    pub total_nodes: usize,
+    pub online_nodes: usize,
+    pub entry_nodes: usize,
+    pub exit_nodes: usize,
+    pub total_rules: usize,
+    pub active_rules: usize,
+    pub ix_chain_rules: usize,
+    pub active_connections: u32,
+    pub total_upload_bytes: i64,
+    pub total_download_bytes: i64,
+    pub nodes: Vec<NodeView>,
+    pub rules: Vec<ForwardRule>,
+    #[serde(default)]
+    pub rule_latencies: Vec<RuleLatencyReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleLiveRate {
+    pub rule_id: i64,
+    pub upload_bps: u64,
+    pub download_bps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeLiveRate {
+    pub node_id: i64,
+    pub upload_bps: u64,
+    pub download_bps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficHistoryPoint {
+    pub ts: i64,
+    pub upload_bps: u64,
+    pub download_bps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveTrafficResponse {
+    pub generated_at: i64,
+    pub window_secs: u64,
+    pub total_upload_bps: u64,
+    pub total_download_bps: u64,
+    pub rule_rates: Vec<RuleLiveRate>,
+    pub node_rates: Vec<NodeLiveRate>,
+    pub history: Vec<TrafficHistoryPoint>,
+}
+
+// === Telegram Notifications ===
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramLogEntry {
+    pub id: i64,
+    pub event_type: String,
+    pub status: String,
+    pub summary: String,
+    pub error: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramSettingsView {
+    pub enabled: bool,
+    pub has_bot_token: bool,
+    pub bot_token_masked: String,
+    pub chat_id: String,
+    pub timezone_offset_hours: i32,
+    pub schedule_enabled: bool,
+    pub active_start_hour: u8,
+    pub active_end_hour: u8,
+    pub notify_offline: bool,
+    pub notify_recovery: bool,
+    pub offline_threshold_secs: u64,
+    pub alert_cooldown_mins: u64,
+    pub notify_listener_error: bool,
+    pub notify_daily_report: bool,
+    pub report_frequency: String,
+    pub report_hour: u8,
+    pub report_interval_hours: u8,
+    pub notify_traffic_spike: bool,
+    pub traffic_spike_gb: u64,
+    pub logs: Vec<TelegramLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateTelegramSettingsRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub bot_token: Option<String>,
+    #[serde(default)]
+    pub clear_bot_token: bool,
+    pub chat_id: String,
+    pub timezone_offset_hours: i32,
+    pub schedule_enabled: bool,
+    pub active_start_hour: u8,
+    pub active_end_hour: u8,
+    pub notify_offline: bool,
+    pub notify_recovery: bool,
+    pub offline_threshold_secs: u64,
+    pub alert_cooldown_mins: u64,
+    pub notify_listener_error: bool,
+    pub notify_daily_report: bool,
+    pub report_frequency: String,
+    pub report_hour: u8,
+    pub report_interval_hours: u8,
+    pub notify_traffic_spike: bool,
+    pub traffic_spike_gb: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TestTelegramRequest {
+    #[serde(default)]
+    pub bot_token: String,
+    #[serde(default)]
+    pub chat_id: String,
+}
+
+// === Site / Branding Settings ===
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SiteSettingsView {
+    pub site_title: String,
+    pub logo_data_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateSiteSettingsRequest {
+    pub site_title: String,
+    #[serde(default)]
+    pub logo_data_url: String,
+}
+
+// === MCP Server Settings ===
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpSettingsView {
+    pub enabled: bool,
+    pub read_only: bool,
+    pub api_token: String,
+    pub endpoint_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateMcpSettingsRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_rule_request_distinguishes_omitted_null_and_value() {
+        let req: UpdateRuleRequest = serde_json::from_str(
+            r#"{
+                "exit_outbound_ip": null,
+                "entry_outbound_ip": "1.2.3.4",
+                "ix_port": 12345
+            }"#,
+        )
+        .expect("valid UpdateRuleRequest JSON");
+
+        assert_eq!(req.exit_node_id, None);
+        assert_eq!(req.exit_outbound_ip, Some(None));
+        assert_eq!(req.entry_outbound_ip, Some(Some("1.2.3.4".to_string())));
+        assert_eq!(req.ix_port, Some(Some(12345)));
+
+        let clear_all: UpdateRuleRequest = serde_json::from_str(
+            r#"{
+                "entry_outbound_ip": null,
+                "exit_node_id": null,
+                "ix_port": null,
+                "exit_outbound_ip": null
+            }"#,
+        )
+        .expect("valid clear-all UpdateRuleRequest JSON");
+
+        assert_eq!(clear_all.entry_outbound_ip, Some(None));
+        assert_eq!(clear_all.exit_node_id, Some(None));
+        assert_eq!(clear_all.ix_port, Some(None));
+        assert_eq!(clear_all.exit_outbound_ip, Some(None));
+    }
+}

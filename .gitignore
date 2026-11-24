@@ -1,0 +1,13 @@
+target/
+data/
+downloads/
+*.db
+*.db-shm
+*.db-wal
+config-cache.json
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+.impeccable/
+.env
+.DS_Store

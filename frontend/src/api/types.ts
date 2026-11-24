@@ -1,0 +1,316 @@
+export type NodeRole = 'entry' | 'exit' | 'relay' | 'egress';
+export type IpStack = 'ipv4' | 'ipv6' | 'dual';
+export type ProxyProtocol = '' | 'socks5' | 'http';
+export type RuleMode = 'direct' | 'ix_chain';
+export type RuleGroup =
+  | 'dedicated_only'
+  | 'with_landing'
+  | 'dns_relay'
+  | 'telegram_relay'
+  | 'other';
+export type Protocol = 'tcp' | 'udp' | 'tcp_udp';
+export type LoadBalanceStrategy = 'first' | 'failover' | 'round_robin';
+export type ProxyProtocolVersion = 'off' | 'v1' | 'v2';
+
+export interface NodeInterfaceInfo {
+  name: string;
+  ipv4: string;
+}
+
+export interface ListenerError {
+  port: number;
+  protocol: string;
+  error: string;
+}
+
+export type HealthLevel = 'ok' | 'warn' | 'crit';
+
+export interface NodeSecurityHealth {
+  level: HealthLevel;
+  rx_pps: number;
+  rx_drop_per_sec: number;
+  syn_recv: number;
+  syncookies_per_sec: number;
+  udp_no_ports_per_sec: number;
+  tcp_attempt_fails_per_sec: number;
+  ssh_scan_per_min: number;
+  reasons: string[];
+}
+
+export interface NodeView {
+  id: number;
+  name: string;
+  role: NodeRole;
+  ip_stack: IpStack;
+  token: string;
+  public_ip: string;
+  private_ip: string;
+  region: string;
+  line_tag: string;
+  port_range: string;
+  remark: string;
+  is_po_intranet: boolean;
+  proxy_protocol: ProxyProtocol;
+  proxy_host: string;
+  proxy_port: number | null;
+  proxy_username: string;
+  proxy_password: string;
+  created_at: string;
+  online: boolean;
+  last_seen: string | null;
+  node_version: string | null;
+  cpu_usage: number | null;
+  mem_usage: number | null;
+  active_connections: number;
+  uptime_secs: number | null;
+  interfaces: NodeInterfaceInfo[];
+  listener_errors: ListenerError[];
+  security_health?: NodeSecurityHealth | null;
+  rule_count: number;
+}
+
+export interface RuleTarget {
+  host: string;
+  port: number;
+  enabled: boolean;
+}
+
+export interface ForwardRule {
+  id: number;
+  name: string;
+  enabled: boolean;
+  mode: RuleMode;
+  protocol: Protocol;
+  entry_node_id: number;
+  listen_port: number;
+  entry_outbound_ip: string | null;
+  exit_node_id: number | null;
+  ix_port: number | null;
+  exit_outbound_ip: string | null;
+  egress_node_id: number | null;
+  egress_port: number | null;
+  egress_outbound_ip: string | null;
+  egress_proxy_protocol: boolean;
+  targets: RuleTarget[];
+  load_balance_strategy: LoadBalanceStrategy;
+  proxy_protocol_send: ProxyProtocolVersion;
+  ix_proxy_protocol: boolean;
+  upload_bytes: number;
+  download_bytes: number;
+  rule_group: RuleGroup;
+  remark: string;
+  created_at: string;
+}
+
+export interface RuleLatencyReport {
+  rule_id: number;
+  target: string;
+  last_ms: number | null;
+  avg_ms: number | null;
+  samples: number;
+  loss_pct: number;
+}
+
+export interface OverviewResponse {
+  total_nodes: number;
+  online_nodes: number;
+  entry_nodes: number;
+  exit_nodes: number;
+  total_rules: number;
+  active_rules: number;
+  ix_chain_rules: number;
+  active_connections: number;
+  total_upload_bytes: number;
+  total_download_bytes: number;
+  nodes: NodeView[];
+  rules: ForwardRule[];
+  rule_latencies?: RuleLatencyReport[];
+}
+
+export interface RuleLiveRate {
+  rule_id: number;
+  upload_bps: number;
+  download_bps: number;
+}
+
+export interface NodeLiveRate {
+  node_id: number;
+  upload_bps: number;
+  download_bps: number;
+}
+
+export interface TrafficHistoryPoint {
+  ts: number;
+  upload_bps: number;
+  download_bps: number;
+}
+
+export interface LiveTrafficResponse {
+  generated_at: number;
+  window_secs: number;
+  total_upload_bps: number;
+  total_download_bps: number;
+  rule_rates: RuleLiveRate[];
+  node_rates: NodeLiveRate[];
+  history: TrafficHistoryPoint[];
+}
+
+export interface CreateNodePayload {
+  name: string;
+  role: NodeRole;
+  ip_stack: IpStack;
+  public_ip: string;
+  private_ip: string;
+  region: string;
+  line_tag: string;
+  port_range: string;
+  remark: string;
+  is_po_intranet: boolean;
+  proxy_protocol: ProxyProtocol;
+  proxy_host: string;
+  proxy_port: number | null;
+  proxy_username: string;
+  proxy_password: string;
+}
+
+export interface CreateRulePayload {
+  name: string;
+  enabled: boolean;
+  mode: RuleMode;
+  protocol: Protocol;
+  entry_node_id: number;
+  listen_port: number | null;
+  entry_outbound_ip: string | null;
+  exit_node_id: number | null;
+  ix_port: number | null;
+  exit_outbound_ip: string | null;
+  egress_node_id: number | null;
+  egress_port: number | null;
+  egress_outbound_ip: string | null;
+  egress_proxy_protocol: boolean;
+  targets: RuleTarget[];
+  load_balance_strategy: LoadBalanceStrategy;
+  proxy_protocol_send: ProxyProtocolVersion;
+  ix_proxy_protocol: boolean;
+  rule_group: RuleGroup;
+  remark: string;
+}
+
+export type TelegramReportFrequency = 'daily' | 'weekly' | 'interval_hours';
+
+export interface TelegramLogEntry {
+  id: number;
+  event_type: string;
+  status: string;
+  summary: string;
+  error: string;
+  created_at: string;
+}
+
+export interface TelegramSettingsView {
+  enabled: boolean;
+  has_bot_token: boolean;
+  bot_token_masked: string;
+  chat_id: string;
+  timezone_offset_hours: number;
+  schedule_enabled: boolean;
+  active_start_hour: number;
+  active_end_hour: number;
+  notify_offline: boolean;
+  notify_recovery: boolean;
+  offline_threshold_secs: number;
+  alert_cooldown_mins: number;
+  notify_listener_error: boolean;
+  notify_daily_report: boolean;
+  report_frequency: TelegramReportFrequency;
+  report_hour: number;
+  report_interval_hours: number;
+  notify_traffic_spike: boolean;
+  traffic_spike_gb: number;
+  logs: TelegramLogEntry[];
+}
+
+export interface UpdateTelegramSettingsPayload {
+  enabled: boolean;
+  bot_token?: string | null;
+  clear_bot_token?: boolean;
+  chat_id: string;
+  timezone_offset_hours: number;
+  schedule_enabled: boolean;
+  active_start_hour: number;
+  active_end_hour: number;
+  notify_offline: boolean;
+  notify_recovery: boolean;
+  offline_threshold_secs: number;
+  alert_cooldown_mins: number;
+  notify_listener_error: boolean;
+  notify_daily_report: boolean;
+  report_frequency: TelegramReportFrequency;
+  report_hour: number;
+  report_interval_hours: number;
+  notify_traffic_spike: boolean;
+  traffic_spike_gb: number;
+}
+
+export interface TestTelegramPayload {
+  bot_token?: string;
+  chat_id?: string;
+}
+
+export interface SiteSettingsView {
+  site_title: string;
+  logo_data_url: string;
+}
+
+export interface UpgradeNodeResponse {
+  ok: boolean;
+  node_id: number;
+  service_name: string;
+  ip_stack: IpStack;
+  message: string;
+}
+
+export interface DiagTargetResult {
+  target: string;
+  ok: boolean;
+  latency_ms: number | null;
+  error?: string | null;
+}
+
+export interface RuleDiagHop {
+  role: string;
+  hop_index: number;
+  node_id: number;
+  node_name: string;
+  node_region: string;
+  ok: boolean;
+  error?: string | null;
+  results: DiagTargetResult[];
+}
+
+export interface RuleDiagBackendSummary {
+  sent: number;
+  failed: number;
+  received: number;
+}
+
+export interface RuleDiagResponse {
+  rule_id: number;
+  rule_name: string;
+  mode: RuleMode;
+  inbound: RuleDiagHop;
+  outbounds: RuleDiagHop[];
+  backend: RuleDiagBackendSummary;
+}
+
+export interface McpSettingsView {
+  enabled: boolean;
+  read_only: boolean;
+  api_token: string;
+  endpoint_path: string;
+}
+
+export interface UpdateMcpSettingsPayload {
+  enabled: boolean;
+  read_only: boolean;
+}

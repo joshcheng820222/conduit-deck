@@ -1,0 +1,20 @@
+services:
+  conduit-deck:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: conduit-deck
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18900:18900"
+    volumes:
+      - ./data:/data
+    env_file:
+      - .env
+    environment:
+      LISTEN_ADDR: "0.0.0.0:18900"
+      DB_PATH: "/data/conduit-deck.db"
+      STATIC_DIR: "/app/frontend/dist"
+      DOWNLOADS_DIR: "/app/downloads"
+      INSTALL_SCRIPT_PATH: "/app/scripts/install-node.sh"
+      RUST_LOG: "info"

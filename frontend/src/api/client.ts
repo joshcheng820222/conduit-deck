@@ -1,0 +1,190 @@
+import type {
+  CreateNodePayload,
+  CreateRulePayload,
+  ForwardRule,
+  LiveTrafficResponse,
+  McpSettingsView,
+  NodeView,
+  OverviewResponse,
+  RuleDiagResponse,
+  SiteSettingsView,
+  TelegramSettingsView,
+  TestTelegramPayload,
+  UpdateMcpSettingsPayload,
+  UpdateTelegramSettingsPayload,
+  UpgradeNodeResponse,
+} from './types';
+
+const TOKEN_KEY = 'conduit_deck_jwt';
+
+export function getToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function setToken(token: string) {
+  localStorage.setItem(TOKEN_KEY, token);
+}
+
+export function clearToken() {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getToken();
+  const headers = new Headers(init.headers);
+  if (!headers.has('Content-Type') && init.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const resp = await fetch(`/api/v1${path}`, { ...init, headers });
+  if (resp.status === 401 && path !== '/auth/login') {
+    clearToken();
+    window.dispatchEvent(new Event('rd-unauthorized'));
+  }
+
+  const text = await resp.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!resp.ok) {
+    const msg =
+      data && typeof data === 'object' && 'error' in data && typeof (data as { error: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : `请求失败 (HTTP ${resp.status})`;
+    throw new ApiError(resp.status, msg);
+  }
+
+  return data as T;
+}
+
+export const api = {
+  login(password: string) {
+    return request<{ token: string }>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+  },
+  changePassword(current_password: string, new_password: string) {
+    return request<{ ok: boolean }>('/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    });
+  },
+  overview() {
+    return request<OverviewResponse>('/overview');
+  },
+  liveTraffic() {
+    return request<LiveTrafficResponse>('/traffic/live');
+  },
+  listNodes() {
+    return request<NodeView[]>('/nodes');
+  },
+  createNode(payload: CreateNodePayload) {
+    return request<NodeView>('/nodes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateNode(id: number, payload: Partial<CreateNodePayload>) {
+    return request<NodeView>(`/nodes/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteNode(id: number) {
+    return request<{ ok: boolean }>(`/nodes/${id}`, { method: 'DELETE' });
+  },
+  rotateNodeToken(id: number) {
+    return request<NodeView>(`/nodes/${id}/rotate-token`, { method: 'POST' });
+  },
+  upgradeNode(id: number, panelUrl = window.location.origin) {
+    return request<UpgradeNodeResponse>(`/nodes/${id}/upgrade`, {
+      method: 'POST',
+      body: JSON.stringify({ panel_url: panelUrl }),
+    });
+  },
+  listRules() {
+    return request<ForwardRule[]>('/rules');
+  },
+  createRule(payload: CreateRulePayload) {
+    return request<ForwardRule>('/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateRule(id: number, payload: Partial<CreateRulePayload>) {
+    return request<ForwardRule>(`/rules/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteRule(id: number) {
+    return request<{ ok: boolean }>(`/rules/${id}`, { method: 'DELETE' });
+  },
+  toggleRule(id: number) {
+    return request<ForwardRule>(`/rules/${id}/toggle`, { method: 'POST' });
+  },
+  diagnoseRule(id: number) {
+    return request<RuleDiagResponse>(`/rules/${id}/diagnose`, { method: 'POST' });
+  },
+  getTelegramSettings() {
+    return request<TelegramSettingsView>('/notifications/telegram');
+  },
+  updateTelegramSettings(payload: UpdateTelegramSettingsPayload) {
+    return request<TelegramSettingsView>('/notifications/telegram', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  testTelegram(payload: TestTelegramPayload) {
+    return request<TelegramSettingsView>('/notifications/telegram/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  sendTelegramReportNow() {
+    return request<TelegramSettingsView>('/notifications/telegram/report-now', {
+      method: 'POST',
+    });
+  },
+  getSiteSettings() {
+    return request<SiteSettingsView>('/settings/site');
+  },
+  updateSiteSettings(payload: SiteSettingsView) {
+    return request<SiteSettingsView>('/settings/site', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  getMcpSettings() {
+    return request<McpSettingsView>('/settings/mcp');
+  },
+  updateMcpSettings(payload: UpdateMcpSettingsPayload) {
+    return request<McpSettingsView>('/settings/mcp', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  rotateMcpToken() {
+    return request<McpSettingsView>('/settings/mcp/rotate-token', {
+      method: 'POST',
+    });
+  },
+};
