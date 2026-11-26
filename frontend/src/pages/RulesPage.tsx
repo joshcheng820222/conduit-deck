@@ -1,6 +1,8 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Check,
+  Copy,
   HelpCircle,
   Pencil,
   Plus,
@@ -47,6 +49,148 @@ interface RulesPageProps {
   onEdit: (rule: ForwardRule) => void;
   onChanged: () => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
+}
+
+const RULE_GROUP_RANK: Record<RuleGroup, number> = {
+  dedicated_only: 0,
+  with_landing: 1,
+  dns_relay: 2,
+  telegram_relay: 3,
+  other: 4,
+};
+
+function resolveEntryHost(node: NodeView | undefined): string {
+  return node?.public_ip?.trim() || node?.private_ip?.trim() || '';
+}
+
+function resolveIxHost(node: NodeView | undefined): string {
+  return node?.private_ip?.trim() || node?.public_ip?.trim() || '';
+}
+
+function resolveEgressHost(node: NodeView | undefined): string {
+  return node?.public_ip?.trim() || node?.private_ip?.trim() || '';
+}
+
+function formatEndpoint(host: string, port: number | null | undefined): string {
+  const clean = host.trim();
+  if (!clean) {
+    return port ? `未填节点地址:${port}` : '未填节点地址';
+  }
+  if (!port) {
+    return clean;
+  }
+  if (clean.includes(':') && !clean.startsWith('[')) {
+    return `[${clean}]:${port}`;
+  }
+  return `${clean}:${port}`;
+}
+
+interface HopEndpointBoxProps {
+  tone: 'neutral' | 'accent' | 'ok';
+  nodeName: string;
+  port: number | null | undefined;
+  host: string;
+  outboundIp?: string | null;
+  outboundPrefix?: string;
+  copied: boolean;
+  onCopy: (endpoint: string) => void;
+}
+
+function HopEndpointBox({
+  tone,
+  nodeName,
+  port,
+  host,
+  outboundIp,
+  outboundPrefix = '出:',
+  copied,
+  onCopy,
+}: HopEndpointBoxProps) {
+  const cleanHost = host.trim();
+  const endpointText = formatEndpoint(cleanHost, port);
+  const canCopy = Boolean(cleanHost && port);
+  const topLabel = port ? `${nodeName}:${port}` : nodeName;
+
+  const boxStyle: React.CSSProperties =
+    tone === 'accent'
+      ? {
+          backgroundColor: 'var(--accent-soft)',
+          borderColor: 'color-mix(in srgb, var(--accent-soft-fg) 26%, transparent)',
+          color: 'var(--accent-soft-fg)',
+        }
+      : tone === 'ok'
+        ? {
+            backgroundColor: 'var(--ok-soft)',
+            borderColor: 'color-mix(in srgb, var(--ok-soft-fg) 26%, transparent)',
+            color: 'var(--ok-soft-fg)',
+          }
+        : {
+            backgroundColor: 'var(--bg-muted)',
+            borderColor: 'var(--border)',
+            color: 'var(--text-primary)',
+          };
+
+  const inner = (
+    <>
+      <div className="flex items-center justify-between gap-1.5 leading-snug">
+        <span className="font-medium whitespace-nowrap">
+          {topLabel}
+          {outboundIp && (
+            <span className="ml-1 opacity-80">
+              [{outboundPrefix}
+              {outboundIp}]
+            </span>
+          )}
+        </span>
+      </div>
+      <div
+        className="mt-0.5 flex items-center justify-between gap-1.5 text-[11.5px] leading-snug tabular whitespace-nowrap"
+        style={{
+          color: tone === 'neutral' ? 'var(--text-secondary)' : 'inherit',
+          opacity: tone === 'neutral' ? 1 : 0.88,
+        }}
+      >
+        <span>{endpointText}</span>
+        {canCopy &&
+          (copied ? (
+            <Check
+              className="h-3 w-3 shrink-0"
+              style={{ color: tone === 'neutral' ? 'var(--ok)' : 'currentColor' }}
+              strokeWidth={2}
+            />
+          ) : (
+            <Copy
+              className="h-3 w-3 shrink-0 opacity-45 transition-opacity group-hover/hop:opacity-95"
+              strokeWidth={1.75}
+            />
+          ))}
+      </div>
+    </>
+  );
+
+  if (!canCopy) {
+    return (
+      <div
+        style={boxStyle}
+        className="inline-flex flex-col rounded-md border px-2.5 py-1 text-left"
+      >
+        {inner}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onCopy(endpointText)}
+      style={boxStyle}
+      title={`点击复制 ${endpointText}`}
+      aria-label={`复制节点地址 ${endpointText}`}
+      className="group/hop inline-flex flex-col rounded-md border px-2.5 py-1 text-left transition-colors hover:brightness-[0.98] cursor-pointer"
+    >
+      {inner}
+    </button>
+  );
 }
 
 function renderLatencyCell(lat: RuleLatencyReport | undefined, protocol: Protocol) {
@@ -342,10 +486,24 @@ export function RulesPage({
   const [groupFilter, setGroupFilter] = useState<'all' | RuleGroup>('all');
   const [deleting, setDeleting] = useState<ForwardRule | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [diagRule, setDiagRule] = useState<ForwardRule | null>(null);
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagResult, setDiagResult] = useState<RuleDiagResponse | null>(null);
   const [diagError, setDiagError] = useState<string | null>(null);
+
+  const handleCopyEndpoint = async (key: string, endpoint: string) => {
+    try {
+      await navigator.clipboard.writeText(endpoint);
+      setCopiedKey(key);
+      onNotify('ok', `已复制节点地址 ${endpoint}`);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1600);
+    } catch {
+      onNotify('err', '浏览器阻止了剪贴板写入，请直接选中文本复制');
+    }
+  };
 
   const runDiagnose = async (rule: ForwardRule) => {
     setDiagRule(rule);
@@ -370,28 +528,63 @@ export function RulesPage({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return rules.filter((r) => {
+    const matched = rules.filter((r) => {
       if (modeFilter !== 'all' && r.mode !== modeFilter) return false;
       const g = r.rule_group || 'other';
       if (groupFilter !== 'all' && g !== groupFilter) return false;
       if (!q) return true;
-      const entryName = nodeMap.get(r.entry_node_id)?.name ?? '';
-      const exitName = r.exit_node_id ? (nodeMap.get(r.exit_node_id)?.name ?? '') : '';
-      const egressName = r.egress_node_id
-        ? (nodeMap.get(r.egress_node_id)?.name ?? '')
-        : '';
+      const entryNode = nodeMap.get(r.entry_node_id);
+      const exitNode = r.exit_node_id ? nodeMap.get(r.exit_node_id) : undefined;
+      const egressNode = r.egress_node_id ? nodeMap.get(r.egress_node_id) : undefined;
+      const entryName = entryNode?.name ?? '';
+      const exitName = exitNode?.name ?? '';
+      const egressName = egressNode?.name ?? '';
+      const entryHost = resolveEntryHost(entryNode);
+      const exitHost = resolveIxHost(exitNode);
+      const egressHost = resolveEgressHost(egressNode);
       const targetsStr = r.targets.map((t) => `${t.host}:${t.port}`).join(' ');
       return (
         r.name.toLowerCase().includes(q) ||
+        r.remark.toLowerCase().includes(q) ||
         ruleGroupLabel(g).toLowerCase().includes(q) ||
         entryName.toLowerCase().includes(q) ||
         exitName.toLowerCase().includes(q) ||
         egressName.toLowerCase().includes(q) ||
+        entryHost.toLowerCase().includes(q) ||
+        exitHost.toLowerCase().includes(q) ||
+        egressHost.toLowerCase().includes(q) ||
         String(r.listen_port).includes(q) ||
+        (r.ix_port ? String(r.ix_port).includes(q) : false) ||
+        (r.egress_port ? String(r.egress_port).includes(q) : false) ||
         targetsStr.toLowerCase().includes(q)
       );
     });
+
+    return matched.sort((a, b) => {
+      const ga = RULE_GROUP_RANK[a.rule_group || 'other'] ?? 99;
+      const gb = RULE_GROUP_RANK[b.rule_group || 'other'] ?? 99;
+      if (ga !== gb) return ga - gb;
+      return a.id - b.id;
+    });
   }, [rules, modeFilter, groupFilter, query, nodeMap]);
+
+  const groupedSections = useMemo(() => {
+    const map = new Map<RuleGroup, ForwardRule[]>();
+    for (const rule of filtered) {
+      const g: RuleGroup = rule.rule_group || 'other';
+      const list = map.get(g);
+      if (list) {
+        list.push(rule);
+      } else {
+        map.set(g, [rule]);
+      }
+    }
+    return RULE_GROUP_OPTIONS.filter((opt) => map.has(opt.value)).map((opt) => ({
+      group: opt.value,
+      label: opt.label,
+      items: map.get(opt.value)!,
+    }));
+  }, [filtered]);
 
   const handleToggle = async (rule: ForwardRule) => {
     setBusyId(rule.id);
@@ -421,6 +614,8 @@ export function RulesPage({
     }
   };
 
+  const showGroupHeaders = groupFilter === 'all' && groupedSections.length > 0;
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -429,7 +624,7 @@ export function RulesPage({
             专线规则
           </h1>
           <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            一屏编排入口前置、IX 中继端口、逐规则出站源 IP 绑定与多目标故障转移
+            一屏编排入口前置、IX 中继端口、逐规则出站源 IP 绑定与多目标故障转移（点击节点框可直接复制客户端连接地址）
           </p>
         </div>
         <button
@@ -486,7 +681,7 @@ export function RulesPage({
           />
           <input
             className="rd-input pl-8 h-8 text-[12.5px]"
-            placeholder="搜索规则 / 分组 / 节点 / 端口..."
+            placeholder="搜索规则 / 节点 / IP域名 / 端口..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -579,216 +774,228 @@ export function RulesPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)] text-[13px]">
-              {filtered.map((rule) => {
-                const entry = nodeMap.get(rule.entry_node_id);
-                const exit = rule.exit_node_id ? nodeMap.get(rule.exit_node_id) : undefined;
-                const egress = rule.egress_node_id
-                  ? nodeMap.get(rule.egress_node_id)
-                  : undefined;
-                const enabledTargets = rule.targets.filter((t) => t.enabled);
-
-                return (
-                  <tr
-                    key={rule.id}
-                    className={`hover:bg-[var(--bg-muted)]/60 ${
-                      !rule.enabled ? 'opacity-65' : ''
-                    }`}
-                  >
-                    <td className="px-4 py-3 align-top">
-                      <div className="font-medium text-[var(--text-primary)]">
-                        {rule.name}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                        <Badge tone={rule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
-                          {rule.mode === 'ix_chain'
-                            ? rule.egress_node_id
-                              ? 'IX + 出口三跳'
-                              : 'IX 专线'
-                            : rule.egress_node_id
-                              ? '通用 + 出口'
-                              : '直连'}
-                        </Badge>
-                        <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
-                        {rule.remark && (
-                          <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[160px]">
-                            {rule.remark}
+              {groupedSections.map((section) => (
+                <Fragment key={section.group}>
+                  {showGroupHeaders && (
+                    <tr style={{ backgroundColor: 'var(--bg-muted)' }}>
+                      <td colSpan={8} className="px-4 py-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                            {section.label}
                           </span>
-                        )}
-                      </div>
-                    </td>
+                          <span className="font-mono text-[11px] tabular text-[var(--text-secondary)]">
+                            {section.items.length} 条
+                          </span>
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                  {section.items.map((rule) => {
+                    const entry = nodeMap.get(rule.entry_node_id);
+                    const exit = rule.exit_node_id ? nodeMap.get(rule.exit_node_id) : undefined;
+                    const egress = rule.egress_node_id
+                      ? nodeMap.get(rule.egress_node_id)
+                      : undefined;
+                    const enabledTargets = rule.targets.filter((t) => t.enabled);
 
-                    <td className="px-4 py-3 align-top">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <Badge tone="neutral">{protocolLabel(rule.protocol)}</Badge>
-                        <Badge tone="neutral">{lbLabel(rule.load_balance_strategy)}</Badge>
-                      </div>
-                      <div className="mt-1 flex flex-wrap gap-1">
-                        {rule.ix_proxy_protocol && (
-                          <Badge tone="ok">内网 PP v2</Badge>
-                        )}
-                        {rule.egress_proxy_protocol && (
-                          <Badge tone="ok">出口 PP v2</Badge>
-                        )}
-                        {rule.proxy_protocol_send !== 'off' && (
-                          <Badge tone="warn">落地 PP {rule.proxy_protocol_send}</Badge>
-                        )}
-                      </div>
-                    </td>
+                    const entryHost = resolveEntryHost(entry);
+                    const exitHost = resolveIxHost(exit);
+                    const egressHost = resolveEgressHost(egress);
 
-                    <td className="px-4 py-3 align-top font-mono text-[12px]">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          style={{
-                            backgroundColor: 'var(--bg-muted)',
-                            borderColor: 'var(--border)',
-                          }}
-                          className="rounded border px-2 py-0.5 text-[var(--text-primary)]"
-                        >
-                          {entry?.name ?? `#${rule.entry_node_id}`}:{rule.listen_port}
-                          {rule.entry_outbound_ip && (
-                            <span className="ml-1 text-[var(--text-muted)]">
-                              [{rule.entry_outbound_ip}]
-                            </span>
-                          )}
-                        </span>
-
-                        {rule.mode === 'ix_chain' && exit && (
-                          <>
-                            <ArrowRight
-                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                              strokeWidth={1.75}
-                            />
-                            <span
-                              style={{
-                                backgroundColor: 'var(--accent-soft)',
-                                color: 'var(--accent-soft-fg)',
-                              }}
-                              className="rounded px-2 py-0.5 font-medium"
-                            >
-                              {exit.name}:{rule.ix_port}
-                              {rule.exit_outbound_ip && (
-                                <span className="ml-1 opacity-85">
-                                  [出:{rule.exit_outbound_ip}]
-                                </span>
-                              )}
-                            </span>
-                          </>
-                        )}
-
-                        {egress && (
-                          <>
-                            <ArrowRight
-                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                              strokeWidth={1.75}
-                            />
-                            <span
-                              style={{
-                                backgroundColor: 'var(--ok-soft)',
-                                color: 'var(--ok-soft-fg)',
-                              }}
-                              className="rounded px-2 py-0.5 font-medium"
-                            >
-                              {egress.name}:{rule.egress_port}
-                              {rule.egress_outbound_ip && (
-                                <span className="ml-1 opacity-85">
-                                  [出:{rule.egress_outbound_ip}]
-                                </span>
-                              )}
-                            </span>
-                          </>
-                        )}
-
-                        <ArrowRight
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                          strokeWidth={1.75}
-                        />
-
-                        <span className="text-[var(--text-secondary)]">
-                          {enabledTargets.map((t) => `${t.host}:${t.port}`).join(', ')}
-                        </span>
-                      </div>
-                    </td>
-
-                    <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular whitespace-nowrap">
-                      {rule.enabled ? (
-                        renderLatencyCell(latencyMap.get(rule.id), rule.protocol)
-                      ) : (
-                        <span className="text-[var(--text-muted)]">—</span>
-                      )}
-                    </td>
-
-                    <td className="px-4 py-3 align-top text-center whitespace-nowrap">
-                      {renderRuleHealthCell(
-                        rule,
-                        entry,
-                        exit,
-                        egress,
-                        latencyMap.get(rule.id),
-                      )}
-                    </td>
-
-                    <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular text-[var(--text-secondary)] whitespace-nowrap">
-                      <div>↑ {formatBytes(rule.upload_bytes)}</div>
-                      <div className="text-[var(--text-muted)]">
-                        ↓ {formatBytes(rule.download_bytes)}
-                      </div>
-                    </td>
-
-                    <td className="px-4 py-3 align-top text-center">
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={rule.enabled}
-                        aria-label={`切换 ${rule.name} 启用状态`}
-                        disabled={busyId === rule.id}
-                        onClick={() => handleToggle(rule)}
-                        style={{
-                          backgroundColor: rule.enabled
-                            ? 'var(--accent)'
-                            : 'var(--border-strong)',
-                        }}
-                        className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer"
+                    return (
+                      <tr
+                        key={rule.id}
+                        className={`hover:bg-[var(--bg-muted)]/60 ${
+                          !rule.enabled ? 'opacity-65' : ''
+                        }`}
                       >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                            rule.enabled ? 'translate-x-4.5' : 'translate-x-1'
-                          }`}
-                        />
-                      </button>
-                    </td>
+                        <td className="px-4 py-3 align-top">
+                          <div className="font-medium text-[var(--text-primary)]">
+                            {rule.name}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                            <Badge tone={rule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
+                              {rule.mode === 'ix_chain'
+                                ? rule.egress_node_id
+                                  ? 'IX + 出口三跳'
+                                  : 'IX 专线'
+                                : rule.egress_node_id
+                                  ? '通用 + 出口'
+                                  : '直连'}
+                            </Badge>
+                            <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
+                            {rule.remark && (
+                              <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[160px]">
+                                {rule.remark}
+                              </span>
+                            )}
+                          </div>
+                        </td>
 
-                    <td className="px-4 py-3 align-top text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => runDiagnose(rule)}
-                          title="逐跳链路诊断"
-                          aria-label={`诊断链路 ${rule.name}`}
-                          className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent)] cursor-pointer"
-                        >
-                          <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onEdit(rule)}
-                          aria-label={`编辑 ${rule.name}`}
-                          className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                        >
-                          <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeleting(rule)}
-                          aria-label={`删除 ${rule.name}`}
-                          className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
+                        <td className="px-4 py-3 align-top">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <Badge tone="neutral">{protocolLabel(rule.protocol)}</Badge>
+                            <Badge tone="neutral">{lbLabel(rule.load_balance_strategy)}</Badge>
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {rule.ix_proxy_protocol && (
+                              <Badge tone="ok">内网 PP v2</Badge>
+                            )}
+                            {rule.egress_proxy_protocol && (
+                              <Badge tone="ok">出口 PP v2</Badge>
+                            )}
+                            {rule.proxy_protocol_send !== 'off' && (
+                              <Badge tone="warn">落地 PP {rule.proxy_protocol_send}</Badge>
+                            )}
+                          </div>
+                        </td>
+
+                        <td className="px-4 py-3 align-top font-mono text-[12px]">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <HopEndpointBox
+                              tone="neutral"
+                              nodeName={entry?.name ?? `#${rule.entry_node_id}`}
+                              port={rule.listen_port}
+                              host={entryHost}
+                              outboundIp={rule.entry_outbound_ip}
+                              outboundPrefix="出:"
+                              copied={copiedKey === `entry-${rule.id}`}
+                              onCopy={(ep) => handleCopyEndpoint(`entry-${rule.id}`, ep)}
+                            />
+
+                            {rule.mode === 'ix_chain' && exit && (
+                              <>
+                                <ArrowRight
+                                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                                  strokeWidth={1.75}
+                                />
+                                <HopEndpointBox
+                                  tone="accent"
+                                  nodeName={exit.name}
+                                  port={rule.ix_port}
+                                  host={exitHost}
+                                  outboundIp={rule.exit_outbound_ip}
+                                  outboundPrefix="出:"
+                                  copied={copiedKey === `exit-${rule.id}`}
+                                  onCopy={(ep) => handleCopyEndpoint(`exit-${rule.id}`, ep)}
+                                />
+                              </>
+                            )}
+
+                            {egress && (
+                              <>
+                                <ArrowRight
+                                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                                  strokeWidth={1.75}
+                                />
+                                <HopEndpointBox
+                                  tone="ok"
+                                  nodeName={egress.name}
+                                  port={rule.egress_port}
+                                  host={egressHost}
+                                  outboundIp={rule.egress_outbound_ip}
+                                  outboundPrefix="出:"
+                                  copied={copiedKey === `egress-${rule.id}`}
+                                  onCopy={(ep) => handleCopyEndpoint(`egress-${rule.id}`, ep)}
+                                />
+                              </>
+                            )}
+
+                            <ArrowRight
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                              strokeWidth={1.75}
+                            />
+
+                            <span className="text-[var(--text-secondary)] leading-snug">
+                              {enabledTargets
+                                .map((t) => formatEndpoint(t.host, t.port))
+                                .join(', ')}
+                            </span>
+                          </div>
+                        </td>
+
+                        <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular whitespace-nowrap">
+                          {rule.enabled ? (
+                            renderLatencyCell(latencyMap.get(rule.id), rule.protocol)
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+
+                        <td className="px-4 py-3 align-top text-center whitespace-nowrap">
+                          {renderRuleHealthCell(
+                            rule,
+                            entry,
+                            exit,
+                            egress,
+                            latencyMap.get(rule.id),
+                          )}
+                        </td>
+
+                        <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular text-[var(--text-secondary)] whitespace-nowrap">
+                          <div>↑ {formatBytes(rule.upload_bytes)}</div>
+                          <div className="text-[var(--text-muted)]">
+                            ↓ {formatBytes(rule.download_bytes)}
+                          </div>
+                        </td>
+
+                        <td className="px-4 py-3 align-top text-center">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={rule.enabled}
+                            aria-label={`切换 ${rule.name} 启用状态`}
+                            disabled={busyId === rule.id}
+                            onClick={() => handleToggle(rule)}
+                            style={{
+                              backgroundColor: rule.enabled
+                                ? 'var(--accent)'
+                                : 'var(--border-strong)',
+                            }}
+                            className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer"
+                          >
+                            <span
+                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                rule.enabled ? 'translate-x-4.5' : 'translate-x-1'
+                              }`}
+                            />
+                          </button>
+                        </td>
+
+                        <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => runDiagnose(rule)}
+                              title="逐跳链路诊断"
+                              aria-label={`诊断链路 ${rule.name}`}
+                              className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent)] cursor-pointer"
+                            >
+                              <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onEdit(rule)}
+                              aria-label={`编辑 ${rule.name}`}
+                              className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeleting(rule)}
+                              aria-label={`删除 ${rule.name}`}
+                              className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </Fragment>
+              ))}
             </tbody>
           </table>
         </div>
