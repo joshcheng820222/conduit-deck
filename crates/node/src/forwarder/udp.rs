@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,37 +9,21 @@ use dashmap::DashMap;
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
+use super::admission::{SourceAdmissionGuard, SourceAdmissionLimiter};
 use super::outbound;
 use super::selector::TargetSelector;
+use super::udp_batch::{self, UdpConnectedBatch, UdpInboundBatch};
 use crate::metrics::{ConnectionTracker, TrafficCounter};
 
-const UDP_BUF_SIZE: usize = 65535;
 const UDP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_SESSIONS_PER_IP: usize = 1024;
 const MAX_TOTAL_SESSIONS: usize = 16384;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum SourceKey {
-    V4(Ipv4Addr),
-    V6Prefix64(u64),
-}
-
-impl SourceKey {
-    fn of(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(v4) => Self::V4(v4),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => Self::V4(v4),
-                None => Self::V6Prefix64((u128::from(v6) >> 64) as u64),
-            },
-        }
-    }
-}
-
 struct UdpSession {
     outbound: Arc<UdpSocket>,
-    last_active: Instant,
+    last_active_ms: Arc<AtomicU64>,
+    _admission: SourceAdmissionGuard,
     _stop: oneshot::Sender<()>,
 }
 
@@ -61,13 +46,19 @@ pub async fn serve_udp_listener(
         source_ipv4
     );
 
+    let epoch = Instant::now();
+    let admission = SourceAdmissionLimiter::new(MAX_SESSIONS_PER_IP, MAX_TOTAL_SESSIONS);
     let sessions: Arc<DashMap<SocketAddr, UdpSession>> = Arc::new(DashMap::new());
     let sessions_cleanup = Arc::clone(&sessions);
+    let timeout_ms = UDP_SESSION_TIMEOUT.as_millis() as u64;
     let sweeper = tokio::spawn(async move {
         let mut tick = tokio::time::interval(CLEANUP_INTERVAL);
         loop {
             tick.tick().await;
-            sessions_cleanup.retain(|_, s| s.last_active.elapsed() < UDP_SESSION_TIMEOUT);
+            let now_ms = epoch.elapsed().as_millis() as u64;
+            sessions_cleanup.retain(|_, s| {
+                now_ms.saturating_sub(s.last_active_ms.load(Ordering::Relaxed)) < timeout_ms
+            });
         }
     });
 
@@ -81,53 +72,61 @@ pub async fn serve_udp_listener(
     let _guard = Guard(sweeper.abort_handle(), Arc::clone(&sessions));
 
     let bytes = counter.handle(rule_id);
-    let mut buf = vec![0u8; UDP_BUF_SIZE];
+    let mut rx_batch = UdpInboundBatch::new();
 
     loop {
-        let (n, client_addr) = inbound.recv_from(&mut buf).await?;
-        let payload = &buf[..n];
+        let count = rx_batch.recv_batch(&inbound).await?;
+        if count == 0 {
+            continue;
+        }
+        let now_ms = epoch.elapsed().as_millis() as u64;
+        let mut idx = 0usize;
 
-        let existing = sessions.get_mut(&client_addr).map(|mut entry| {
-            entry.last_active = Instant::now();
-            Arc::clone(&entry.outbound)
-        });
+        while idx < count {
+            let (_, client_addr) = rx_batch.packet(idx);
+            let run_start = idx;
+            idx += 1;
 
-        let out_sock = if let Some(sock) = existing {
-            sock
-        } else {
-            if sessions.len() >= MAX_TOTAL_SESSIONS {
-                continue;
-            }
-            let src_key = SourceKey::of(client_addr.ip());
-            let same_ip_count = sessions
-                .iter()
-                .filter(|r| SourceKey::of(r.key().ip()) == src_key)
-                .count();
-            if same_ip_count >= MAX_SESSIONS_PER_IP {
-                continue;
+            while idx < count && rx_batch.packet(idx).1 == client_addr {
+                idx += 1;
             }
 
-            let Some(sock) = create_session(
-                &inbound,
-                client_addr,
-                &targets,
-                &selector,
-                source_ipv4,
-                &sessions,
-                bytes.clone(),
-                Arc::clone(&connections),
-            )
-            .await
-            else {
-                continue;
+            let existing = sessions.get(&client_addr).map(|entry| {
+                entry.last_active_ms.store(now_ms, Ordering::Relaxed);
+                Arc::clone(&entry.outbound)
+            });
+
+            let out_sock = if let Some(sock) = existing {
+                sock
+            } else {
+                let Some(admission_guard) = admission.try_acquire(client_addr.ip()) else {
+                    continue;
+                };
+                let Some(sock) = create_session(
+                    &inbound,
+                    client_addr,
+                    &targets,
+                    &selector,
+                    source_ipv4,
+                    &sessions,
+                    epoch,
+                    now_ms,
+                    admission_guard,
+                    bytes.clone(),
+                    Arc::clone(&connections),
+                )
+                .await
+                else {
+                    continue;
+                };
+                sock
             };
-            sock
-        };
 
-        if let Err(e) = out_sock.send(payload).await {
-            tracing::debug!("UDP rule {} send err for {}: {}", rule_id, client_addr, e);
-        } else {
-            bytes.add_upload(n as u64);
+            let sent =
+                udp_batch::send_connected_range(&out_sock, &rx_batch, run_start..idx).await;
+            if sent > 0 {
+                bytes.add_upload(sent);
+            }
         }
     }
 }
@@ -140,6 +139,9 @@ async fn create_session(
     selector: &TargetSelector,
     source_ipv4: Option<Ipv4Addr>,
     sessions: &Arc<DashMap<SocketAddr, UdpSession>>,
+    epoch: Instant,
+    now_ms: u64,
+    admission_guard: SourceAdmissionGuard,
     bytes: crate::metrics::RuleTrafficHandle,
     connections: Arc<ConnectionTracker>,
 ) -> Option<Arc<UdpSocket>> {
@@ -158,7 +160,11 @@ async fn create_session(
             }
         };
         let target_addr = match source_ipv4 {
-            Some(_) => addrs.iter().copied().find(SocketAddr::is_ipv4).unwrap_or(addrs[0]),
+            Some(_) => addrs
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv4)
+                .unwrap_or(addrs[0]),
             None => addrs[0],
         };
         resolved_cache.insert(idx, target_addr);
@@ -179,17 +185,19 @@ async fn create_session(
     }
 
     let sock = Arc::new(chosen_sock?);
+    let last_active_ms = Arc::new(AtomicU64::new(now_ms));
     let (stop_tx, mut stop_rx) = oneshot::channel();
 
     match sessions.entry(client_addr) {
-        Entry::Occupied(mut e) => {
-            e.get_mut().last_active = Instant::now();
+        Entry::Occupied(e) => {
+            e.get().last_active_ms.store(now_ms, Ordering::Relaxed);
             return Some(Arc::clone(&e.get().outbound));
         }
         Entry::Vacant(e) => {
             e.insert(UdpSession {
                 outbound: Arc::clone(&sock),
-                last_active: Instant::now(),
+                last_active_ms: Arc::clone(&last_active_ms),
+                _admission: admission_guard,
                 _stop: stop_tx,
             });
         }
@@ -197,22 +205,22 @@ async fn create_session(
 
     let inbound_reply = Arc::clone(inbound);
     let outbound_read = Arc::clone(&sock);
-    let sessions_ref = Arc::clone(sessions);
 
     tokio::spawn(async move {
         let _conn_guard = connections.enter();
-        let mut reply_buf = vec![0u8; UDP_BUF_SIZE];
+        let mut reply_batch = UdpConnectedBatch::new();
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
-                res = outbound_read.recv(&mut reply_buf) => {
+                res = reply_batch.recv_batch(&outbound_read) => {
                     match res {
-                        Ok(n) => {
-                            if let Some(mut s) = sessions_ref.get_mut(&client_addr) {
-                                s.last_active = Instant::now();
-                            }
-                            if inbound_reply.send_to(&reply_buf[..n], client_addr).await.is_ok() {
-                                bytes.add_download(n as u64);
+                        Ok(0) => continue,
+                        Ok(_) => {
+                            let active_ms = epoch.elapsed().as_millis() as u64;
+                            last_active_ms.store(active_ms, Ordering::Relaxed);
+                            let sent = udp_batch::send_to_burst(&inbound_reply, &reply_batch, client_addr).await;
+                            if sent > 0 {
+                                bytes.add_download(sent);
                             }
                         }
                         Err(_) => break,
@@ -223,4 +231,75 @@ async fn create_session(
     });
 
     Some(sock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conduit_deck_shared::models::LoadBalanceStrategy;
+
+    #[tokio::test]
+    async fn forwards_udp_bursts_and_tracks_exact_upload_download_bytes() {
+        let echo = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind echo"));
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = {
+            let echo = Arc::clone(&echo);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, peer)) = echo.recv_from(&mut buf).await {
+                    let _ = echo.send_to(&buf[..n], peer).await;
+                }
+            })
+        };
+
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind relay"));
+        let relay_addr = relay.local_addr().unwrap();
+        let counter = Arc::new(TrafficCounter::new());
+        let connections = Arc::new(ConnectionTracker::new());
+        let selector = Arc::new(TargetSelector::new(LoadBalanceStrategy::First, 1));
+
+        let relay_task = tokio::spawn(serve_udp_listener(
+            Arc::clone(&relay),
+            vec![echo_addr.to_string()],
+            selector,
+            Arc::clone(&counter),
+            connections,
+            42,
+            None,
+        ));
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        let payloads: Vec<Vec<u8>> = (0..8)
+            .map(|i| format!("packet-burst-{i:02}-payload").into_bytes())
+            .collect();
+        let expected_bytes: u64 = payloads.iter().map(|p| p.len() as u64).sum();
+
+        for p in &payloads {
+            client.send_to(p, relay_addr).await.unwrap();
+        }
+
+        let mut received = 0usize;
+        let mut total_rx_bytes = 0u64;
+        let mut buf = [0u8; 2048];
+        for _ in 0..payloads.len() {
+            let (n, _) = tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                .await
+                .expect("udp echo timeout")
+                .expect("udp recv");
+            received += 1;
+            total_rx_bytes += n as u64;
+        }
+
+        assert_eq!(received, payloads.len());
+        assert_eq!(total_rx_bytes, expected_bytes);
+
+        let deltas = counter.drain_deltas();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].rule_id, 42);
+        assert_eq!(deltas[0].upload, expected_bytes);
+        assert_eq!(deltas[0].download, expected_bytes);
+
+        relay_task.abort();
+        echo_task.abort();
+    }
 }

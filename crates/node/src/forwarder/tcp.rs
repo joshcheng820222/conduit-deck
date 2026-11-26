@@ -7,6 +7,7 @@ use conduit_deck_shared::protocol::ProxyProtocolConfig;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 
+use super::admission::SourceAdmissionLimiter;
 use super::outbound;
 use super::proxy_protocol;
 use super::selector::TargetSelector;
@@ -16,6 +17,8 @@ use crate::metrics::{ConnectionTracker, TrafficCounter};
 const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const SINGLE_TARGET_DIAL_BUDGET: Duration = Duration::from_secs(5);
 const TOTAL_DIAL_BUDGET: Duration = Duration::from_secs(12);
+const MAX_CONNS_PER_IP: usize = 1024;
+const MAX_TOTAL_CONNS: usize = 16384;
 
 pub async fn serve_tcp_listener(
     listener: TcpListener,
@@ -37,9 +40,21 @@ pub async fn serve_tcp_listener(
         source_ipv4
     );
 
+    let admission = SourceAdmissionLimiter::new(MAX_CONNS_PER_IP, MAX_TOTAL_CONNS);
+
     loop {
         match listener.accept().await {
             Ok((inbound, client_addr)) => {
+                let Some(admission_guard) = admission.try_acquire(client_addr.ip()) else {
+                    tracing::debug!(
+                        "TCP rule {} admission limit reached for {}, dropping connection",
+                        rule_id,
+                        client_addr
+                    );
+                    drop(inbound);
+                    continue;
+                };
+
                 let _ = inbound.set_nodelay(true);
                 outbound::apply_keepalive(&inbound);
 
@@ -50,6 +65,7 @@ pub async fn serve_tcp_listener(
                 let proxy_protocol = Arc::clone(&proxy_protocol);
 
                 tokio::spawn(async move {
+                    let _admission = admission_guard;
                     let _conn_guard = connections.enter();
                     if let Err(e) = handle_tcp_connection(
                         inbound,

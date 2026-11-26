@@ -14,6 +14,7 @@ import type {
   ForwardRule,
   HealthLevel,
   NodeView,
+  Protocol,
   RuleDiagHop,
   RuleDiagResponse,
   RuleGroup,
@@ -48,8 +49,16 @@ interface RulesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-function renderLatencyCell(lat: RuleLatencyReport | undefined) {
+function renderLatencyCell(lat: RuleLatencyReport | undefined, protocol: Protocol) {
   if (!lat) {
+    if (protocol === 'udp') {
+      return (
+        <div>
+          <div className="text-[var(--text-secondary)]">纯 UDP 免握测</div>
+          <div className="text-[11px] text-[var(--text-muted)]">支持右侧逐跳诊断</div>
+        </div>
+      );
+    }
     return (
       <div>
         <div className="text-[var(--text-muted)]">等待上报</div>
@@ -302,7 +311,7 @@ function DiagHopCard({ hop }: { hop: RuleDiagHop }) {
                           }}
                         >
                           {item.ok
-                            ? `[${idx}] 用时 ${item.latency_ms ?? 0} ms 地址: ${item.target}`
+                            ? `[${idx}] ${item.latency_ms !== null ? `用时 ${item.latency_ms} ms` : '投递正常'} 地址: ${item.target}${item.detail ? ` (${item.detail})` : ''}`
                             : `[${idx}] 失败 地址: ${item.target} (${item.error || '连接失败'})`}
                         </div>
                       ))}
@@ -702,7 +711,7 @@ export function RulesPage({
 
                     <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular whitespace-nowrap">
                       {rule.enabled ? (
-                        renderLatencyCell(latencyMap.get(rule.id))
+                        renderLatencyCell(latencyMap.get(rule.id), rule.protocol)
                       ) : (
                         <span className="text-[var(--text-muted)]">—</span>
                       )}

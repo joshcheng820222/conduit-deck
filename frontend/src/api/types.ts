@@ -275,6 +275,7 @@ export interface DiagTargetResult {
   ok: boolean;
   latency_ms: number | null;
   error?: string | null;
+  detail?: string | null;
 }
 
 export interface RuleDiagHop {

@@ -1889,6 +1889,7 @@ async fn diagnose_rule(
         .map(|t| format_host_port(&t.host, t.port))
         .collect();
 
+    let rule_proto = rule.protocol;
     let final_specs = |bind_ip: &Option<String>| -> (Vec<DiagTargetSpec>, Option<String>) {
         if enabled_targets.is_empty() {
             (
@@ -1901,6 +1902,7 @@ async fn diagnose_rule(
                 .map(|t| DiagTargetSpec {
                     target: t.clone(),
                     outbound_bind_ipv4: bind_ip.clone(),
+                    protocol: rule_proto,
                 })
                 .collect();
             (specs, None)
@@ -1921,6 +1923,7 @@ async fn diagnose_rule(
                         vec![DiagTargetSpec {
                             target: format_host_port(host, port),
                             outbound_bind_ipv4: bind_ip.clone(),
+                            protocol: rule_proto,
                         }],
                         None,
                     )
@@ -1989,6 +1992,7 @@ async fn diagnose_rule(
                             vec![DiagTargetSpec {
                                 target: format_host_port(ix_host, port),
                                 outbound_bind_ipv4: rule.entry_outbound_ip.clone(),
+                                protocol: rule_proto,
                             }],
                             None,
                         )
@@ -2113,7 +2117,7 @@ async fn node_report(
         let rules = state.db.list_rules().await?;
         let entry_rule_ids: HashSet<i64> = rules
             .into_iter()
-            .filter(|r| r.entry_node_id == node.id)
+            .filter(|r| r.entry_node_id == node.id && r.protocol != Protocol::Udp)
             .map(|r| r.id)
             .collect();
         state

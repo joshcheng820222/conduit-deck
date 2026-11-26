@@ -5,9 +5,11 @@ mod metrics;
 mod probe;
 mod proxy;
 mod security;
+mod systemd;
 mod terminal;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
@@ -23,6 +25,27 @@ use crate::probe::{run_probe_loop, LatencyProber};
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
+
+    if let Some(arg) = std::env::args().nth(1) {
+        match arg.as_str() {
+            "--version" | "-V" => {
+                println!("conduit-deck-node {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--self-check" => {
+                if let Err(err) = NodeConfig::validate_preflight_env() {
+                    eprintln!("conduit-deck-node self-check failed: {err}");
+                    std::process::exit(1);
+                }
+                println!(
+                    "conduit-deck-node {} self-check ok",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -81,8 +104,57 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.poll_interval,
     ));
 
+    if let Err(e) = systemd::notify_ready(&format!(
+        "Forwarding active (v{})",
+        env!("CARGO_PKG_VERSION")
+    )) {
+        tracing::warn!("systemd READY notification failed: {}", e);
+    }
+
+    let watchdog_task = systemd::watchdog_ping_interval().map(|interval| {
+        let manager_ref = Arc::clone(&manager);
+        let conns_ref = Arc::clone(&connections);
+        let ws_abort = ws_task.abort_handle();
+        let probe_abort = probe_task.abort_handle();
+        let poll_abort = poll_task.abort_handle();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            loop {
+                ticker.tick().await;
+                if ws_abort.is_finished() || probe_abort.is_finished() || poll_abort.is_finished() {
+                    tracing::error!(
+                        "core loop terminated unexpectedly; withholding systemd watchdog heartbeat"
+                    );
+                    break;
+                }
+                match tokio::time::timeout(Duration::from_secs(5), manager_ref.lock()).await {
+                    Ok(_guard) => {
+                        let status = format!(
+                            "Forwarding active (v{}, conns={})",
+                            env!("CARGO_PKG_VERSION"),
+                            conns_ref.count()
+                        );
+                        if let Err(e) = systemd::notify_watchdog(&status) {
+                            tracing::warn!("systemd WATCHDOG ping failed: {}", e);
+                        }
+                    }
+                    Err(_) => {
+                        tracing::error!(
+                            "ForwarderManager mutex wedged >5s; withholding systemd watchdog heartbeat"
+                        );
+                        break;
+                    }
+                }
+            }
+        })
+    });
+
     wait_shutdown().await;
+    let _ = systemd::notify_stopping();
     tracing::info!("shutting down conduit-deck-node");
+    if let Some(wd) = watchdog_task {
+        wd.abort();
+    }
     ws_task.abort();
     probe_task.abort();
     poll_task.abort();

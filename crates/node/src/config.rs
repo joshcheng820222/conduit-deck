@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use crate::proxy::{parse_proxy_url, ProxyConfig};
@@ -16,6 +16,56 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
+    /// Validate optional host/network environment variables during `--self-check`
+    /// without binding sockets or requiring runtime panel credentials.
+    pub fn validate_preflight_env() -> Result<(), String> {
+        if let Ok(v4) = std::env::var("LISTEN_IPV4") {
+            let trimmed = v4.trim();
+            if !trimmed.is_empty() {
+                let ip = trimmed
+                    .parse::<IpAddr>()
+                    .map_err(|e| format!("invalid LISTEN_IPV4 '{trimmed}': {e}"))?;
+                if !ip.is_ipv4() {
+                    return Err(format!("LISTEN_IPV4 '{trimmed}' must be an IPv4 address"));
+                }
+            }
+        }
+
+        if let Ok(v6) = std::env::var("LISTEN_IPV6") {
+            let trimmed = v6.trim();
+            if !trimmed.is_empty() {
+                let ip = trimmed
+                    .parse::<IpAddr>()
+                    .map_err(|e| format!("invalid LISTEN_IPV6 '{trimmed}': {e}"))?;
+                if !ip.is_ipv6() {
+                    return Err(format!("LISTEN_IPV6 '{trimmed}' must be an IPv6 address"));
+                }
+            }
+        }
+
+        if let Ok(out_v4) = std::env::var("OUTBOUND_BIND_IPV4") {
+            let trimmed = out_v4.trim();
+            if !trimmed.is_empty() {
+                trimmed
+                    .parse::<Ipv4Addr>()
+                    .map_err(|e| format!("invalid OUTBOUND_BIND_IPV4 '{trimmed}': {e}"))?;
+            }
+        }
+
+        for key in ["CONTROL_PROXY", "ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY"] {
+            if let Ok(raw) = std::env::var(key) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    parse_proxy_url(trimmed)
+                        .map_err(|e| format!("invalid proxy URL in {key}: {e}"))?;
+                    break;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     pub fn load() -> Self {
         let panel_url = std::env::var("PANEL_URL")
             .ok()

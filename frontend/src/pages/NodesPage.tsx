@@ -42,6 +42,12 @@ interface NodesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
+const TARGET_NODE_VERSION = '1.1.0';
+
+function isNodeOutdated(n: NodeView): boolean {
+  return !n.security_health || n.node_version !== TARGET_NODE_VERSION;
+}
+
 export function NodesPage({
   nodes,
   loading,
@@ -75,7 +81,7 @@ export function NodesPage({
 
   const onlineNodes = useMemo(() => nodes.filter((n) => n.online), [nodes]);
   const pendingUpgradeCount = useMemo(
-    () => onlineNodes.filter((n) => !n.security_health).length,
+    () => onlineNodes.filter(isNodeOutdated).length,
     [onlineNodes],
   );
   const batchTargets = useMemo(() => {
@@ -83,7 +89,7 @@ export function NodesPage({
       if (batchRole !== 'all' && n.role !== batchRole) return false;
       const stack = n.ip_stack || 'ipv4';
       if (batchIpStack !== 'all' && stack !== batchIpStack) return false;
-      if (batchPendingOnly && n.security_health) return false;
+      if (batchPendingOnly && !isNodeOutdated(n)) return false;
       return true;
     });
   }, [onlineNodes, batchRole, batchIpStack, batchPendingOnly]);
@@ -91,7 +97,7 @@ export function NodesPage({
   const openBatchUpgrade = () => {
     setBatchRole(roleFilter);
     setBatchIpStack('all');
-    setBatchPendingOnly(onlineNodes.some((n) => !n.security_health));
+    setBatchPendingOnly(onlineNodes.some(isNodeOutdated));
     setBatchStatuses({});
     setBatchOpen(true);
   };
@@ -685,7 +691,9 @@ export function NodesPage({
                   onChange={(e) => setBatchPendingOnly(e.target.checked)}
                   className="h-3.5 w-3.5 rounded accent-[var(--accent)]"
                 />
-                <span>仅升级尚未上报内核健康遥测的节点（待更新 {pendingUpgradeCount} 台）</span>
+                <span>
+                  仅升级低于最新版本的节点（待升至 v{TARGET_NODE_VERSION}：{pendingUpgradeCount} 台）
+                </span>
               </label>
 
               <div

@@ -22,6 +22,7 @@ COPY --from=rust-builder /src/target/release/conduit-deck-node /app/downloads/co
 COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
 COPY scripts/install-node.sh /app/scripts/install-node.sh
 RUN chmod +x /app/conduit-deck-panel /app/downloads/conduit-deck-node-linux-amd64 /app/scripts/install-node.sh \
+    && ln -sf conduit-deck-node-linux-amd64 /app/downloads/relay-desk-node-linux-amd64 \
     && mkdir -p /data
 
 ENV LISTEN_ADDR=0.0.0.0:18900 \

@@ -44,11 +44,17 @@ pub struct NodeConfigResponse {
     pub listeners: Vec<ListenerConfig>,
 }
 
+fn default_diag_protocol() -> Protocol {
+    Protocol::Tcp
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagTargetSpec {
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbound_bind_ipv4: Option<String>,
+    #[serde(default = "default_diag_protocol")]
+    pub protocol: Protocol,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +64,8 @@ pub struct DiagTargetResult {
     pub latency_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -6,7 +6,7 @@ NODE_TOKEN=""
 LISTEN_IPV4="0.0.0.0"
 LISTEN_IPV6=""
 OUTBOUND_BIND_IPV4=""
-CONTROL_PROXY="${CONTROL_PROXY:-}"
+CONTROL_PROXY="${CONTROL_PROXY:-${NYA_PROXY:-}}"
 SERVICE_NAME="conduit-deck-node"
 UNINSTALL=0
 
@@ -96,10 +96,11 @@ if [[ -z "$SERVICE_NAME" || "$SERVICE_NAME" =~ [/[:space:]] || "$SERVICE_NAME" =
 fi
 
 INSTALL_DIR="/opt/${SERVICE_NAME}"
+UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
   systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
-  rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
+  rm -f "$UNIT_FILE"
   rm -rf "$INSTALL_DIR"
   systemctl daemon-reload
   echo "Done: ${SERVICE_NAME} uninstalled (${INSTALL_DIR} removed)."
@@ -120,7 +121,12 @@ fi
 
 PANEL_URL="${PANEL_URL%/}"
 BIN_PATH="${INSTALL_DIR}/conduit-deck-node"
-TMP_BIN="${BIN_PATH}.tmp"
+TMP_BIN="${BIN_PATH}.new.$$"
+
+cleanup_tmp() {
+  rm -f "$TMP_BIN"
+}
+trap cleanup_tmp EXIT
 
 mkdir -p "$INSTALL_DIR"
 
@@ -131,11 +137,82 @@ fi
 
 echo "Downloading conduit-deck-node from ${PANEL_URL}/downloads/conduit-deck-node-linux-amd64 ..."
 curl "${CURL_ARGS[@]}" -o "$TMP_BIN" "${PANEL_URL}/downloads/conduit-deck-node-linux-amd64"
-chmod +x "$TMP_BIN"
+chmod 755 "$TMP_BIN"
+
+echo "Running candidate binary preflight (--self-check) ..."
+if ! LISTEN_IPV4="$LISTEN_IPV4" \
+     LISTEN_IPV6="$LISTEN_IPV6" \
+     OUTBOUND_BIND_IPV4="$OUTBOUND_BIND_IPV4" \
+     CONTROL_PROXY="$CONTROL_PROXY" \
+     "$TMP_BIN" --self-check; then
+  echo "ERROR: Candidate binary preflight failed; live ${SERVICE_NAME} was left untouched." >&2
+  exit 1
+fi
+
+HAD_PREV_BIN=0
+WAS_ACTIVE=0
+LEGACY_MATCHED=()
+LEGACY_STOPPED=()
+
+for legacy_svc in conduit-deck-node relay-desk-node relay-desk-entry relay-desk-exit relay-desk-relay relay-desk-egress; do
+  if [[ "$legacy_svc" != "$SERVICE_NAME" && -f "/opt/${legacy_svc}/start.sh" ]] && grep -Fq "export NODE_TOKEN=\"${NODE_TOKEN}\"" "/opt/${legacy_svc}/start.sh"; then
+    LEGACY_MATCHED+=("$legacy_svc")
+    if [[ ! -f "${INSTALL_DIR}/config-cache.json" && -f "/opt/${legacy_svc}/config-cache.json" ]]; then
+      cp -fp "/opt/${legacy_svc}/config-cache.json" "${INSTALL_DIR}/config-cache.json"
+    fi
+    if [[ -z "$OUTBOUND_BIND_IPV4" ]]; then
+      prev_out="$(sed -n 's/^export OUTBOUND_BIND_IPV4="\([^"]*\)"$/\1/p' "/opt/${legacy_svc}/start.sh" | head -n1 || true)"
+      [[ -n "$prev_out" ]] && OUTBOUND_BIND_IPV4="$prev_out"
+    fi
+  fi
+done
+
+if [[ -f "$BIN_PATH" ]]; then
+  cp -fp "$BIN_PATH" "${BIN_PATH}.bak"
+  HAD_PREV_BIN=1
+fi
+[[ -f "${INSTALL_DIR}/env.sh" ]] && cp -fp "${INSTALL_DIR}/env.sh" "${INSTALL_DIR}/env.sh.bak"
+[[ -f "${INSTALL_DIR}/start.sh" ]] && cp -fp "${INSTALL_DIR}/start.sh" "${INSTALL_DIR}/start.sh.bak"
+[[ -f "$UNIT_FILE" ]] && cp -fp "$UNIT_FILE" "${INSTALL_DIR}/service.unit.bak"
 
 if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+  WAS_ACTIVE=1
   systemctl stop "$SERVICE_NAME"
 fi
+
+for legacy_svc in "${LEGACY_MATCHED[@]+"${LEGACY_MATCHED[@]}"}"; do
+  if [[ -n "$legacy_svc" ]] && systemctl is-active --quiet "$legacy_svc" 2>/dev/null; then
+    echo "Stopping legacy service ${legacy_svc} (matching token) prior to activating ${SERVICE_NAME} ..."
+    systemctl stop "$legacy_svc"
+    LEGACY_STOPPED+=("$legacy_svc")
+  fi
+done
+
+rollback_upgrade() {
+  echo "ERROR: ${SERVICE_NAME} failed post-upgrade verification; rolling back to previous installation ..." >&2
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  if [[ "$HAD_PREV_BIN" -eq 1 ]]; then
+    [[ -f "${BIN_PATH}.bak" ]] && mv -f "${BIN_PATH}.bak" "$BIN_PATH"
+    [[ -f "${INSTALL_DIR}/env.sh.bak" ]] && mv -f "${INSTALL_DIR}/env.sh.bak" "${INSTALL_DIR}/env.sh"
+    [[ -f "${INSTALL_DIR}/start.sh.bak" ]] && mv -f "${INSTALL_DIR}/start.sh.bak" "${INSTALL_DIR}/start.sh"
+    [[ -f "${INSTALL_DIR}/service.unit.bak" ]] && mv -f "${INSTALL_DIR}/service.unit.bak" "$UNIT_FILE"
+    systemctl daemon-reload
+    if [[ "$WAS_ACTIVE" -eq 1 ]]; then
+      systemctl enable --now "$SERVICE_NAME" || true
+    fi
+  else
+    systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+    rm -f "$UNIT_FILE"
+    systemctl daemon-reload
+  fi
+  for legacy_svc in "${LEGACY_STOPPED[@]+"${LEGACY_STOPPED[@]}"}"; do
+    if [[ -n "$legacy_svc" ]]; then
+      echo "Restoring legacy service ${legacy_svc} ..." >&2
+      systemctl start "$legacy_svc" || true
+    fi
+  done
+  echo "Rollback completed." >&2
+}
 
 mv -f "$TMP_BIN" "$BIN_PATH"
 
@@ -175,34 +252,55 @@ exec "${BIN_PATH}"
 EOF
 chmod 700 "${INSTALL_DIR}/start.sh"
 
-cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
+cat > "$UNIT_FILE" <<EOF
 [Unit]
 Description=ConduitDeck Forwarding Node (${SERVICE_NAME})
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=all
+WatchdogSec=30s
 WorkingDirectory=${INSTALL_DIR}
 ExecStart=/bin/bash ${INSTALL_DIR}/start.sh
 Restart=always
 RestartSec=3
-LimitNOFILE=65536
+TimeoutStopSec=10s
+LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-# Migrate from legacy single-service name `conduit-deck-node` only if it owns the same token,
-# so installing a second role on the same host does not disturb other running roles.
-if [[ "$SERVICE_NAME" != "conduit-deck-node" ]] && [[ -f /opt/conduit-deck-node/start.sh ]] && grep -Fq "export NODE_TOKEN=\"${NODE_TOKEN}\"" /opt/conduit-deck-node/start.sh; then
-  echo "Migrating legacy conduit-deck-node service (matching token) to ${SERVICE_NAME}..."
-  systemctl disable --now conduit-deck-node 2>/dev/null || true
-  rm -f /etc/systemd/system/conduit-deck-node.service
-  rm -rf /opt/conduit-deck-node
+systemctl daemon-reload
+if ! systemctl enable --now "$SERVICE_NAME"; then
+  if [[ "$HAD_PREV_BIN" -eq 1 || "${#LEGACY_STOPPED[@]}" -gt 0 ]]; then
+    rollback_upgrade
+  fi
+  exit 1
 fi
 
-systemctl daemon-reload
-systemctl enable --now "$SERVICE_NAME"
+sleep 2
+if ! systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+  if [[ "$HAD_PREV_BIN" -eq 1 || "${#LEGACY_STOPPED[@]}" -gt 0 ]]; then
+    rollback_upgrade
+  fi
+  exit 1
+fi
+
+for legacy_svc in "${LEGACY_MATCHED[@]+"${LEGACY_MATCHED[@]}"}"; do
+  if [[ -n "$legacy_svc" ]]; then
+    echo "Cleaning up migrated legacy service ${legacy_svc} ..."
+    systemctl disable --now "$legacy_svc" 2>/dev/null || true
+    rm -f "/etc/systemd/system/${legacy_svc}.service"
+    rm -rf "/opt/${legacy_svc}"
+  fi
+done
+if [[ "${#LEGACY_MATCHED[@]}" -gt 0 ]]; then
+  systemctl daemon-reload
+fi
+
+rm -f "${BIN_PATH}.bak" "${INSTALL_DIR}/env.sh.bak" "${INSTALL_DIR}/start.sh.bak" "${INSTALL_DIR}/service.unit.bak"
 systemctl --no-pager --full status "$SERVICE_NAME" || true
-echo "Done: ${SERVICE_NAME} installed and started."
+echo "Done: ${SERVICE_NAME} installed, verified, and active."

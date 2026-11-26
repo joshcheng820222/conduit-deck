@@ -385,6 +385,9 @@ impl ForwarderManager {
     pub fn probe_specs(&self) -> Vec<ProbeSpec> {
         let mut by_rule: HashMap<i64, ProbeSpec> = HashMap::new();
         for ((_, proto), m) in &self.listeners {
+            if *proto != Protocol::Tcp {
+                continue;
+            }
             let Some(target) = m
                 .fingerprint
                 .targets
@@ -400,20 +403,15 @@ impl ForwarderManager {
                 .as_deref()
                 .and_then(|s| s.parse::<Ipv4Addr>().ok())
                 .or(self.default_outbound_ipv4);
-            match by_rule.get(&m.fingerprint.rule_id) {
-                Some(existing) if existing.protocol == Protocol::Tcp => {}
-                _ => {
-                    by_rule.insert(
-                        m.fingerprint.rule_id,
-                        ProbeSpec {
-                            rule_id: m.fingerprint.rule_id,
-                            target,
-                            protocol: *proto,
-                            source_ipv4,
-                        },
-                    );
-                }
-            }
+            by_rule.insert(
+                m.fingerprint.rule_id,
+                ProbeSpec {
+                    rule_id: m.fingerprint.rule_id,
+                    target,
+                    protocol: *proto,
+                    source_ipv4,
+                },
+            );
         }
         let mut specs: Vec<ProbeSpec> = by_rule.into_values().collect();
         specs.sort_by_key(|s| s.rule_id);
@@ -539,5 +537,68 @@ mod tests {
 
         entry_mgr.shutdown().await;
         exit_mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn probe_specs_exempts_pure_udp_rules_while_keeping_tcp_and_dual_rules() {
+        let cfg = test_cfg();
+        let mut mgr = ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            &cfg,
+        );
+        let tcp_port = free_port();
+        let udp_only_port = free_port();
+        let dual_port = free_port();
+
+        mgr.apply_config(&NodeConfigResponse {
+            revision: 1,
+            listeners: vec![
+                ListenerConfig {
+                    rule_id: 10,
+                    port: tcp_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec!["127.0.0.1:18080".into()],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: None,
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                },
+                ListenerConfig {
+                    rule_id: 20,
+                    port: udp_only_port,
+                    protocol: Protocol::Udp,
+                    targets: vec!["127.0.0.1:51820".into()],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: None,
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                },
+                ListenerConfig {
+                    rule_id: 30,
+                    port: dual_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec!["127.0.0.1:8443".into()],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: None,
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                },
+                ListenerConfig {
+                    rule_id: 30,
+                    port: dual_port,
+                    protocol: Protocol::Udp,
+                    targets: vec!["127.0.0.1:8443".into()],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: None,
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                },
+            ],
+        })
+        .await;
+
+        let specs = mgr.probe_specs();
+        let ids: Vec<i64> = specs.iter().map(|s| s.rule_id).collect();
+        assert_eq!(ids, vec![10, 30]);
+        assert!(specs.iter().all(|s| s.protocol == Protocol::Tcp));
+
+        mgr.shutdown().await;
     }
 }

@@ -13,7 +13,7 @@ services:
       - .env
     environment:
       LISTEN_ADDR: "0.0.0.0:18900"
-      DB_PATH: "/data/conduit-deck.db"
+      DB_PATH: "${DB_PATH:-/data/conduit-deck.db}"
       STATIC_DIR: "/app/frontend/dist"
       DOWNLOADS_DIR: "/app/downloads"
       INSTALL_SCRIPT_PATH: "/app/scripts/install-node.sh"

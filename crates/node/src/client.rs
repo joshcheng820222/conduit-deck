@@ -1,11 +1,10 @@
-use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{future::join_all, SinkExt, StreamExt};
 use conduit_deck_shared::protocol::{
-    DiagTargetResult, NodeConfigResponse, NodeStatusReport, WsNodeMessage, WsServerMessage,
+    NodeConfigResponse, NodeStatusReport, WsNodeMessage, WsServerMessage,
 };
 use reqwest::Client;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -155,41 +154,8 @@ async fn handle_ws_stream<S>(
                         Ok(WsServerMessage::DiagProbe { request_id, targets }) => {
                             let tx = diag_tx.clone();
                             tokio::spawn(async move {
-                                let futures = targets.into_iter().map(|spec| async move {
-                                    let bind_ip = match spec.outbound_bind_ipv4.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                        Some(raw) => match raw.parse::<Ipv4Addr>() {
-                                            Ok(ip) => Some(ip),
-                                            Err(e) => {
-                                                return DiagTargetResult {
-                                                    target: spec.target,
-                                                    ok: false,
-                                                    latency_ms: None,
-                                                    error: Some(format!("无效出站源 IPv4 '{raw}': {e}")),
-                                                };
-                                            }
-                                        },
-                                        None => None,
-                                    };
-                                    match crate::probe::probe_tcp_target_detailed(
-                                        &spec.target,
-                                        bind_ip,
-                                        Duration::from_secs(3),
-                                    )
-                                    .await
-                                    {
-                                        Ok(ms) => DiagTargetResult {
-                                            target: spec.target,
-                                            ok: true,
-                                            latency_ms: Some(ms.round().max(0.0) as u32),
-                                            error: None,
-                                        },
-                                        Err(e) => DiagTargetResult {
-                                            target: spec.target,
-                                            ok: false,
-                                            latency_ms: None,
-                                            error: Some(e),
-                                        },
-                                    }
+                                let futures = targets.into_iter().map(|spec| {
+                                    crate::probe::diagnose_target_spec(spec, Duration::from_secs(3))
                                 });
                                 let results = join_all(futures).await;
                                 let _ = tx.send(WsNodeMessage::DiagResult { request_id, results });
