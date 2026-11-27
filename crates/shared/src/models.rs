@@ -84,6 +84,8 @@ pub struct Node {
     pub proxy_username: String,
     #[serde(default)]
     pub proxy_password: String,
+    #[serde(default)]
+    pub disable_terminal: bool,
     pub created_at: String,
 }
 

@@ -26,7 +26,7 @@ use crate::probe::{run_probe_loop, LatencyProber};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    if let Some(arg) = std::env::args().nth(1) {
+    for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--version" | "-V" => {
                 println!("conduit-deck-node {}", env!("CARGO_PKG_VERSION"));
@@ -59,13 +59,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|p| p.redacted_display());
     tracing::info!(
-        "conduit-deck-node {} starting, panel={}, listen_v4={}, listen_v6={}, default_outbound_v4={:?}, control_proxy={:?}",
+        "conduit-deck-node {} starting, panel={}, listen_v4={}, listen_v6={}, default_outbound_v4={:?}, control_proxy={:?}, disable_terminal={}",
         env!("CARGO_PKG_VERSION"),
         cfg.panel_url,
         cfg.listen_ipv4,
         cfg.listen_ipv6,
         cfg.default_outbound_ipv4,
-        redacted_proxy
+        redacted_proxy,
+        cfg.disable_terminal
     );
 
     let counter = Arc::new(TrafficCounter::new());

@@ -439,6 +439,7 @@ mod tests {
             proxy_port: None,
             proxy_username: String::new(),
             proxy_password: String::new(),
+            disable_terminal: false,
             created_at: String::new(),
         }
     }

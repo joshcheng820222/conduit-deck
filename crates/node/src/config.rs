@@ -12,7 +12,16 @@ pub struct NodeConfig {
     pub listen_ipv6: String,
     pub default_outbound_ipv4: Option<Ipv4Addr>,
     pub control_proxy: Option<ProxyConfig>,
+    pub disable_terminal: bool,
     pub cache_path: PathBuf,
+}
+
+fn parse_bool_flag(raw: &str, name: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        other => Err(format!("invalid boolean value '{other}' in {name}")),
+    }
 }
 
 impl NodeConfig {
@@ -49,6 +58,12 @@ impl NodeConfig {
                 trimmed
                     .parse::<Ipv4Addr>()
                     .map_err(|e| format!("invalid OUTBOUND_BIND_IPV4 '{trimmed}': {e}"))?;
+            }
+        }
+
+        for key in ["DISABLE_TERMINAL", "DISABLE_EXECUTE"] {
+            if let Ok(val) = std::env::var(key) {
+                parse_bool_flag(&val, key)?;
             }
         }
 
@@ -129,6 +144,26 @@ impl NodeConfig {
                 })
             });
 
+        let cli_disable_term = std::env::args()
+            .skip(1)
+            .any(|arg| arg == "--disable-terminal");
+        let env_disable_term = ["DISABLE_TERMINAL", "DISABLE_EXECUTE"]
+            .into_iter()
+            .find_map(|key| {
+                std::env::var(key)
+                    .ok()
+                    .map(|v| (key, v))
+                    .filter(|(_, v)| !v.trim().is_empty())
+            })
+            .map(|(key, val)| {
+                parse_bool_flag(&val, key).unwrap_or_else(|e| {
+                    eprintln!("FATAL: {e}");
+                    std::process::exit(1);
+                })
+            })
+            .unwrap_or(false);
+        let disable_terminal = cli_disable_term || env_disable_term;
+
         Self {
             panel_url,
             token,
@@ -137,6 +172,7 @@ impl NodeConfig {
             listen_ipv6,
             default_outbound_ipv4,
             control_proxy,
+            disable_terminal,
             cache_path,
         }
     }

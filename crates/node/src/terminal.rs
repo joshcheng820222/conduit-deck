@@ -212,6 +212,7 @@ mod unix_pty {
 #[derive(Clone)]
 pub struct TerminalManager {
     tx: mpsc::UnboundedSender<WsNodeMessage>,
+    disabled: bool,
     #[cfg(unix)]
     sessions: Arc<Mutex<HashMap<String, unix_pty::UnixTerminalSession>>>,
     #[cfg(not(unix))]
@@ -219,14 +220,23 @@ pub struct TerminalManager {
 }
 
 impl TerminalManager {
-    pub fn new(tx: mpsc::UnboundedSender<WsNodeMessage>) -> Self {
+    pub fn new(tx: mpsc::UnboundedSender<WsNodeMessage>, disabled: bool) -> Self {
         Self {
             tx,
+            disabled,
             sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub async fn open(&self, session_id: String, cols: u16, rows: u16) {
+        if self.disabled {
+            let _ = (cols, rows);
+            let _ = self.tx.send(WsNodeMessage::TermClosed {
+                session_id,
+                reason: "该节点端已启用 DISABLE_TERMINAL 安全隔离，拒绝启动远程 Shell".to_string(),
+            });
+            return;
+        }
         #[cfg(unix)]
         {
             self.close(&session_id).await;
@@ -264,6 +274,9 @@ impl TerminalManager {
     }
 
     pub async fn write(&self, session_id: &str, data_b64: &str) {
+        if self.disabled {
+            return;
+        }
         let Ok(bytes) = base64_decode(data_b64) else {
             return;
         };
@@ -288,6 +301,9 @@ impl TerminalManager {
     }
 
     pub async fn resize(&self, session_id: &str, cols: u16, rows: u16) {
+        if self.disabled {
+            return;
+        }
         #[cfg(unix)]
         {
             let guard = self.sessions.lock().await;
@@ -335,7 +351,7 @@ mod tests {
     #[tokio::test]
     async fn pty_session_echoes_resizes_and_closes_cleanly() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mgr = TerminalManager::new(tx);
+        let mgr = TerminalManager::new(tx, false);
 
         mgr.open("test-pty".into(), 80, 24).await;
         mgr.resize("test-pty", 120, 40).await;
@@ -370,5 +386,24 @@ mod tests {
         );
         assert!(closed_reason.is_some(), "expected TermClosed event");
         mgr.close_all().await;
+    }
+
+    #[tokio::test]
+    async fn disabled_terminal_manager_immediately_rejects_session() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mgr = TerminalManager::new(tx, true);
+
+        mgr.open("blocked-pty".into(), 80, 24).await;
+        let msg = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("immediate response")
+            .expect("message");
+        match msg {
+            WsNodeMessage::TermClosed { session_id, reason } => {
+                assert_eq!(session_id, "blocked-pty");
+                assert!(reason.contains("DISABLE_TERMINAL"));
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
     }
 }

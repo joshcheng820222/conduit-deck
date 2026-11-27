@@ -645,6 +645,7 @@ mod tests {
                     proxy_port: None,
                     proxy_username: String::new(),
                     proxy_password: "secret-proxy-password".into(),
+                    disable_terminal: false,
                 },
                 "node-secret-token",
             )

@@ -7,6 +7,7 @@ LISTEN_IPV4="0.0.0.0"
 LISTEN_IPV6=""
 OUTBOUND_BIND_IPV4=""
 CONTROL_PROXY="${CONTROL_PROXY:-${NYA_PROXY:-}}"
+DISABLE_TERMINAL="${DISABLE_TERMINAL:-0}"
 SERVICE_NAME="conduit-deck-node"
 UNINSTALL=0
 
@@ -21,6 +22,7 @@ Options:
       --listen6 <IPv6>          IPv6 listen address (default: empty/disabled)
       --outbound <IPv4>         Default outbound bind IPv4 (optional)
       --proxy <PROXY_URL>       Control-plane proxy URL (socks5h://, socks5://, or http://)
+      --disable-terminal        Disable remote WebSocket PTY shell execution on this node
   -s, --service <NAME>          Systemd service name (default: conduit-deck-node)
       --uninstall               Stop/disable the target service and remove its files
 EOF
@@ -64,6 +66,10 @@ while [[ $# -gt 0 ]]; do
     --proxy)
       CONTROL_PROXY="${2:-}"
       shift 2
+      ;;
+    --disable-terminal)
+      DISABLE_TERMINAL=1
+      shift
       ;;
     -s|--service)
       SERVICE_NAME="${2:-}"
@@ -144,6 +150,7 @@ if ! LISTEN_IPV4="$LISTEN_IPV4" \
      LISTEN_IPV6="$LISTEN_IPV6" \
      OUTBOUND_BIND_IPV4="$OUTBOUND_BIND_IPV4" \
      CONTROL_PROXY="$CONTROL_PROXY" \
+     DISABLE_TERMINAL="$DISABLE_TERMINAL" \
      "$TMP_BIN" --self-check; then
   echo "ERROR: Candidate binary preflight failed; live ${SERVICE_NAME} was left untouched." >&2
   exit 1
@@ -245,6 +252,7 @@ export NODE_TOKEN="${NODE_TOKEN}"
 export LISTEN_IPV4="${LISTEN_IPV4}"
 export LISTEN_IPV6="${LISTEN_IPV6}"
 export OUTBOUND_BIND_IPV4="${OUTBOUND_BIND_IPV4}"
+export DISABLE_TERMINAL="${DISABLE_TERMINAL}"
 export CONFIG_CACHE_PATH="${INSTALL_DIR}/config-cache.json"
 export POLL_INTERVAL="\${POLL_INTERVAL:-5}"
 export RUST_LOG="\${RUST_LOG:-info}"

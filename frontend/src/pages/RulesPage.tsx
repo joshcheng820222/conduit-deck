@@ -1,12 +1,18 @@
 import { Fragment, useMemo, useState } from 'react';
 import {
+  ArrowLeftRight,
   ArrowRight,
   Check,
   Copy,
+  Download,
+  FilePlus2,
   HelpCircle,
+  Pause,
   Pencil,
+  Play,
   Plus,
   RefreshCw,
+  Replace,
   Route,
   Search,
   Trash2,
@@ -15,6 +21,7 @@ import { api } from '../api/client';
 import type {
   ForwardRule,
   HealthLevel,
+  LoadBalanceStrategy,
   NodeView,
   Protocol,
   RuleDiagHop,
@@ -29,11 +36,19 @@ import {
   lbLabel,
   protocolLabel,
   RULE_GROUP_OPTIONS,
+  roleLabel,
   ruleGroupLabel,
   worstHealthLevel,
 } from '../utils/format';
 import {
+  BatchDiagnoseModal,
+  BatchImportDrawer,
+  BatchReplaceTargetsModal,
+  BatchSwitchNodesModal,
+} from '../components/BatchRulesModals';
+import {
   Badge,
+  type BadgeTone,
   ConfirmDialog,
   EmptyState,
   HealthIndicator,
@@ -44,12 +59,15 @@ interface RulesPageProps {
   rules: ForwardRule[];
   nodes: NodeView[];
   ruleLatencies?: RuleLatencyReport[];
+  currentRevision?: number;
   loading: boolean;
   onCreate: () => void;
   onEdit: (rule: ForwardRule) => void;
   onChanged: () => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
+
+type RuleStatusFilter = 'all' | 'enabled' | 'disabled' | 'issue';
 
 const RULE_GROUP_RANK: Record<RuleGroup, number> = {
   dedicated_only: 0,
@@ -83,6 +101,103 @@ function formatEndpoint(host: string, port: number | null | undefined): string {
     return `[${clean}]:${port}`;
   }
   return `${clean}:${port}`;
+}
+
+function protocolMatchesListenerError(ruleProto: Protocol, errProto: string): boolean {
+  if (ruleProto === 'tcp_udp') return errProto === 'tcp' || errProto === 'udp';
+  return errProto === ruleProto;
+}
+
+function computeRuleSyncMeta(
+  rule: ForwardRule,
+  entry: NodeView | undefined,
+  exit: NodeView | undefined,
+  egress: NodeView | undefined,
+  currentRevision?: number,
+): { tone: BadgeTone; label: string; tooltip: string; hasIssue: boolean } | null {
+  if (!rule.enabled) return null;
+
+  const hops: { node: NodeView | undefined; port: number | null; title: string }[] = [
+    { node: entry, port: rule.listen_port, title: '入口' },
+  ];
+  if (rule.mode === 'ix_chain') {
+    hops.push({ node: exit, port: rule.ix_port, title: 'IX 出口' });
+  }
+  if (rule.egress_node_id) {
+    hops.push({ node: egress, port: rule.egress_port, title: '出口' });
+  }
+
+  for (const h of hops) {
+    if (h.node && h.port) {
+      const err = h.node.listener_errors.find(
+        (e) => e.port === h.port && protocolMatchesListenerError(rule.protocol, e.protocol),
+      );
+      if (err) {
+        return {
+          tone: 'err',
+          label: '端口冲突',
+          tooltip: `${h.title}节点「${h.node.name}」端口 ${h.port} 绑定失败: ${err.error}`,
+          hasIssue: true,
+        };
+      }
+    }
+  }
+
+  const offlineHop = hops.find((h) => !h.node?.online);
+  if (offlineHop) {
+    return {
+      tone: 'warn',
+      label: '节点离线',
+      tooltip: `${offlineHop.title}节点「${offlineHop.node?.name ?? '未知'}」当前离线`,
+      hasIssue: true,
+    };
+  }
+
+  if (currentRevision !== undefined && currentRevision > 0) {
+    const syncingHop = hops.find(
+      (h) =>
+        h.node?.applied_revision !== undefined &&
+        h.node.applied_revision !== null &&
+        h.node.applied_revision < currentRevision,
+    );
+    if (syncingHop) {
+      return {
+        tone: 'neutral',
+        label: '同步中',
+        tooltip: `等待「${syncingHop.node?.name ?? ''}」应用最新配置版本 rev=${currentRevision}`,
+        hasIssue: false,
+      };
+    }
+  }
+
+  return {
+    tone: 'ok',
+    label: '已生效',
+    tooltip: '链路各跳节点在线且无端口绑定异常',
+    hasIssue: false,
+  };
+}
+
+function isRuleHavingIssue(
+  rule: ForwardRule,
+  entry: NodeView | undefined,
+  exit: NodeView | undefined,
+  egress: NodeView | undefined,
+  lat: RuleLatencyReport | undefined,
+  currentRevision?: number,
+): boolean {
+  if (!rule.enabled) return false;
+  const sync = computeRuleSyncMeta(rule, entry, exit, egress, currentRevision);
+  if (sync?.hasIssue) return true;
+  if (lat && lat.samples > 0 && (lat.avg_ms === null || lat.loss_pct >= 2)) {
+    return true;
+  }
+  const healths = [
+    entry?.security_health?.level,
+    rule.mode === 'ix_chain' ? exit?.security_health?.level : undefined,
+    rule.egress_node_id ? egress?.security_health?.level : undefined,
+  ];
+  return healths.some((lvl) => lvl === 'warn' || lvl === 'crit');
 }
 
 interface HopEndpointBoxProps {
@@ -475,6 +590,7 @@ export function RulesPage({
   rules,
   nodes,
   ruleLatencies = [],
+  currentRevision,
   loading,
   onCreate,
   onEdit,
@@ -484,6 +600,21 @@ export function RulesPage({
   const [query, setQuery] = useState('');
   const [modeFilter, setModeFilter] = useState<'all' | RuleMode>('all');
   const [groupFilter, setGroupFilter] = useState<'all' | RuleGroup>('all');
+  const [nodeFilter, setNodeFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<RuleStatusFilter>('all');
+
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+  const [switchNodesOpen, setSwitchNodesOpen] = useState(false);
+  const [replaceTargetsOpen, setReplaceTargetsOpen] = useState(false);
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+
+  const [batchDiagOpen, setBatchDiagOpen] = useState(false);
+  const [batchDiagBusy, setBatchDiagBusy] = useState(false);
+  const [batchDiagResults, setBatchDiagResults] = useState<RuleDiagResponse[]>([]);
+  const [batchDiagError, setBatchDiagError] = useState<string | null>(null);
+
   const [deleting, setDeleting] = useState<ForwardRule | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -526,16 +657,73 @@ export function RulesPage({
     [ruleLatencies],
   );
 
+  const validSelectedIds = useMemo(() => {
+    const ruleIdSet = new Set(rules.map((r) => r.id));
+    const next = new Set<number>();
+    for (const id of selectedIds) {
+      if (ruleIdSet.has(id)) next.add(id);
+    }
+    return next;
+  }, [rules, selectedIds]);
+
+  const selectedRules = useMemo(
+    () => rules.filter((r) => validSelectedIds.has(r.id)),
+    [rules, validSelectedIds],
+  );
+
+  const issueCount = useMemo(
+    () =>
+      rules.filter((r) =>
+        isRuleHavingIssue(
+          r,
+          nodeMap.get(r.entry_node_id),
+          r.exit_node_id ? nodeMap.get(r.exit_node_id) : undefined,
+          r.egress_node_id ? nodeMap.get(r.egress_node_id) : undefined,
+          latencyMap.get(r.id),
+          currentRevision,
+        ),
+      ).length,
+    [rules, nodeMap, latencyMap, currentRevision],
+  );
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const filterNid = nodeFilter === 'all' ? null : Number(nodeFilter);
+
     const matched = rules.filter((r) => {
       if (modeFilter !== 'all' && r.mode !== modeFilter) return false;
       const g = r.rule_group || 'other';
       if (groupFilter !== 'all' && g !== groupFilter) return false;
-      if (!q) return true;
+      if (
+        filterNid !== null &&
+        r.entry_node_id !== filterNid &&
+        r.exit_node_id !== filterNid &&
+        r.egress_node_id !== filterNid
+      ) {
+        return false;
+      }
+
       const entryNode = nodeMap.get(r.entry_node_id);
       const exitNode = r.exit_node_id ? nodeMap.get(r.exit_node_id) : undefined;
       const egressNode = r.egress_node_id ? nodeMap.get(r.egress_node_id) : undefined;
+
+      if (statusFilter === 'enabled' && !r.enabled) return false;
+      if (statusFilter === 'disabled' && r.enabled) return false;
+      if (
+        statusFilter === 'issue' &&
+        !isRuleHavingIssue(
+          r,
+          entryNode,
+          exitNode,
+          egressNode,
+          latencyMap.get(r.id),
+          currentRevision,
+        )
+      ) {
+        return false;
+      }
+
+      if (!q) return true;
       const entryName = entryNode?.name ?? '';
       const exitName = exitNode?.name ?? '';
       const egressName = egressNode?.name ?? '';
@@ -566,7 +754,17 @@ export function RulesPage({
       if (ga !== gb) return ga - gb;
       return a.id - b.id;
     });
-  }, [rules, modeFilter, groupFilter, query, nodeMap]);
+  }, [
+    rules,
+    modeFilter,
+    groupFilter,
+    nodeFilter,
+    statusFilter,
+    query,
+    nodeMap,
+    latencyMap,
+    currentRevision,
+  ]);
 
   const groupedSections = useMemo(() => {
     const map = new Map<RuleGroup, ForwardRule[]>();
@@ -585,6 +783,145 @@ export function RulesPage({
       items: map.get(opt.value)!,
     }));
   }, [filtered]);
+
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((r) => validSelectedIds.has(r.id));
+
+  const toggleSelectAllFiltered = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const r of filtered) next.delete(r.id);
+      } else {
+        for (const r of filtered) next.add(r.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectGroup = (items: ForwardRule[]) => {
+    const allInGroup = items.every((r) => validSelectedIds.has(r.id));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allInGroup) {
+        for (const r of items) next.delete(r.id);
+      } else {
+        for (const r of items) next.add(r.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectRow = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleExportJson = (exportRules: ForwardRule[]) => {
+    if (exportRules.length === 0) {
+      onNotify('err', '没有可导出的规则');
+      return;
+    }
+    const cleanPayload = exportRules.map((r) => ({
+      name: r.name,
+      enabled: r.enabled,
+      mode: r.mode,
+      protocol: r.protocol,
+      entry_node_id: r.entry_node_id,
+      listen_port: r.listen_port,
+      entry_outbound_ip: r.entry_outbound_ip,
+      exit_node_id: r.exit_node_id,
+      ix_port: r.ix_port,
+      exit_outbound_ip: r.exit_outbound_ip,
+      egress_node_id: r.egress_node_id,
+      egress_port: r.egress_port,
+      egress_outbound_ip: r.egress_outbound_ip,
+      egress_proxy_protocol: r.egress_proxy_protocol,
+      targets: r.targets,
+      load_balance_strategy: r.load_balance_strategy,
+      proxy_protocol_send: r.proxy_protocol_send,
+      ix_proxy_protocol: r.ix_proxy_protocol,
+      rule_group: r.rule_group,
+      remark: r.remark,
+    }));
+
+    const blob = new Blob([JSON.stringify(cleanPayload, null, 2)], {
+      type: 'application/json;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `conduit-deck-rules-${stamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onNotify('ok', `已导出 ${exportRules.length} 条规则 JSON`);
+  };
+
+  const runQuickBatchOp = async (
+    action:
+      | { op: 'enable' }
+      | { op: 'disable' }
+      | { op: 'set_group'; rule_group: RuleGroup }
+      | { op: 'set_load_balance'; load_balance_strategy: LoadBalanceStrategy },
+    labelText: string,
+  ) => {
+    const ids = Array.from(validSelectedIds);
+    if (ids.length === 0 || batchBusy) return;
+    setBatchBusy(true);
+    try {
+      const res = await api.batchRules({ rule_ids: ids, action });
+      onNotify('ok', `已${labelText} (${res.affected_count} 条规则)`);
+      onChanged();
+    } catch (err) {
+      onNotify('err', err instanceof Error ? err.message : '批量操作失败');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchDeleteConfirm = async () => {
+    const ids = Array.from(validSelectedIds);
+    if (ids.length === 0) return;
+    setBatchBusy(true);
+    try {
+      const res = await api.batchRules({ rule_ids: ids, action: { op: 'delete' } });
+      onNotify('ok', `已批量删除 ${res.affected_count} 条规则并释放端口`);
+      setSelectedIds(new Set());
+      setConfirmBatchDelete(false);
+      onChanged();
+    } catch (err) {
+      onNotify('err', err instanceof Error ? err.message : '批量删除失败');
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleRunBatchDiagnose = async () => {
+    const ids = Array.from(validSelectedIds).slice(0, 30);
+    if (ids.length === 0) return;
+    setBatchDiagOpen(true);
+    setBatchDiagBusy(true);
+    setBatchDiagResults([]);
+    setBatchDiagError(null);
+    try {
+      const res = await api.batchDiagnoseRules(ids);
+      setBatchDiagResults(res);
+    } catch (err) {
+      setBatchDiagError(err instanceof Error ? err.message : '批量诊断失败');
+    } finally {
+      setBatchDiagBusy(false);
+    }
+  };
 
   const handleToggle = async (rule: ForwardRule) => {
     setBusyId(rule.id);
@@ -605,6 +942,11 @@ export function RulesPage({
     try {
       await api.deleteRule(deleting.id);
       onNotify('ok', `已删除规则 ${deleting.name}`);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(deleting.id);
+        return next;
+      });
       setDeleting(null);
       onChanged();
     } catch (err) {
@@ -624,54 +966,110 @@ export function RulesPage({
             专线规则
           </h1>
           <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            一屏编排入口前置、IX 中继端口、逐规则出站源 IP 绑定与多目标故障转移（点击节点框可直接复制客户端连接地址）
+            一屏编排多跳管道、按节点精准筛选、勾选批量切线/换目标 IP，以及文本与 JSON 批量导入导出
           </p>
         </div>
-        <button
-          type="button"
-          className="rd-btn-primary"
-          onClick={onCreate}
-          disabled={nodes.length === 0}
-        >
-          <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-          新建规则
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="rd-btn-secondary"
+            disabled={rules.length === 0}
+            onClick={() =>
+              handleExportJson(
+                selectedRules.length > 0 ? selectedRules : filtered.length > 0 ? filtered : rules,
+              )
+            }
+            title="导出已选规则或当前筛选列表为 JSON"
+          >
+            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+            {selectedRules.length > 0
+              ? `导出所选 (${selectedRules.length})`
+              : '导出 JSON'}
+          </button>
+          <button
+            type="button"
+            className="rd-btn-secondary"
+            disabled={nodes.length === 0}
+            onClick={() => setImportOpen(true)}
+          >
+            <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+            批量添加 / 导入
+          </button>
+          <button
+            type="button"
+            className="rd-btn-primary"
+            onClick={onCreate}
+            disabled={nodes.length === 0}
+          >
+            <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+            新建规则
+          </button>
+        </div>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div
-          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
-          className="inline-flex rounded-md border p-0.5"
-        >
-          {(
-            [
-              { key: 'all', label: `全部 (${rules.length})` },
-              {
-                key: 'ix_chain',
-                label: `IX 专线 (${rules.filter((r) => r.mode === 'ix_chain').length})`,
-              },
-              {
-                key: 'direct',
-                label: `单跳直连 (${rules.filter((r) => r.mode === 'direct').length})`,
-              },
-            ] as const
-          ).map((tab) => {
-            const active = modeFilter === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setModeFilter(tab.key)}
-                style={{
-                  backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
-                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                }}
-                className="rounded px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
-              >
-                {tab.label}
-              </button>
-            );
-          })}
+      {/* Mode tabs + Node filter + Status filter + Search */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
+            className="inline-flex rounded-md border p-0.5"
+          >
+            {(
+              [
+                { key: 'all', label: `全部 (${rules.length})` },
+                {
+                  key: 'ix_chain',
+                  label: `IX 专线 (${rules.filter((r) => r.mode === 'ix_chain').length})`,
+                },
+                {
+                  key: 'direct',
+                  label: `单跳直连 (${rules.filter((r) => r.mode === 'direct').length})`,
+                },
+              ] as const
+            ).map((tab) => {
+              const active = modeFilter === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setModeFilter(tab.key)}
+                  style={{
+                    backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  }}
+                  className="rounded px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <select
+            aria-label="按涉及节点筛选"
+            className="rd-input h-8 w-auto min-w-[160px] text-[12.5px]"
+            value={nodeFilter}
+            onChange={(e) => setNodeFilter(e.target.value)}
+          >
+            <option value="all">全部涉及节点</option>
+            {nodes.map((n) => (
+              <option key={n.id} value={String(n.id)}>
+                [{roleLabel(n.role)}] {n.name}
+              </option>
+            ))}
+          </select>
+
+          <select
+            aria-label="按运行状态筛选"
+            className="rd-input h-8 w-auto min-w-[132px] text-[12.5px]"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as RuleStatusFilter)}
+          >
+            <option value="all">全部状态</option>
+            <option value="enabled">启用中 ({rules.filter((r) => r.enabled).length})</option>
+            <option value="disabled">已暂停 ({rules.filter((r) => !r.enabled).length})</option>
+            <option value="issue">异常 / 告警 ({issueCount})</option>
+          </select>
         </div>
 
         <div className="relative w-full sm:w-64">
@@ -723,8 +1121,135 @@ export function RulesPage({
         })}
       </div>
 
+      {/* Sticky Batch Operations Toolbar when rules are selected */}
+      {validSelectedIds.size > 0 && (
+        <div
+          style={{
+            borderColor: 'var(--accent)',
+            backgroundColor: 'var(--bg-surface-solid)',
+            boxShadow: 'var(--shadow-dialog)',
+          }}
+          className="sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-4 py-2.5"
+        >
+          <div className="flex items-center gap-2.5 text-[13px]">
+            <Badge tone="accent" className="font-mono">
+              已选 {validSelectedIds.size} 条
+            </Badge>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline cursor-pointer"
+            >
+              取消选择
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => runQuickBatchOp({ op: 'enable' }, '批量启用')}
+              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+            >
+              <Play className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
+              启用
+            </button>
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => runQuickBatchOp({ op: 'disable' }, '批量暂停')}
+              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+            >
+              <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
+              暂停
+            </button>
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => setSwitchNodesOpen(true)}
+              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
+              批量切线
+            </button>
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => setReplaceTargetsOpen(true)}
+              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+            >
+              <Replace className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
+              替换目标 IP
+            </button>
+
+            <select
+              aria-label="批量修改分组"
+              disabled={batchBusy}
+              value=""
+              onChange={(e) => {
+                const g = e.target.value as RuleGroup;
+                if (!g) return;
+                runQuickBatchOp(
+                  { op: 'set_group', rule_group: g },
+                  `批量移动至「${ruleGroupLabel(g)}」`,
+                );
+              }}
+              className="rd-input h-8 w-auto text-[12px]"
+            >
+              <option value="">改分组…</option>
+              {RULE_GROUP_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="批量修改调度策略"
+              disabled={batchBusy}
+              value=""
+              onChange={(e) => {
+                const lb = e.target.value as LoadBalanceStrategy;
+                if (!lb) return;
+                runQuickBatchOp(
+                  { op: 'set_load_balance', load_balance_strategy: lb },
+                  `批量设为「${lbLabel(lb)}」`,
+                );
+              }}
+              className="rd-input h-8 w-auto text-[12px]"
+            >
+              <option value="">改策略…</option>
+              <option value="failover">故障转移</option>
+              <option value="round_robin">轮询均衡</option>
+              <option value="first">仅主目标</option>
+            </select>
+
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={handleRunBatchDiagnose}
+              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+              title="并发探测所选规则（单次最多前 30 条）"
+            >
+              <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
+              批量诊断
+            </button>
+
+            <button
+              type="button"
+              disabled={batchBusy}
+              onClick={() => setConfirmBatchDelete(true)}
+              className="rd-btn-danger h-8 px-2.5 text-[12px]"
+            >
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              删除
+            </button>
+          </div>
+        </div>
+      )}
+
       {loading && rules.length === 0 ? (
-        <TableSkeleton rows={5} cols={8} />
+        <TableSkeleton rows={5} cols={9} />
       ) : filtered.length === 0 ? (
         <EmptyState
           icon={<Route className="h-5 w-5" strokeWidth={1.75} />}
@@ -733,8 +1258,8 @@ export function RulesPage({
             nodes.length === 0
               ? '请先前往节点管理添加入口与 IX 出口节点。'
               : rules.length === 0
-                ? '点击右上角“新建规则”，支持单跳直连或前置 → IX 双跳专线自动下发。'
-                : '试试清空搜索关键字或切换拓扑筛选。'
+                ? '点击右上角“新建规则”或“批量添加 / 导入”，秒级下发单跳或多跳专线管道。'
+                : '试试重置筛选条件或清空搜索关键字。'
           }
           action={
             rules.length === 0 && nodes.length > 0 ? (
@@ -753,7 +1278,16 @@ export function RulesPage({
                 style={{ borderColor: 'var(--border)' }}
                 className="border-b text-[12px] font-medium text-[var(--text-secondary)]"
               >
-                <th className="px-4 py-2.5 whitespace-nowrap">规则</th>
+                <th className="w-10 px-3 py-2.5 text-center">
+                  <input
+                    type="checkbox"
+                    aria-label="全选当前筛选规则"
+                    checked={allFilteredSelected}
+                    onChange={toggleSelectAllFiltered}
+                    className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
+                  />
+                </th>
+                <th className="px-4 py-2.5 whitespace-nowrap">规则与同步回执</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">协议与策略</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">链路编排（入口 → IX 出口 → 目标）</th>
                 <th
@@ -774,228 +1308,275 @@ export function RulesPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)] text-[13px]">
-              {groupedSections.map((section) => (
-                <Fragment key={section.group}>
-                  {showGroupHeaders && (
-                    <tr style={{ backgroundColor: 'var(--bg-muted)' }}>
-                      <td colSpan={8} className="px-4 py-1.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[12px] font-semibold text-[var(--text-primary)]">
-                            {section.label}
-                          </span>
-                          <span className="font-mono text-[11px] tabular text-[var(--text-secondary)]">
-                            {section.items.length} 条
-                          </span>
-                        </div>
-                      </td>
-                    </tr>
-                  )}
-                  {section.items.map((rule) => {
-                    const entry = nodeMap.get(rule.entry_node_id);
-                    const exit = rule.exit_node_id ? nodeMap.get(rule.exit_node_id) : undefined;
-                    const egress = rule.egress_node_id
-                      ? nodeMap.get(rule.egress_node_id)
-                      : undefined;
-                    const enabledTargets = rule.targets.filter((t) => t.enabled);
-
-                    const entryHost = resolveEntryHost(entry);
-                    const exitHost = resolveIxHost(exit);
-                    const egressHost = resolveEgressHost(egress);
-
-                    return (
-                      <tr
-                        key={rule.id}
-                        className={`hover:bg-[var(--bg-muted)]/60 ${
-                          !rule.enabled ? 'opacity-65' : ''
-                        }`}
-                      >
-                        <td className="px-4 py-3 align-top">
-                          <div className="font-medium text-[var(--text-primary)]">
-                            {rule.name}
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                            <Badge tone={rule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
-                              {rule.mode === 'ix_chain'
-                                ? rule.egress_node_id
-                                  ? 'IX + 出口三跳'
-                                  : 'IX 专线'
-                                : rule.egress_node_id
-                                  ? '通用 + 出口'
-                                  : '直连'}
-                            </Badge>
-                            <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
-                            {rule.remark && (
-                              <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[160px]">
-                                {rule.remark}
-                              </span>
-                            )}
-                          </div>
+              {groupedSections.map((section) => {
+                const groupAllChecked = section.items.every((r) =>
+                  validSelectedIds.has(r.id),
+                );
+                return (
+                  <Fragment key={section.group}>
+                    {showGroupHeaders && (
+                      <tr style={{ backgroundColor: 'var(--bg-muted)' }}>
+                        <td className="px-3 py-1.5 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`选择分组 ${section.label}`}
+                            checked={groupAllChecked}
+                            onChange={() => toggleSelectGroup(section.items)}
+                            className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
+                          />
                         </td>
-
-                        <td className="px-4 py-3 align-top">
-                          <div className="flex flex-wrap items-center gap-1">
-                            <Badge tone="neutral">{protocolLabel(rule.protocol)}</Badge>
-                            <Badge tone="neutral">{lbLabel(rule.load_balance_strategy)}</Badge>
-                          </div>
-                          <div className="mt-1 flex flex-wrap gap-1">
-                            {rule.ix_proxy_protocol && (
-                              <Badge tone="ok">内网 PP v2</Badge>
-                            )}
-                            {rule.egress_proxy_protocol && (
-                              <Badge tone="ok">出口 PP v2</Badge>
-                            )}
-                            {rule.proxy_protocol_send !== 'off' && (
-                              <Badge tone="warn">落地 PP {rule.proxy_protocol_send}</Badge>
-                            )}
-                          </div>
-                        </td>
-
-                        <td className="px-4 py-3 align-top font-mono text-[12px]">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <HopEndpointBox
-                              tone="neutral"
-                              nodeName={entry?.name ?? `#${rule.entry_node_id}`}
-                              port={rule.listen_port}
-                              host={entryHost}
-                              outboundIp={rule.entry_outbound_ip}
-                              outboundPrefix="出:"
-                              copied={copiedKey === `entry-${rule.id}`}
-                              onCopy={(ep) => handleCopyEndpoint(`entry-${rule.id}`, ep)}
-                            />
-
-                            {rule.mode === 'ix_chain' && exit && (
-                              <>
-                                <ArrowRight
-                                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                                  strokeWidth={1.75}
-                                />
-                                <HopEndpointBox
-                                  tone="accent"
-                                  nodeName={exit.name}
-                                  port={rule.ix_port}
-                                  host={exitHost}
-                                  outboundIp={rule.exit_outbound_ip}
-                                  outboundPrefix="出:"
-                                  copied={copiedKey === `exit-${rule.id}`}
-                                  onCopy={(ep) => handleCopyEndpoint(`exit-${rule.id}`, ep)}
-                                />
-                              </>
-                            )}
-
-                            {egress && (
-                              <>
-                                <ArrowRight
-                                  className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                                  strokeWidth={1.75}
-                                />
-                                <HopEndpointBox
-                                  tone="ok"
-                                  nodeName={egress.name}
-                                  port={rule.egress_port}
-                                  host={egressHost}
-                                  outboundIp={rule.egress_outbound_ip}
-                                  outboundPrefix="出:"
-                                  copied={copiedKey === `egress-${rule.id}`}
-                                  onCopy={(ep) => handleCopyEndpoint(`egress-${rule.id}`, ep)}
-                                />
-                              </>
-                            )}
-
-                            <ArrowRight
-                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                              strokeWidth={1.75}
-                            />
-
-                            <span className="text-[var(--text-secondary)] leading-snug">
-                              {enabledTargets
-                                .map((t) => formatEndpoint(t.host, t.port))
-                                .join(', ')}
+                        <td colSpan={8} className="px-4 py-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                              {section.label}
+                            </span>
+                            <span className="font-mono text-[11px] tabular text-[var(--text-secondary)]">
+                              {section.items.length} 条
                             </span>
                           </div>
                         </td>
-
-                        <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular whitespace-nowrap">
-                          {rule.enabled ? (
-                            renderLatencyCell(latencyMap.get(rule.id), rule.protocol)
-                          ) : (
-                            <span className="text-[var(--text-muted)]">—</span>
-                          )}
-                        </td>
-
-                        <td className="px-4 py-3 align-top text-center whitespace-nowrap">
-                          {renderRuleHealthCell(
-                            rule,
-                            entry,
-                            exit,
-                            egress,
-                            latencyMap.get(rule.id),
-                          )}
-                        </td>
-
-                        <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular text-[var(--text-secondary)] whitespace-nowrap">
-                          <div>↑ {formatBytes(rule.upload_bytes)}</div>
-                          <div className="text-[var(--text-muted)]">
-                            ↓ {formatBytes(rule.download_bytes)}
-                          </div>
-                        </td>
-
-                        <td className="px-4 py-3 align-top text-center">
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={rule.enabled}
-                            aria-label={`切换 ${rule.name} 启用状态`}
-                            disabled={busyId === rule.id}
-                            onClick={() => handleToggle(rule)}
-                            style={{
-                              backgroundColor: rule.enabled
-                                ? 'var(--accent)'
-                                : 'var(--border-strong)',
-                            }}
-                            className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer"
-                          >
-                            <span
-                              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                                rule.enabled ? 'translate-x-4.5' : 'translate-x-1'
-                              }`}
-                            />
-                          </button>
-                        </td>
-
-                        <td className="px-4 py-3 align-top text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => runDiagnose(rule)}
-                              title="逐跳链路诊断"
-                              aria-label={`诊断链路 ${rule.name}`}
-                              className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent)] cursor-pointer"
-                            >
-                              <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onEdit(rule)}
-                              aria-label={`编辑 ${rule.name}`}
-                              className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                            >
-                              <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeleting(rule)}
-                              aria-label={`删除 ${rule.name}`}
-                              className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                            </button>
-                          </div>
-                        </td>
                       </tr>
-                    );
-                  })}
-                </Fragment>
-              ))}
+                    )}
+                    {section.items.map((rule) => {
+                      const entry = nodeMap.get(rule.entry_node_id);
+                      const exit = rule.exit_node_id
+                        ? nodeMap.get(rule.exit_node_id)
+                        : undefined;
+                      const egress = rule.egress_node_id
+                        ? nodeMap.get(rule.egress_node_id)
+                        : undefined;
+                      const enabledTargets = rule.targets.filter((t) => t.enabled);
+
+                      const entryHost = resolveEntryHost(entry);
+                      const exitHost = resolveIxHost(exit);
+                      const egressHost = resolveEgressHost(egress);
+
+                      const checked = validSelectedIds.has(rule.id);
+                      const syncMeta = computeRuleSyncMeta(
+                        rule,
+                        entry,
+                        exit,
+                        egress,
+                        currentRevision,
+                      );
+
+                      return (
+                        <tr
+                          key={rule.id}
+                          style={
+                            checked
+                              ? { backgroundColor: 'var(--accent-soft)' }
+                              : undefined
+                          }
+                          className={`hover:bg-[var(--bg-muted)]/60 ${
+                            !rule.enabled ? 'opacity-65' : ''
+                          }`}
+                        >
+                          <td className="px-3 py-3 align-top text-center">
+                            <input
+                              type="checkbox"
+                              aria-label={`选择规则 ${rule.name}`}
+                              checked={checked}
+                              onChange={() => toggleSelectRow(rule.id)}
+                              className="mt-1 h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
+                            />
+                          </td>
+
+                          <td className="px-4 py-3 align-top">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-[var(--text-primary)]">
+                                {rule.name}
+                              </span>
+                              {syncMeta && (
+                                <span title={syncMeta.tooltip} className="cursor-help">
+                                  <Badge tone={syncMeta.tone}>{syncMeta.label}</Badge>
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                              <Badge tone={rule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
+                                {rule.mode === 'ix_chain'
+                                  ? rule.egress_node_id
+                                    ? 'IX + 出口三跳'
+                                    : 'IX 专线'
+                                  : rule.egress_node_id
+                                    ? '通用 + 出口'
+                                    : '直连'}
+                              </Badge>
+                              <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
+                              {rule.remark && (
+                                <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[160px]">
+                                  {rule.remark}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 align-top">
+                            <div className="flex flex-wrap items-center gap-1">
+                              <Badge tone="neutral">{protocolLabel(rule.protocol)}</Badge>
+                              <Badge tone="neutral">{lbLabel(rule.load_balance_strategy)}</Badge>
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-1">
+                              {rule.ix_proxy_protocol && (
+                                <Badge tone="ok">内网 PP v2</Badge>
+                              )}
+                              {rule.egress_proxy_protocol && (
+                                <Badge tone="ok">出口 PP v2</Badge>
+                              )}
+                              {rule.proxy_protocol_send !== 'off' && (
+                                <Badge tone="warn">落地 PP {rule.proxy_protocol_send}</Badge>
+                              )}
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 align-top font-mono text-[12px]">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <HopEndpointBox
+                                tone="neutral"
+                                nodeName={entry?.name ?? `#${rule.entry_node_id}`}
+                                port={rule.listen_port}
+                                host={entryHost}
+                                outboundIp={rule.entry_outbound_ip}
+                                outboundPrefix="出:"
+                                copied={copiedKey === `entry-${rule.id}`}
+                                onCopy={(ep) => handleCopyEndpoint(`entry-${rule.id}`, ep)}
+                              />
+
+                              {rule.mode === 'ix_chain' && exit && (
+                                <>
+                                  <ArrowRight
+                                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                                    strokeWidth={1.75}
+                                  />
+                                  <HopEndpointBox
+                                    tone="accent"
+                                    nodeName={exit.name}
+                                    port={rule.ix_port}
+                                    host={exitHost}
+                                    outboundIp={rule.exit_outbound_ip}
+                                    outboundPrefix="出:"
+                                    copied={copiedKey === `exit-${rule.id}`}
+                                    onCopy={(ep) => handleCopyEndpoint(`exit-${rule.id}`, ep)}
+                                  />
+                                </>
+                              )}
+
+                              {egress && (
+                                <>
+                                  <ArrowRight
+                                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                                    strokeWidth={1.75}
+                                  />
+                                  <HopEndpointBox
+                                    tone="ok"
+                                    nodeName={egress.name}
+                                    port={rule.egress_port}
+                                    host={egressHost}
+                                    outboundIp={rule.egress_outbound_ip}
+                                    outboundPrefix="出:"
+                                    copied={copiedKey === `egress-${rule.id}`}
+                                    onCopy={(ep) => handleCopyEndpoint(`egress-${rule.id}`, ep)}
+                                  />
+                                </>
+                              )}
+
+                              <ArrowRight
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                                strokeWidth={1.75}
+                              />
+
+                              <span className="text-[var(--text-secondary)] leading-snug">
+                                {enabledTargets
+                                  .map((t) => formatEndpoint(t.host, t.port))
+                                  .join(', ')}
+                              </span>
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular whitespace-nowrap">
+                            {rule.enabled ? (
+                              renderLatencyCell(latencyMap.get(rule.id), rule.protocol)
+                            ) : (
+                              <span className="text-[var(--text-muted)]">—</span>
+                            )}
+                          </td>
+
+                          <td className="px-4 py-3 align-top text-center whitespace-nowrap">
+                            {renderRuleHealthCell(
+                              rule,
+                              entry,
+                              exit,
+                              egress,
+                              latencyMap.get(rule.id),
+                            )}
+                          </td>
+
+                          <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular text-[var(--text-secondary)] whitespace-nowrap">
+                            <div>↑ {formatBytes(rule.upload_bytes)}</div>
+                            <div className="text-[var(--text-muted)]">
+                              ↓ {formatBytes(rule.download_bytes)}
+                            </div>
+                          </td>
+
+                          <td className="px-4 py-3 align-top text-center">
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={rule.enabled}
+                              aria-label={`切换 ${rule.name} 启用状态`}
+                              disabled={busyId === rule.id}
+                              onClick={() => handleToggle(rule)}
+                              style={{
+                                backgroundColor: rule.enabled
+                                  ? 'var(--accent)'
+                                  : 'var(--border-strong)',
+                              }}
+                              className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer"
+                            >
+                              <span
+                                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                  rule.enabled ? 'translate-x-4.5' : 'translate-x-1'
+                                }`}
+                              />
+                            </button>
+                          </td>
+
+                          <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => runDiagnose(rule)}
+                                title="逐跳链路诊断"
+                                aria-label={`诊断链路 ${rule.name}`}
+                                className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent)] cursor-pointer"
+                              >
+                                <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onEdit(rule)}
+                                aria-label={`编辑 ${rule.name}`}
+                                className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                              >
+                                <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleting(rule)}
+                                aria-label={`删除 ${rule.name}`}
+                                className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -1135,6 +1716,49 @@ export function RulesPage({
           </div>
         </div>
       )}
+
+      <BatchImportDrawer
+        open={importOpen}
+        nodes={nodes}
+        onClose={() => setImportOpen(false)}
+        onCreated={onChanged}
+        onNotify={onNotify}
+      />
+
+      <BatchSwitchNodesModal
+        open={switchNodesOpen}
+        selectedRules={selectedRules}
+        nodes={nodes}
+        onClose={() => setSwitchNodesOpen(false)}
+        onSuccess={onChanged}
+        onNotify={onNotify}
+      />
+
+      <BatchReplaceTargetsModal
+        open={replaceTargetsOpen}
+        selectedRules={selectedRules}
+        onClose={() => setReplaceTargetsOpen(false)}
+        onSuccess={onChanged}
+        onNotify={onNotify}
+      />
+
+      <BatchDiagnoseModal
+        open={batchDiagOpen}
+        busy={batchDiagBusy}
+        results={batchDiagResults}
+        error={batchDiagError}
+        onClose={() => setBatchDiagOpen(false)}
+        onRerun={handleRunBatchDiagnose}
+      />
+
+      <ConfirmDialog
+        open={confirmBatchDelete}
+        title={`批量删除已选的 ${validSelectedIds.size} 条规则？`}
+        description="删除后面板将在单次事务中清理所选规则，并立刻通知各跳节点释放对应监听端口。"
+        busy={batchBusy}
+        onConfirm={handleBatchDeleteConfirm}
+        onCancel={() => setConfirmBatchDelete(false)}
+      />
 
       <ConfirmDialog
         open={Boolean(deleting)}

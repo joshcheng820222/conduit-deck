@@ -113,7 +113,7 @@ async fn handle_ws_stream<S>(
     let (mut write, mut read) = ws_stream.split();
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<WsNodeMessage>();
     let diag_tx = node_tx.clone();
-    let terminals = TerminalManager::new(node_tx);
+    let terminals = TerminalManager::new(node_tx, client.cfg.disable_terminal);
 
     loop {
         tokio::select! {
@@ -320,7 +320,11 @@ pub async fn run_poll_and_report_loop(
 
         let (cpu_usage, mem_usage, uptime_secs) = collector.sample();
         let security_health = Some(security.sample());
-        let listener_errors = manager.lock().await.take_listener_errors().await;
+        let (listener_errors, applied_revision) = {
+            let mgr = manager.lock().await;
+            let errs = mgr.take_listener_errors().await;
+            (errs, mgr.applied_revision())
+        };
         let traffic = counter.drain_deltas();
         let (occupied_tcp_ports, occupied_udp_ports) = collect_occupied_ports();
         let rule_latencies = prober.snapshot().await;
@@ -337,6 +341,8 @@ pub async fn run_poll_and_report_loop(
             occupied_udp_ports,
             rule_latencies,
             security_health,
+            terminal_disabled: client.cfg.disable_terminal,
+            applied_revision,
         };
 
         if let Err(e) = client.report_status(&report).await {

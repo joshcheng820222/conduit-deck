@@ -57,6 +57,7 @@ pub struct ForwarderManager {
     listen_ipv4: String,
     listen_ipv6: String,
     default_outbound_ipv4: Option<Ipv4Addr>,
+    applied_revision: Option<u64>,
 }
 
 impl ForwarderManager {
@@ -73,7 +74,12 @@ impl ForwarderManager {
             listen_ipv4: cfg.listen_ipv4.clone(),
             listen_ipv6: cfg.listen_ipv6.clone(),
             default_outbound_ipv4: cfg.default_outbound_ipv4,
+            applied_revision: None,
         }
+    }
+
+    pub fn applied_revision(&self) -> Option<u64> {
+        self.applied_revision
     }
 
     pub async fn take_listener_errors(&self) -> Vec<ListenerError> {
@@ -81,6 +87,7 @@ impl ForwarderManager {
     }
 
     pub async fn apply_config(&mut self, config: &NodeConfigResponse) {
+        self.applied_revision = Some(config.revision);
         let dead: Vec<ListenerKey> = self
             .listeners
             .iter()
@@ -442,6 +449,7 @@ mod tests {
             listen_ipv6: String::new(),
             default_outbound_ipv4: None,
             control_proxy: None,
+            disable_terminal: false,
             cache_path: std::path::PathBuf::from("test-cache.json"),
         }
     }

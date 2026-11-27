@@ -20,16 +20,20 @@ Purpose-built for single-operator infrastructure, ConduitDeck orchestrates 1-hop
   - Per-session UDP NAT table with idle reaping and per-source concurrency limits.
   - Multi-target `first`, `failover`, and `round_robin` load balancing with automatic circuit breaking (3 consecutive failures → 30s cooldown).
   - Native **PROXY Protocol v1/v2** encoding and trusted-CIDR decoding across internal hops so real client IPs reach landing services intact.
-- **Per-Rule Source IP Binding**
+- **Per-Rule Source IP Binding & Looking Glass Route Probing**
   - Live discovery of host NIC IPv4 addresses (`if-addrs`), allowing per-rule source IP binding on multi-homed IX/BGP machines (`entry_outbound_ip`, `exit_outbound_ip`, `egress_outbound_ip`).
+  - **Looking Glass**: Concurrent pre-rule TCP handshake RTT & UDP DF Path MTU probing across online nodes and per-NIC source IPs, ranked by latency with 1-click **Create Rule from Probe** prefill.
+- **Batch Rule Orchestration & Sync Tracking**
+  - Structured filtering by node, status (`Enabled` / `Paused` / `Issue`), mode, group, and keyword, plus real-time config revision sync & port-conflict badges.
+  - Multi-select batch enable/disable, group/LB change, **batch node failover cutover**, **target host find-and-replace / failover append**, **batch multi-hop diagnostics**, and multi-line text / JSON batch import & export with collision-free port auto-allocation.
 - **Live Observability & Diagnostics**
-  - **Live Flow Canvas**: 4-column animated SVG topology + 10-minute rolling throughput chart with single-counted rule bandwidth accounting.
+  - **Live Flow Canvas & Probe Cards**: 4-column animated SVG topology + 10-minute rolling throughput chart, plus a dual `[Ops Table | Probe Cards]` node view displaying live `↓/↑ Mbps`, CPU/MEM precision bars, and security health.
   - **Per-Hop Chain Diagnostics**: One-click concurrent TCP reachability & RTT breakdown across `Inbound`, `Outbound (hop=1)`, and `Outbound (hop=2)`.
   - **Linux `/proc` Security Health**: Zero-dependency detection of SYN floods (`SYN_RECV` backlog, `SyncookiesSent`), bandwidth saturation, TCP/UDP error spikes, and SSH brute-force sweeps across `/var/log/auth.log` / `/var/log/secure`.
-- **Zero-Touch Node Operations**
+- **Zero-Touch Node Operations & Hardening**
   - Role-isolated `systemd` units (`conduit-deck-entry`, `conduit-deck-exit`, `conduit-deck-relay`, `conduit-deck-egress`) so multiple roles can coexist on a single host.
   - Intranet / air-gapped control-plane proxy support (`socks5h://`, `socks5://`, `http://`) for private IX nodes without public internet routes.
-  - Built-in **WebSocket Reverse PTY** browser terminal and **`systemd-run` One-Click Remote Upgrade** (single node or batch filtered by role & IPv4/IPv6/Dual-Stack).
+  - Built-in **WebSocket Reverse PTY** browser terminal and **`systemd-run` One-Click Remote Upgrade**, with optional `--disable-terminal` (`DISABLE_TERMINAL=true`) command-execution lock for shared/high-sensitivity hosts.
 - **Built-in MCP Server & Telegram Alerts**
   - Streamable HTTP JSON-RPC **Model Context Protocol (MCP)** endpoint (`/mcp`) with Bearer authentication, group scoping, and optional read-only lock.
   - Telegram Bot notifications for node offline/recovery, listener bind errors, scheduled traffic summaries, and daily spike alerts.
@@ -140,6 +144,7 @@ npm run build
 | `LISTEN_IPV6` | `::` | IPv6 bind address (`""` to disable IPv6 listeners) |
 | `OUTBOUND_BIND_IPV4` | *(optional)* | Default outbound source IPv4 when a rule leaves bind IP unset |
 | `CONTROL_PROXY` | *(optional)* | Control-plane proxy (`socks5h://`, `socks5://`, or `http://`) |
+| `DISABLE_TERMINAL` | `false` | Disable WebSocket reverse PTY shell & remote script execution (`--disable-terminal`) |
 | `POLL_INTERVAL` | `5` | Telemetry & fallback config sync interval in seconds |
 
 ---

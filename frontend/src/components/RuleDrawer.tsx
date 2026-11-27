@@ -10,6 +10,7 @@ import type {
   ProxyProtocolVersion,
   RuleGroup,
   RuleMode,
+  RulePrefill,
   RuleTarget,
 } from '../api/types';
 import { RULE_GROUP_OPTIONS } from '../utils/format';
@@ -18,6 +19,7 @@ import { Drawer } from './ui';
 interface RuleDrawerProps {
   open: boolean;
   editing: ForwardRule | null;
+  prefill?: RulePrefill | null;
   nodes: NodeView[];
   onClose: () => void;
   onSaved: (rule: ForwardRule) => void;
@@ -91,6 +93,7 @@ function OutboundIpPicker({
 export function RuleDrawer({
   open,
   editing,
+  prefill = null,
   nodes,
   onClose,
   onSaved,
@@ -161,36 +164,48 @@ export function RuleDrawer({
       setRemark(editing.remark);
     } else {
       const canIx = entryNodes.length > 0 && exitNodes.length > 0;
-      const defaultMode: RuleMode = canIx ? 'ix_chain' : 'direct';
-      const defaultEntry = canIx
-        ? entryNodes[0].id
-        : (relayNodes[0]?.id ?? 0);
-      const defaultExit = exitNodes.find((n) => n.id !== defaultEntry)?.id ?? 0;
+      const defaultMode: RuleMode = prefill?.mode ?? (canIx ? 'ix_chain' : 'direct');
+      const defaultEntry =
+        prefill?.entry_node_id ??
+        (defaultMode === 'ix_chain'
+          ? (entryNodes[0]?.id ?? 0)
+          : (relayNodes[0]?.id ?? 0));
+      const defaultExit =
+        prefill?.exit_node_id ??
+        (exitNodes.find((n) => n.id !== defaultEntry)?.id ?? 0);
       const defaultEgress =
-        egressNodes.find((n) => n.id !== defaultEntry && n.id !== defaultExit)?.id ?? 0;
-      setName('');
+        prefill?.egress_node_id ??
+        (egressNodes.find((n) => n.id !== defaultEntry && n.id !== defaultExit)?.id ?? 0);
+      setName(prefill?.name ?? '');
       setEnabled(true);
       setMode(defaultMode);
-      setProtocol('tcp');
+      setProtocol(prefill?.protocol ?? 'tcp');
       setEntryNodeId(defaultEntry);
       setListenPort('');
-      setEntryOutboundIp('');
+      setEntryOutboundIp(prefill?.entry_outbound_ip ?? '');
       setExitNodeId(defaultExit);
       setIxPort('');
-      setExitOutboundIp('');
+      setExitOutboundIp(prefill?.exit_outbound_ip ?? '');
       setIxProxyProtocol(false);
-      setUseEgressHop(false);
+      setUseEgressHop(Boolean(prefill?.use_egress_hop));
       setEgressNodeId(defaultEgress);
       setEgressPort('');
-      setEgressOutboundIp('');
+      setEgressOutboundIp(prefill?.egress_outbound_ip ?? '');
       setEgressProxyProtocol(false);
-      setTargets([{ host: '', port: 443, enabled: true }]);
+      setTargets(
+        prefill?.targets && prefill.targets.length > 0
+          ? prefill.targets
+          : [{ host: '', port: 443, enabled: true }],
+      );
       setLbStrategy('failover');
       setPpSend('off');
-      setRuleGroup('dedicated_only');
+      setRuleGroup(
+        prefill?.rule_group ??
+          (prefill?.use_egress_hop ? 'with_landing' : 'dedicated_only'),
+      );
       setRemark('');
     }
-  }, [open, editing]);
+  }, [open, editing, prefill]);
 
   const entryRoleForMode = mode === 'ix_chain' ? 'entry' : 'relay';
   const entryOptions = nodes.filter(

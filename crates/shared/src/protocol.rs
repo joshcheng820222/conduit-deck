@@ -175,6 +175,10 @@ pub struct NodeStatusReport {
     pub rule_latencies: Vec<RuleLatencyReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_health: Option<NodeSecurityHealth>,
+    #[serde(default)]
+    pub terminal_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_revision: Option<u64>,
 }
 
 // === Admin Auth API ===
@@ -227,6 +231,8 @@ pub struct CreateNodeRequest {
     pub proxy_username: String,
     #[serde(default)]
     pub proxy_password: String,
+    #[serde(default)]
+    pub disable_terminal: bool,
 }
 
 fn default_port_range() -> String {
@@ -251,6 +257,7 @@ pub struct UpdateNodeRequest {
     pub proxy_port: Option<Option<u16>>,
     pub proxy_username: Option<String>,
     pub proxy_password: Option<String>,
+    pub disable_terminal: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +273,10 @@ pub struct NodeRuntimeView {
     pub listener_errors: Vec<ListenerError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_health: Option<NodeSecurityHealth>,
+    #[serde(default)]
+    pub terminal_disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,7 +290,7 @@ pub struct NodeView {
 
 // === Admin Rules API ===
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRuleRequest {
     pub name: String,
     #[serde(default = "default_enabled")]
@@ -360,6 +371,119 @@ pub struct UpdateRuleRequest {
     pub remark: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BatchRuleAction {
+    Enable,
+    Disable,
+    Delete,
+    SetGroup {
+        rule_group: RuleGroup,
+    },
+    SetLoadBalance {
+        load_balance_strategy: LoadBalanceStrategy,
+    },
+    SwitchNodes {
+        #[serde(default)]
+        entry_node_id: Option<i64>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        entry_outbound_ip: Option<Option<String>>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        exit_node_id: Option<Option<i64>>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        exit_outbound_ip: Option<Option<String>>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        egress_node_id: Option<Option<i64>>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
+        egress_outbound_ip: Option<Option<String>>,
+        #[serde(default)]
+        reassign_listen_port_on_conflict: bool,
+    },
+    ReplaceTargets {
+        #[serde(default)]
+        search_host: String,
+        #[serde(default)]
+        replace_host: String,
+        #[serde(default)]
+        replace_port: Option<u16>,
+        #[serde(default)]
+        append_target: Option<RuleTarget>,
+        #[serde(default)]
+        set_strategy: Option<LoadBalanceStrategy>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchRuleOperationRequest {
+    pub rule_ids: Vec<i64>,
+    pub action: BatchRuleAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchRuleOperationResponse {
+    pub affected_count: usize,
+    pub rules: Vec<ForwardRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchCreateRulesRequest {
+    pub rules: Vec<CreateRuleRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchCreateRulesResponse {
+    pub created_count: usize,
+    pub rules: Vec<ForwardRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchDiagnoseRequest {
+    pub rule_ids: Vec<i64>,
+}
+
+// === Looking Glass API ===
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookingGlassProbeSpec {
+    pub node_id: i64,
+    #[serde(default)]
+    pub outbound_bind_ipv4: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookingGlassRequest {
+    pub target: String,
+    #[serde(default)]
+    pub default_port: Option<u16>,
+    #[serde(default = "default_diag_protocol")]
+    pub protocol: Protocol,
+    pub probes: Vec<LookingGlassProbeSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookingGlassResultItem {
+    pub node_id: i64,
+    pub node_name: String,
+    pub node_role: NodeRole,
+    pub node_region: String,
+    pub node_line_tag: String,
+    pub outbound_bind_ipv4: Option<String>,
+    pub interface_name: Option<String>,
+    pub ok: bool,
+    pub latency_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookingGlassResponse {
+    pub target: String,
+    pub protocol: Protocol,
+    pub results: Vec<LookingGlassResultItem>,
+}
+
 // === Overview ===
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -378,6 +502,8 @@ pub struct OverviewResponse {
     pub rules: Vec<ForwardRule>,
     #[serde(default)]
     pub rule_latencies: Vec<RuleLatencyReport>,
+    #[serde(default)]
+    pub current_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

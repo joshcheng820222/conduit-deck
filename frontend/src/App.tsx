@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  Compass,
   GitBranch,
   LogOut,
   Menu,
@@ -20,6 +21,7 @@ import type {
   LiveTrafficResponse,
   NodeView,
   OverviewResponse,
+  RulePrefill,
   SiteSettingsView,
 } from './api/types';
 import { NodeDrawer } from './components/NodeDrawer';
@@ -30,6 +32,7 @@ import { SiteBrand } from './components/SiteBrand';
 import { ToastItem, ToastViewport } from './components/ui';
 import { formatMbps } from './utils/format';
 import { LoginPage } from './pages/LoginPage';
+import { LookingGlassPage } from './pages/LookingGlassPage';
 import { NodesPage } from './pages/NodesPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { RulesPage } from './pages/RulesPage';
@@ -37,7 +40,14 @@ import { TelegramPage } from './pages/TelegramPage';
 import { TopologyPage } from './pages/TopologyPage';
 import { TrafficFlowPage } from './pages/TrafficFlowPage';
 
-type Tab = 'overview' | 'rules' | 'nodes' | 'topology' | 'flow' | 'telegram';
+type Tab =
+  | 'overview'
+  | 'rules'
+  | 'nodes'
+  | 'looking_glass'
+  | 'topology'
+  | 'flow'
+  | 'telegram';
 
 const NAV_ITEMS: {
   key: Tab;
@@ -47,6 +57,7 @@ const NAV_ITEMS: {
   { key: 'overview', label: '总览', icon: Activity },
   { key: 'nodes', label: '节点管理', icon: Server },
   { key: 'rules', label: '专线规则', icon: Route },
+  { key: 'looking_glass', label: 'Looking Glass', icon: Compass },
   { key: 'topology', label: '链路拓扑', icon: GitBranch },
   { key: 'flow', label: '实时流量', icon: Radio },
   { key: 'telegram', label: 'Telegram 通知', icon: Send },
@@ -97,6 +108,7 @@ export default function App() {
 
   const [ruleDrawerOpen, setRuleDrawerOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<ForwardRule | null>(null);
+  const [rulePrefill, setRulePrefill] = useState<RulePrefill | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -262,11 +274,19 @@ export default function App() {
 
   const openCreateRule = () => {
     setEditingRule(null);
+    setRulePrefill(null);
+    setRuleDrawerOpen(true);
+  };
+
+  const openCreateRuleFromProbe = (prefill: RulePrefill) => {
+    setEditingRule(null);
+    setRulePrefill(prefill);
     setRuleDrawerOpen(true);
   };
 
   const openEditRule = (rule: ForwardRule) => {
     setEditingRule(rule);
+    setRulePrefill(null);
     setRuleDrawerOpen(true);
   };
 
@@ -580,6 +600,7 @@ export default function App() {
                 rules={rules}
                 nodes={nodes}
                 ruleLatencies={overview?.rule_latencies ?? []}
+                currentRevision={overview?.current_revision}
                 loading={loading}
                 onCreate={openCreateRule}
                 onEdit={openEditRule}
@@ -590,10 +611,19 @@ export default function App() {
             {tab === 'nodes' && (
               <NodesPage
                 nodes={nodes}
+                live={liveTraffic}
                 loading={loading}
                 onCreate={openCreateNode}
                 onEdit={openEditNode}
                 onChanged={() => fetchOverview(true)}
+                onNotify={notify}
+              />
+            )}
+            {tab === 'looking_glass' && (
+              <LookingGlassPage
+                nodes={nodes}
+                onCreateNode={openCreateNode}
+                onCreateRuleFromProbe={openCreateRuleFromProbe}
                 onNotify={notify}
               />
             )}
@@ -645,6 +675,7 @@ export default function App() {
       <RuleDrawer
         open={ruleDrawerOpen}
         editing={editingRule}
+        prefill={rulePrefill}
         nodes={nodes}
         onClose={() => setRuleDrawerOpen(false)}
         onSaved={() => fetchOverview(true)}

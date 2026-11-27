@@ -55,6 +55,7 @@ export interface NodeView {
   proxy_port: number | null;
   proxy_username: string;
   proxy_password: string;
+  disable_terminal: boolean;
   created_at: string;
   online: boolean;
   last_seen: string | null;
@@ -66,6 +67,8 @@ export interface NodeView {
   interfaces: NodeInterfaceInfo[];
   listener_errors: ListenerError[];
   security_health?: NodeSecurityHealth | null;
+  terminal_disabled?: boolean;
+  applied_revision?: number | null;
   rule_count: number;
 }
 
@@ -125,6 +128,7 @@ export interface OverviewResponse {
   nodes: NodeView[];
   rules: ForwardRule[];
   rule_latencies?: RuleLatencyReport[];
+  current_revision?: number;
 }
 
 export interface RuleLiveRate {
@@ -171,6 +175,7 @@ export interface CreateNodePayload {
   proxy_port: number | null;
   proxy_username: string;
   proxy_password: string;
+  disable_terminal: boolean;
 }
 
 export interface CreateRulePayload {
@@ -194,6 +199,93 @@ export interface CreateRulePayload {
   ix_proxy_protocol: boolean;
   rule_group: RuleGroup;
   remark: string;
+}
+
+export type BatchRuleAction =
+  | { op: 'enable' }
+  | { op: 'disable' }
+  | { op: 'delete' }
+  | { op: 'set_group'; rule_group: RuleGroup }
+  | { op: 'set_load_balance'; load_balance_strategy: LoadBalanceStrategy }
+  | {
+      op: 'switch_nodes';
+      entry_node_id?: number;
+      entry_outbound_ip?: string | null;
+      exit_node_id?: number | null;
+      exit_outbound_ip?: string | null;
+      egress_node_id?: number | null;
+      egress_outbound_ip?: string | null;
+      reassign_listen_port_on_conflict?: boolean;
+    }
+  | {
+      op: 'replace_targets';
+      search_host?: string;
+      replace_host?: string;
+      replace_port?: number | null;
+      append_target?: RuleTarget | null;
+      set_strategy?: LoadBalanceStrategy | null;
+    };
+
+export interface BatchRuleOperationPayload {
+  rule_ids: number[];
+  action: BatchRuleAction;
+}
+
+export interface BatchRuleOperationResponse {
+  affected_count: number;
+  rules: ForwardRule[];
+}
+
+export interface BatchCreateRulesResponse {
+  created_count: number;
+  rules: ForwardRule[];
+}
+
+export interface LookingGlassProbeSpec {
+  node_id: number;
+  outbound_bind_ipv4?: string | null;
+}
+
+export interface LookingGlassRequest {
+  target: string;
+  default_port?: number | null;
+  protocol: Protocol;
+  probes: LookingGlassProbeSpec[];
+}
+
+export interface LookingGlassResultItem {
+  node_id: number;
+  node_name: string;
+  node_role: NodeRole;
+  node_region: string;
+  node_line_tag: string;
+  outbound_bind_ipv4: string | null;
+  interface_name: string | null;
+  ok: boolean;
+  latency_ms: number | null;
+  error?: string | null;
+  detail?: string | null;
+}
+
+export interface LookingGlassResponse {
+  target: string;
+  protocol: Protocol;
+  results: LookingGlassResultItem[];
+}
+
+export interface RulePrefill {
+  name?: string;
+  mode?: RuleMode;
+  protocol?: Protocol;
+  entry_node_id?: number;
+  entry_outbound_ip?: string;
+  exit_node_id?: number;
+  exit_outbound_ip?: string;
+  use_egress_hop?: boolean;
+  egress_node_id?: number;
+  egress_outbound_ip?: string;
+  targets?: RuleTarget[];
+  rule_group?: RuleGroup;
 }
 
 export type TelegramReportFrequency = 'daily' | 'weekly' | 'interval_hours';

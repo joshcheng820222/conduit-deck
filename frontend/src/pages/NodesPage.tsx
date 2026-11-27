@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  LayoutGrid,
+  List,
+  Lock,
   Pencil,
   Plus,
   RefreshCw,
@@ -12,8 +15,15 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { IpStack, NodeRole, NodeView } from '../api/types';
+import type {
+  IpStack,
+  LiveTrafficResponse,
+  NodeLiveRate,
+  NodeRole,
+  NodeView,
+} from '../api/types';
 import {
+  formatMbps,
   formatNodeHealthMetrics,
   formatUptime,
   roleBadgeTone,
@@ -35,6 +45,7 @@ import {
 
 interface NodesPageProps {
   nodes: NodeView[];
+  live?: LiveTrafficResponse | null;
   loading: boolean;
   onCreate: () => void;
   onEdit: (node: NodeView) => void;
@@ -42,14 +53,21 @@ interface NodesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.1.0';
+const TARGET_NODE_VERSION = '1.2.0';
 
 function isNodeOutdated(n: NodeView): boolean {
   return !n.security_health || n.node_version !== TARGET_NODE_VERSION;
 }
 
+function usageBarColor(pct: number): string {
+  if (pct >= 90) return 'var(--err)';
+  if (pct >= 75) return 'var(--warn)';
+  return 'var(--ok)';
+}
+
 export function NodesPage({
   nodes,
+  live = null,
   loading,
   onCreate,
   onEdit,
@@ -57,6 +75,10 @@ export function NodesPage({
   onNotify,
 }: NodesPageProps) {
   const [roleFilter, setRoleFilter] = useState<'all' | NodeRole>('all');
+  const [viewMode, setViewMode] = useState<'table' | 'cards'>(() => {
+    const saved = localStorage.getItem('rd_nodes_view');
+    return saved === 'cards' ? 'cards' : 'table';
+  });
   const [deleting, setDeleting] = useState<NodeView | null>(null);
   const [busy, setBusy] = useState(false);
   const [copiedAction, setCopiedAction] = useState<{
@@ -74,30 +96,47 @@ export function NodesPage({
     Record<number, { state: 'idle' | 'running' | 'ok' | 'err'; text?: string }>
   >({});
 
+  const switchViewMode = (mode: 'table' | 'cards') => {
+    setViewMode(mode);
+    localStorage.setItem('rd_nodes_view', mode);
+  };
+
+  const nodeRateMap = useMemo(() => {
+    const map = new Map<number, NodeLiveRate>();
+    for (const r of live?.node_rates ?? []) {
+      map.set(r.node_id, r);
+    }
+    return map;
+  }, [live]);
+
   const termNode = useMemo(
     () => (termNodeId !== null ? nodes.find((n) => n.id === termNodeId) ?? null : null),
     [nodes, termNodeId],
   );
 
   const onlineNodes = useMemo(() => nodes.filter((n) => n.online), [nodes]);
-  const pendingUpgradeCount = useMemo(
-    () => onlineNodes.filter(isNodeOutdated).length,
+  const upgradableOnlineNodes = useMemo(
+    () => onlineNodes.filter((n) => !n.terminal_disabled),
     [onlineNodes],
   );
+  const pendingUpgradeCount = useMemo(
+    () => upgradableOnlineNodes.filter(isNodeOutdated).length,
+    [upgradableOnlineNodes],
+  );
   const batchTargets = useMemo(() => {
-    return onlineNodes.filter((n) => {
+    return upgradableOnlineNodes.filter((n) => {
       if (batchRole !== 'all' && n.role !== batchRole) return false;
       const stack = n.ip_stack || 'ipv4';
       if (batchIpStack !== 'all' && stack !== batchIpStack) return false;
       if (batchPendingOnly && !isNodeOutdated(n)) return false;
       return true;
     });
-  }, [onlineNodes, batchRole, batchIpStack, batchPendingOnly]);
+  }, [upgradableOnlineNodes, batchRole, batchIpStack, batchPendingOnly]);
 
   const openBatchUpgrade = () => {
     setBatchRole(roleFilter);
     setBatchIpStack('all');
-    setBatchPendingOnly(onlineNodes.some(isNodeOutdated));
+    setBatchPendingOnly(upgradableOnlineNodes.some(isNodeOutdated));
     setBatchStatuses({});
     setBatchOpen(true);
   };
@@ -224,21 +263,21 @@ export function NodesPage({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-            节点管理
+            节点管理与探针状态
           </h1>
           <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            管理前置入口机与 IX 出口机，查看各节点上报的网卡 IPv4 与监听异常
+            统一管理前置入口、IX 出口与独立出口机，支持运维表格与实时探针状态卡片双视图切换
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             className="rd-btn-secondary"
-            disabled={onlineNodes.length === 0}
+            disabled={upgradableOnlineNodes.length === 0}
             onClick={openBatchUpgrade}
             title={
-              onlineNodes.length === 0
-                ? '当前没有在线节点'
+              upgradableOnlineNodes.length === 0
+                ? '当前没有可远程升级的在线节点'
                 : '按机器类型与 IPv4 / IPv6 / 双栈批量远程升级'
             }
           >
@@ -252,47 +291,81 @@ export function NodesPage({
         </div>
       </div>
 
-      <div
-        style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
-        className="inline-flex rounded-md border p-0.5"
-      >
-        {(
-          [
-            { key: 'all', label: `全部 (${nodes.length})` },
-            {
-              key: 'entry',
-              label: `前置入口 (${nodes.filter((n) => n.role === 'entry').length})`,
-            },
-            {
-              key: 'exit',
-              label: `IX 出口 (${nodes.filter((n) => n.role === 'exit').length})`,
-            },
-            {
-              key: 'relay',
-              label: `通用 (${nodes.filter((n) => n.role === 'relay').length})`,
-            },
-            {
-              key: 'egress',
-              label: `出口 (${nodes.filter((n) => n.role === 'egress').length})`,
-            },
-          ] as const
-        ).map((tab) => {
-          const active = roleFilter === tab.key;
-          return (
-            <button
-              key={tab.key}
-              type="button"
-              onClick={() => setRoleFilter(tab.key)}
-              style={{
-                backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
-                color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-              }}
-              className="rounded px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
-            >
-              {tab.label}
-            </button>
-          );
-        })}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
+          className="inline-flex flex-wrap rounded-md border p-0.5"
+        >
+          {(
+            [
+              { key: 'all', label: `全部 (${nodes.length})` },
+              {
+                key: 'entry',
+                label: `前置入口 (${nodes.filter((n) => n.role === 'entry').length})`,
+              },
+              {
+                key: 'exit',
+                label: `IX 出口 (${nodes.filter((n) => n.role === 'exit').length})`,
+              },
+              {
+                key: 'relay',
+                label: `通用 (${nodes.filter((n) => n.role === 'relay').length})`,
+              },
+              {
+                key: 'egress',
+                label: `出口 (${nodes.filter((n) => n.role === 'egress').length})`,
+              },
+            ] as const
+          ).map((tab) => {
+            const active = roleFilter === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setRoleFilter(tab.key)}
+                style={{
+                  backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
+                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                }}
+                className="rounded px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
+
+        <div
+          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
+          className="inline-flex rounded-md border p-0.5 text-[12px]"
+          role="group"
+          aria-label="节点视图模式切换"
+        >
+          <button
+            type="button"
+            onClick={() => switchViewMode('table')}
+            style={{
+              backgroundColor: viewMode === 'table' ? 'var(--bg-muted)' : 'transparent',
+              color: viewMode === 'table' ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
+            className="inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+          >
+            <List className="h-3.5 w-3.5" strokeWidth={1.75} />
+            运维列表
+          </button>
+          <button
+            type="button"
+            onClick={() => switchViewMode('cards')}
+            style={{
+              backgroundColor: viewMode === 'cards' ? 'var(--bg-muted)' : 'transparent',
+              color: viewMode === 'cards' ? 'var(--text-primary)' : 'var(--text-secondary)',
+            }}
+            className="inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+          >
+            <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.75} />
+            探针卡片
+          </button>
+        </div>
       </div>
 
       {loading && nodes.length === 0 ? (
@@ -309,6 +382,289 @@ export function NodesPage({
             </button>
           }
         />
+      ) : viewMode === 'cards' ? (
+        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+          {filtered.map((n) => {
+            const rate = nodeRateMap.get(n.id);
+            const downBps = rate?.download_bps ?? 0;
+            const upBps = rate?.upload_bps ?? 0;
+            const cpu = Math.min(100, Math.max(0, n.cpu_usage ?? 0));
+            const mem = Math.min(100, Math.max(0, n.mem_usage ?? 0));
+            const termLocked = Boolean(n.disable_terminal || n.terminal_disabled);
+            const runtimeTermLocked = Boolean(n.terminal_disabled);
+
+            return (
+              <div
+                key={n.id}
+                className="rd-surface flex flex-col justify-between p-4 space-y-3.5"
+              >
+                <div className="space-y-3">
+                  {/* Top Header */}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            n.online && (downBps + upBps > 0) ? 'rd-pulse-dot' : ''
+                          }`}
+                          style={{
+                            backgroundColor: n.online
+                              ? 'var(--ok)'
+                              : 'var(--border-strong)',
+                          }}
+                        />
+                        <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
+                          {n.name}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        <Badge tone={roleBadgeTone(n.role)}>{roleLabel(n.role)}</Badge>
+                        {n.ip_stack === 'ipv6' ? (
+                          <Badge tone="neutral">IPv6</Badge>
+                        ) : n.ip_stack === 'dual' ? (
+                          <Badge tone="ok">双栈</Badge>
+                        ) : (
+                          <Badge tone="neutral">IPv4</Badge>
+                        )}
+                        {n.region && <Badge tone="neutral">{n.region}</Badge>}
+                        {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
+                        {n.is_po_intranet && <Badge tone="warn">PO 内网</Badge>}
+                        {termLocked && (
+                          <Badge tone="warn">
+                            <Lock className="h-2.5 w-2.5" strokeWidth={2} />
+                            禁终端
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="shrink-0 text-right">
+                      {!n.online ? (
+                        <Badge tone="neutral">离线</Badge>
+                      ) : n.security_health ? (
+                        <HealthIndicator
+                          state={n.security_health.level}
+                          tooltip={formatNodeHealthMetrics(n.security_health).join('\n')}
+                        />
+                      ) : (
+                        <HealthIndicator
+                          state="pending"
+                          labelOverride="待更新"
+                          tooltip="当前节点版本尚未上报内核安全遥测"
+                        />
+                      )}
+                      {n.node_version && (
+                        <div className="mt-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
+                          v{n.node_version}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Live Throughput & Session Telemetry Strip */}
+                  <div
+                    style={{
+                      backgroundColor: 'var(--bg-muted)',
+                      borderColor: 'var(--border)',
+                    }}
+                    className="grid grid-cols-3 gap-2 rounded-md border px-3 py-2 font-mono text-[11.5px] tabular"
+                  >
+                    <div>
+                      <div className="text-[10.5px] text-[var(--text-muted)]">实时速率</div>
+                      <div
+                        style={{
+                          color: downBps > 0 ? 'var(--ok)' : 'var(--text-primary)',
+                        }}
+                        className="font-medium"
+                      >
+                        ↓ {formatMbps(downBps)}
+                      </div>
+                      <div
+                        style={{
+                          color: upBps > 0 ? 'var(--accent)' : 'var(--text-secondary)',
+                        }}
+                      >
+                        ↑ {formatMbps(upBps)}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="text-[10.5px] text-[var(--text-muted)]">并发 / 承载</div>
+                      <div className="font-medium text-[var(--text-primary)]">
+                        {n.online ? `${n.active_connections} 连接` : '—'}
+                      </div>
+                      <div className="text-[var(--text-secondary)]">
+                        {n.rule_count} 条规则
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="text-[10.5px] text-[var(--text-muted)]">在线时长</div>
+                      <div className="font-medium text-[var(--text-primary)]">
+                        {n.online ? formatUptime(n.uptime_secs) : '已离线'}
+                      </div>
+                      <div className="text-[var(--text-muted)] truncate">
+                        端口 {n.port_range}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* CPU & Memory Precision Bars */}
+                  <div className="grid grid-cols-2 gap-3 font-mono text-[11.5px] tabular">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-[var(--text-secondary)]">CPU</span>
+                        <span className="text-[var(--text-primary)]">
+                          {n.online ? `${cpu.toFixed(0)}%` : '—'}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-muted)]">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{
+                            width: n.online ? `${Math.max(cpu, 2)}%` : '0%',
+                            backgroundColor: usageBarColor(cpu),
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-[var(--text-secondary)]">MEM</span>
+                        <span className="text-[var(--text-primary)]">
+                          {n.online ? `${mem.toFixed(0)}%` : '—'}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-muted)]">
+                        <div
+                          className="h-full rounded-full transition-all"
+                          style={{
+                            width: n.online ? `${Math.max(mem, 2)}%` : '0%',
+                            backgroundColor: usageBarColor(mem),
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Addresses & NICs */}
+                  <div className="space-y-1 font-mono text-[11.5px]">
+                    <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
+                      <span className="truncate">公网: {n.public_ip || '—'}</span>
+                      <span className="truncate">IX: {n.private_ip || '—'}</span>
+                    </div>
+                    {n.interfaces.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {n.interfaces.map((iface) => (
+                          <span
+                            key={`${iface.name}-${iface.ipv4}`}
+                            style={{
+                              backgroundColor: 'var(--bg-muted)',
+                              borderColor: 'var(--border)',
+                            }}
+                            className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px]"
+                          >
+                            <span className="text-[var(--text-muted)]">{iface.name}</span>
+                            <span className="text-[var(--text-primary)]">{iface.ipv4}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {n.listener_errors.length > 0 && (
+                      <div className="flex items-center gap-1 pt-0.5 text-[var(--err)]">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                        <span>{n.listener_errors.length} 个端口绑定冲突</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Card Footer Actions */}
+                <div
+                  style={{ borderColor: 'var(--border)' }}
+                  className="flex flex-wrap items-center justify-between gap-1.5 border-t pt-2.5"
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!n.online || termLocked}
+                      onClick={() => setTermNodeId(n.id)}
+                      title={
+                        termLocked
+                          ? '该节点已启用 DISABLE_TERMINAL 安全隔离，禁用远程终端'
+                          : n.online
+                            ? '打开 Web 反向 PTY 终端'
+                            : '节点离线'
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Terminal className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.75} />
+                      终端
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!n.online || runtimeTermLocked || upgradingIds.has(n.id)}
+                      onClick={() => handleUpgradeSingle(n)}
+                      title={
+                        runtimeTermLocked
+                          ? '节点端已禁用远程命令执行 (DISABLE_TERMINAL)，请通过 SSH 手动升级'
+                          : n.online
+                            ? '一键原地远程升级'
+                            : '节点离线'
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 text-[var(--ok)] ${
+                          upgradingIds.has(n.id) ? 'animate-spin' : ''
+                        }`}
+                        strokeWidth={1.75}
+                      />
+                      升级
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyCommand(n, 'install')}
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      {copiedAction?.id === n.id && copiedAction.kind === 'install' ? (
+                        <>
+                          <Check className="h-3 w-3 text-[var(--ok)]" strokeWidth={2} />
+                          已复制
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" strokeWidth={1.75} />
+                          安装命令
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => onEdit(n)}
+                      aria-label={`编辑 ${n.name}`}
+                      className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleting(n)}
+                      aria-label={`删除 ${n.name}`}
+                      className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       ) : (
         <div className="rd-surface overflow-x-auto">
           <table className="w-full border-collapse text-left">
@@ -321,7 +677,7 @@ export function NodesPage({
                 <th className="px-4 py-2.5 whitespace-nowrap">角色 / 线路</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">公网 IP / 专线 IP</th>
                 <th className="px-4 py-2.5 whitespace-nowrap">上报网卡 IPv4</th>
-                <th className="px-4 py-2.5 whitespace-nowrap">资源 / 状态</th>
+                <th className="px-4 py-2.5 whitespace-nowrap">资源 / 实时速率</th>
                 <th
                   className="px-4 py-2.5 whitespace-nowrap"
                   title="基于节点内核 /proc 遥测检测 DDoS 洪水、SYN 半连接、丢包及 C 段 SSH 扫段"
@@ -332,218 +688,247 @@ export function NodesPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)] text-[13px]">
-              {filtered.map((n) => (
-                <tr key={n.id} className="hover:bg-[var(--bg-muted)]/60">
-                  <td className="px-4 py-3 align-top min-w-[175px]">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{
-                          backgroundColor: n.online
-                            ? 'var(--ok)'
-                            : 'var(--border-strong)',
-                        }}
-                      />
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {n.name}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 pl-4 text-[12px] text-[var(--text-muted)] whitespace-nowrap">
-                      {n.region || '未填地区'} · 端口 {n.port_range}
-                    </div>
-                  </td>
+              {filtered.map((n) => {
+                const rate = nodeRateMap.get(n.id);
+                const downBps = rate?.download_bps ?? 0;
+                const upBps = rate?.upload_bps ?? 0;
+                const termLocked = Boolean(n.disable_terminal || n.terminal_disabled);
+                const runtimeTermLocked = Boolean(n.terminal_disabled);
 
-                  <td className="px-4 py-3 align-top whitespace-nowrap">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge tone={roleBadgeTone(n.role)}>
-                        {roleLabel(n.role)}
-                      </Badge>
-                      {n.ip_stack === 'ipv6' && <Badge tone="neutral">IPv6</Badge>}
-                      {n.ip_stack === 'dual' && <Badge tone="ok">双栈</Badge>}
-                      {n.is_po_intranet && <Badge tone="warn">PO 内网</Badge>}
-                      {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
-                    </div>
-                    {n.node_version && (
-                      <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
-                        v{n.node_version}
-                      </div>
-                    )}
-                  </td>
-
-                  <td className="px-4 py-3 align-top font-mono text-[12px] whitespace-nowrap">
-                    <div className="text-[var(--text-primary)]">
-                      公网: {n.public_ip || '—'}
-                    </div>
-                    <div className="mt-0.5 text-[var(--text-secondary)]">
-                      IX: {n.private_ip || '—'}
-                    </div>
-                  </td>
-
-                  <td className="px-4 py-3 align-top min-w-[175px]">
-                    {n.interfaces.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
-                        {n.interfaces.map((iface) => (
-                          <span
-                            key={`${iface.name}-${iface.ipv4}`}
-                            style={{
-                              backgroundColor: 'var(--bg-muted)',
-                              borderColor: 'var(--border)',
-                            }}
-                            className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11.5px] font-mono whitespace-nowrap"
-                          >
-                            <span className="text-[var(--text-muted)]">
-                              {iface.name}
-                            </span>
-                            <span className="text-[var(--text-primary)]">
-                              {iface.ipv4}
-                            </span>
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <span className="text-[12px] text-[var(--text-muted)] whitespace-nowrap">
-                        等待上报
-                      </span>
-                    )}
-                  </td>
-
-                  <td className="px-4 py-3 align-top font-mono text-[12px] tabular whitespace-nowrap">
-                    {n.online ? (
-                      <div className="space-y-0.5">
-                        <div className="text-[var(--text-primary)]">
-                          CPU {n.cpu_usage?.toFixed(0) ?? 0}% · MEM{' '}
-                          {n.mem_usage?.toFixed(0) ?? 0}%
-                        </div>
-                        <div className="text-[var(--text-secondary)]">
-                          {n.active_connections} 连接 · {formatUptime(n.uptime_secs)}
-                        </div>
-                      </div>
-                    ) : (
-                      <span className="text-[var(--text-muted)]">节点离线</span>
-                    )}
-                    {n.listener_errors.length > 0 && (
-                      <div className="mt-1 flex items-center gap-1 text-[11.5px] text-[var(--err)]">
-                        <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.75} />
-                        {n.listener_errors.length} 个端口绑定异常
-                      </div>
-                    )}
-                  </td>
-
-                  <td className="px-4 py-3 align-top whitespace-nowrap">
-                    {!n.online ? (
-                      <span className="text-[12px] text-[var(--text-muted)]">—</span>
-                    ) : n.security_health ? (
-                      <HealthIndicator
-                        state={n.security_health.level}
-                        tooltip={formatNodeHealthMetrics(n.security_health).join('\n')}
-                      />
-                    ) : (
-                      <HealthIndicator
-                        state="pending"
-                        labelOverride="待更新"
-                        tooltip="当前节点版本尚未上报内核安全遥测，更新节点程序后自动启用"
-                      />
-                    )}
-                  </td>
-
-                  <td className="px-4 py-3 align-top text-right whitespace-nowrap">
-                    <div className="inline-flex items-center gap-1.5">
-                      <span className="font-mono text-[12px] tabular text-[var(--text-secondary)] mr-0.5">
-                        {n.rule_count} 条
-                      </span>
-                      <button
-                        type="button"
-                        disabled={!n.online || upgradingIds.has(n.id)}
-                        onClick={() => handleUpgradeSingle(n)}
-                        title={
-                          n.online
-                            ? `按「${roleLabel(n.role)} / ${n.ip_stack === 'ipv6' ? '仅 IPv6' : n.ip_stack === 'dual' ? '双栈' : 'IPv4'}」配置原地远程升级`
-                            : '节点离线时无法远程升级'
-                        }
-                        aria-label={`远程升级 ${n.name}`}
-                        className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        <RefreshCw
-                          className={`h-3 w-3 text-[var(--ok)] ${
-                            upgradingIds.has(n.id) ? 'animate-spin' : ''
-                          }`}
-                          strokeWidth={1.75}
+                return (
+                  <tr key={n.id} className="hover:bg-[var(--bg-muted)]/60">
+                    <td className="px-4 py-3 align-top min-w-[175px]">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: n.online
+                              ? 'var(--ok)'
+                              : 'var(--border-strong)',
+                          }}
                         />
-                        {upgradingIds.has(n.id) ? '下发中' : '远程升级'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!n.online}
-                        onClick={() => setTermNodeId(n.id)}
-                        title={
-                          n.online
-                            ? '打开 Web 反向 PTY 终端'
-                            : '节点离线时无法连接终端'
-                        }
-                        aria-label={`打开终端 ${n.name}`}
-                        className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                      >
-                        <Terminal className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.75} />
-                        终端
-                      </button>
-                      {([
-                        {
-                          kind: 'install',
-                          label: '安装命令',
-                          title: '复制该节点专属一键安装命令（含独立 Token）',
-                        },
-                        {
-                          kind: 'uninstall',
-                          label: '卸载命令',
-                          title: '复制该节点对应服务的卸载清理命令',
-                        },
-                      ] as const).map((item) => {
-                        const copied =
-                          copiedAction?.id === n.id &&
-                          copiedAction.kind === item.kind;
-                        return (
-                          <button
-                            key={item.kind}
-                            type="button"
-                            onClick={() => handleCopyCommand(n, item.kind)}
-                            title={item.title}
-                            aria-label={`复制${item.label} ${n.name}`}
-                            className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                          >
-                            {copied ? (
-                              <>
-                                <Check className="h-3 w-3 text-[var(--ok)]" strokeWidth={2} />
-                                已复制
-                              </>
-                            ) : (
-                              <>
-                                <Copy className="h-3 w-3" strokeWidth={1.75} />
-                                {item.label}
-                              </>
-                            )}
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={() => onEdit(n)}
-                        aria-label={`配置与部署 ${n.name}`}
-                        className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                      >
-                        <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeleting(n)}
-                        aria-label={`删除 ${n.name}`}
-                        className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                        <span className="font-medium text-[var(--text-primary)]">
+                          {n.name}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 pl-4 text-[12px] text-[var(--text-muted)] whitespace-nowrap">
+                        {n.region || '未填地区'} · 端口 {n.port_range}
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3 align-top whitespace-nowrap">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge tone={roleBadgeTone(n.role)}>
+                          {roleLabel(n.role)}
+                        </Badge>
+                        {n.ip_stack === 'ipv6' && <Badge tone="neutral">IPv6</Badge>}
+                        {n.ip_stack === 'dual' && <Badge tone="ok">双栈</Badge>}
+                        {n.is_po_intranet && <Badge tone="warn">PO 内网</Badge>}
+                        {termLocked && (
+                          <Badge tone="warn">
+                            <Lock className="h-2.5 w-2.5" strokeWidth={2} />
+                            禁终端
+                          </Badge>
+                        )}
+                        {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
+                      </div>
+                      {n.node_version && (
+                        <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
+                          v{n.node_version}
+                        </div>
+                      )}
+                    </td>
+
+                    <td className="px-4 py-3 align-top font-mono text-[12px] whitespace-nowrap">
+                      <div className="text-[var(--text-primary)]">
+                        公网: {n.public_ip || '—'}
+                      </div>
+                      <div className="mt-0.5 text-[var(--text-secondary)]">
+                        IX: {n.private_ip || '—'}
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3 align-top min-w-[175px]">
+                      {n.interfaces.length > 0 ? (
+                        <div className="flex flex-wrap gap-1">
+                          {n.interfaces.map((iface) => (
+                            <span
+                              key={`${iface.name}-${iface.ipv4}`}
+                              style={{
+                                backgroundColor: 'var(--bg-muted)',
+                                borderColor: 'var(--border)',
+                              }}
+                              className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11.5px] font-mono whitespace-nowrap"
+                            >
+                              <span className="text-[var(--text-muted)]">
+                                {iface.name}
+                              </span>
+                              <span className="text-[var(--text-primary)]">
+                                {iface.ipv4}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-[12px] text-[var(--text-muted)] whitespace-nowrap">
+                          等待上报
+                        </span>
+                      )}
+                    </td>
+
+                    <td className="px-4 py-3 align-top font-mono text-[12px] tabular whitespace-nowrap">
+                      {n.online ? (
+                        <div className="space-y-0.5">
+                          <div className="text-[var(--text-primary)]">
+                            CPU {n.cpu_usage?.toFixed(0) ?? 0}% · MEM{' '}
+                            {n.mem_usage?.toFixed(0) ?? 0}%
+                          </div>
+                          <div className="text-[var(--text-secondary)]">
+                            {n.active_connections} 连接 · {formatUptime(n.uptime_secs)}
+                          </div>
+                          {(downBps > 0 || upBps > 0) && (
+                            <div className="text-[11px]">
+                              <span style={{ color: 'var(--ok)' }}>
+                                ↓ {formatMbps(downBps)}
+                              </span>{' '}
+                              ·{' '}
+                              <span style={{ color: 'var(--accent)' }}>
+                                ↑ {formatMbps(upBps)}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">节点离线</span>
+                      )}
+                      {n.listener_errors.length > 0 && (
+                        <div className="mt-1 flex items-center gap-1 text-[11.5px] text-[var(--err)]">
+                          <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          {n.listener_errors.length} 个端口绑定异常
+                        </div>
+                      )}
+                    </td>
+
+                    <td className="px-4 py-3 align-top whitespace-nowrap">
+                      {!n.online ? (
+                        <span className="text-[12px] text-[var(--text-muted)]">—</span>
+                      ) : n.security_health ? (
+                        <HealthIndicator
+                          state={n.security_health.level}
+                          tooltip={formatNodeHealthMetrics(n.security_health).join('\n')}
+                        />
+                      ) : (
+                        <HealthIndicator
+                          state="pending"
+                          labelOverride="待更新"
+                          tooltip="当前节点版本尚未上报内核安全遥测，更新节点程序后自动启用"
+                        />
+                      )}
+                    </td>
+
+                    <td className="px-4 py-3 align-top text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="font-mono text-[12px] tabular text-[var(--text-secondary)] mr-0.5">
+                          {n.rule_count} 条
+                        </span>
+                        <button
+                          type="button"
+                          disabled={!n.online || runtimeTermLocked || upgradingIds.has(n.id)}
+                          onClick={() => handleUpgradeSingle(n)}
+                          title={
+                            runtimeTermLocked
+                              ? '节点端已启用 DISABLE_TERMINAL 安全隔离，请通过 SSH 手动执行安装命令升级'
+                              : n.online
+                                ? `按「${roleLabel(n.role)} / ${n.ip_stack === 'ipv6' ? '仅 IPv6' : n.ip_stack === 'dual' ? '双栈' : 'IPv4'}」配置原地远程升级`
+                                : '节点离线时无法远程升级'
+                          }
+                          aria-label={`远程升级 ${n.name}`}
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 text-[var(--ok)] ${
+                              upgradingIds.has(n.id) ? 'animate-spin' : ''
+                            }`}
+                            strokeWidth={1.75}
+                          />
+                          {upgradingIds.has(n.id) ? '下发中' : '远程升级'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!n.online || termLocked}
+                          onClick={() => setTermNodeId(n.id)}
+                          title={
+                            termLocked
+                              ? '该节点已启用 DISABLE_TERMINAL 安全隔离，禁用远程 Web 终端'
+                              : n.online
+                                ? '打开 Web 反向 PTY 终端'
+                                : '节点离线时无法连接终端'
+                          }
+                          aria-label={`打开终端 ${n.name}`}
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <Terminal className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.75} />
+                          终端
+                        </button>
+                        {([
+                          {
+                            kind: 'install',
+                            label: '安装命令',
+                            title: '复制该节点专属一键安装命令（含独立 Token）',
+                          },
+                          {
+                            kind: 'uninstall',
+                            label: '卸载命令',
+                            title: '复制该节点对应服务的卸载清理命令',
+                          },
+                        ] as const).map((item) => {
+                          const copied =
+                            copiedAction?.id === n.id &&
+                            copiedAction.kind === item.kind;
+                          return (
+                            <button
+                              key={item.kind}
+                              type="button"
+                              onClick={() => handleCopyCommand(n, item.kind)}
+                              title={item.title}
+                              aria-label={`复制${item.label} ${n.name}`}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              {copied ? (
+                                <>
+                                  <Check className="h-3 w-3 text-[var(--ok)]" strokeWidth={2} />
+                                  已复制
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="h-3 w-3" strokeWidth={1.75} />
+                                  {item.label}
+                                </>
+                              )}
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          onClick={() => onEdit(n)}
+                          aria-label={`配置与部署 ${n.name}`}
+                          className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleting(n)}
+                          aria-label={`删除 ${n.name}`}
+                          className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -579,7 +964,7 @@ export function NodesPage({
                   一键远程升级节点
                 </h2>
                 <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-                  按机器类型与 IP 协议栈筛选在线节点，通过独立 systemd 任务原地更新并自动重启
+                  按机器类型与 IP 协议栈筛选在线节点，通过独立 systemd 任务原地更新并自动重启（已启用 DISABLE_TERMINAL 的节点会自动跳过）
                 </p>
               </div>
               <button
@@ -702,7 +1087,7 @@ export function NodesPage({
               >
                 {batchTargets.length === 0 ? (
                   <div className="px-4 py-8 text-center text-[13px] text-[var(--text-muted)]">
-                    当前筛选条件下没有可升级的在线节点
+                    当前筛选条件下没有可远程升级的在线节点
                   </div>
                 ) : (
                   <div className="max-h-[42vh] overflow-y-auto divide-y divide-[var(--border)]">
@@ -774,7 +1159,7 @@ export function NodesPage({
               className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3.5"
             >
               <span className="text-[12px] text-[var(--text-muted)]">
-                已匹配 {batchTargets.length} 台在线节点（离线节点无法远程下发）
+                已匹配 {batchTargets.length} 台在线节点（离线或禁用终端节点自动排除）
               </span>
               <div className="flex items-center gap-2">
                 <button

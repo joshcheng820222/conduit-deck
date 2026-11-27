@@ -56,6 +56,7 @@ export interface DeploySnippetOptions {
   proxyPort: string;
   proxyUsername: string;
   proxyPassword: string;
+  disableTerminal?: boolean;
   origin?: string;
 }
 
@@ -78,6 +79,7 @@ export function buildNodeDeploySnippet(opts: DeploySnippetOptions): string {
       : 'https://conduit.example.com');
   const serviceName = nodeServiceName(opts.role);
   const listenArgs = listenArgsForStack(opts.ipStack);
+  const termArg = opts.disableTerminal ? ' --disable-terminal' : '';
   const activeProxyUrl = opts.isPoIntranet
     ? buildProxyUrl(
         opts.proxyProtocol,
@@ -91,10 +93,10 @@ export function buildNodeDeploySnippet(opts: DeploySnippetOptions): string {
   if (activeProxyUrl) {
     return [
       `export CONTROL_PROXY=${shellSingleQuote(activeProxyUrl)}`,
-      `curl -fsSL --proxy "$CONTROL_PROXY" "${panelOrigin}/install.sh" | bash -s -- -u "${panelOrigin}" -t "${opts.token}" -s "${serviceName}" --proxy "$CONTROL_PROXY"${listenArgs}`,
+      `curl -fsSL --proxy "$CONTROL_PROXY" "${panelOrigin}/install.sh" | bash -s -- -u "${panelOrigin}" -t "${opts.token}" -s "${serviceName}" --proxy "$CONTROL_PROXY"${listenArgs}${termArg}`,
     ].join('\n');
   }
-  return `curl -fsSL "${panelOrigin}/install.sh" | bash -s -- -u "${panelOrigin}" -t "${opts.token}" -s "${serviceName}"${listenArgs}`;
+  return `curl -fsSL "${panelOrigin}/install.sh" | bash -s -- -u "${panelOrigin}" -t "${opts.token}" -s "${serviceName}"${listenArgs}${termArg}`;
 }
 
 export function buildNodeViewDeploySnippet(
@@ -111,6 +113,7 @@ export function buildNodeViewDeploySnippet(
     proxyPort: node.proxy_port ? String(node.proxy_port) : '',
     proxyUsername: node.proxy_username || '',
     proxyPassword: node.proxy_password || '',
+    disableTerminal: Boolean(node.disable_terminal),
     origin,
   });
 }

@@ -1,8 +1,13 @@
 import type {
+  BatchCreateRulesResponse,
+  BatchRuleOperationPayload,
+  BatchRuleOperationResponse,
   CreateNodePayload,
   CreateRulePayload,
   ForwardRule,
   LiveTrafficResponse,
+  LookingGlassRequest,
+  LookingGlassResponse,
   McpSettingsView,
   NodeView,
   OverviewResponse,
@@ -129,6 +134,24 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+  batchCreateRules(rules: CreateRulePayload[]) {
+    return request<BatchCreateRulesResponse>('/rules/batch-create', {
+      method: 'POST',
+      body: JSON.stringify({ rules }),
+    });
+  },
+  batchRules(payload: BatchRuleOperationPayload) {
+    return request<BatchRuleOperationResponse>('/rules/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  batchDiagnoseRules(rule_ids: number[]) {
+    return request<RuleDiagResponse[]>('/rules/batch-diagnose', {
+      method: 'POST',
+      body: JSON.stringify({ rule_ids }),
+    });
+  },
   updateRule(id: number, payload: Partial<CreateRulePayload>) {
     return request<ForwardRule>(`/rules/${id}`, {
       method: 'PUT',
@@ -143,6 +166,12 @@ export const api = {
   },
   diagnoseRule(id: number) {
     return request<RuleDiagResponse>(`/rules/${id}/diagnose`, { method: 'POST' });
+  },
+  lookingGlassProbe(payload: LookingGlassRequest) {
+    return request<LookingGlassResponse>('/looking-glass/probe', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
   getTelegramSettings() {
     return request<TelegramSettingsView>('/notifications/telegram');

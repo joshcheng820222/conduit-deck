@@ -13,13 +13,18 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use conduit_deck_shared::base64::{decode as base64_decode, encode as base64_encode};
-use conduit_deck_shared::models::{ForwardRule, IpStack, Node, NodeRole, Protocol, RuleMode};
+use conduit_deck_shared::models::{
+    ForwardRule, IpStack, Node, NodeRole, Protocol, RuleMode, RuleTarget,
+};
 use conduit_deck_shared::protocol::{
-    ChangePasswordRequest, CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec,
-    LiveTrafficResponse, LoginRequest, LoginResponse, McpSettingsView, NodeConfigResponse,
-    NodeStatusReport, NodeView, OverviewResponse, SiteSettingsView, TelegramSettingsView,
-    TestTelegramRequest, UpdateMcpSettingsRequest, UpdateNodeRequest, UpdateRuleRequest,
-    UpdateSiteSettingsRequest, UpdateTelegramSettingsRequest, WsNodeMessage, WsServerMessage,
+    BatchCreateRulesRequest, BatchCreateRulesResponse, BatchDiagnoseRequest, BatchRuleAction,
+    BatchRuleOperationRequest, BatchRuleOperationResponse, ChangePasswordRequest,
+    CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec, LiveTrafficResponse,
+    LoginRequest, LoginResponse, LookingGlassRequest, LookingGlassResponse,
+    LookingGlassResultItem, McpSettingsView, NodeConfigResponse, NodeStatusReport, NodeView,
+    OverviewResponse, SiteSettingsView, TelegramSettingsView, TestTelegramRequest,
+    UpdateMcpSettingsRequest, UpdateNodeRequest, UpdateRuleRequest, UpdateSiteSettingsRequest,
+    UpdateTelegramSettingsRequest, WsNodeMessage, WsServerMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -137,6 +142,13 @@ impl AppError {
     pub fn unauthorized(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
+            message: msg.into(),
+        }
+    }
+
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
             message: msg.into(),
         }
     }
@@ -263,9 +275,13 @@ pub fn build_router(
         .route("/nodes/{id}/upgrade", post(upgrade_node))
         .route("/nodes/{id}/terminal", get(node_terminal_ws))
         .route("/rules", get(list_rules).post(create_rule))
+        .route("/rules/batch", post(batch_rule_operation))
+        .route("/rules/batch-create", post(batch_create_rules))
+        .route("/rules/batch-diagnose", post(batch_diagnose_rules))
         .route("/rules/{id}", axum::routing::put(update_rule).delete(delete_rule))
         .route("/rules/{id}/toggle", post(toggle_rule))
         .route("/rules/{id}/diagnose", post(diagnose_rule))
+        .route("/looking-glass/probe", post(looking_glass_probe))
         .route("/node/config", get(node_config))
         .route("/node/ws", get(node_ws))
         .route("/node/report", post(node_report));
@@ -453,6 +469,7 @@ pub(crate) async fn build_overview_response(state: &AppState) -> Result<Overview
         nodes,
         rules,
         rule_latencies,
+        current_revision: state.current_revision(),
     })
 }
 
@@ -864,6 +881,9 @@ async fn update_node(
     if let Some(ref v) = req.proxy_password {
         node.proxy_password = v.clone();
     }
+    if let Some(dt) = req.disable_terminal {
+        node.disable_terminal = dt;
+    }
 
     validate_and_normalize_node_proxy(ProxyFields {
         is_po_intranet: node.is_po_intranet,
@@ -1028,6 +1048,11 @@ fn build_node_upgrade_script(node: &Node, panel_url: &str) -> String {
     let panel_url = panel_url.trim_end_matches('/');
     let service_name = node_service_name(node.role);
     let listen_args = listen_args_for_stack(node.ip_stack);
+    let term_arg = if node.disable_terminal {
+        " --disable-terminal"
+    } else {
+        ""
+    };
     let quoted_panel = shell_single_quote(panel_url);
     let quoted_script_url = shell_single_quote(&format!("{panel_url}/install.sh"));
     let quoted_token = shell_single_quote(&node.token);
@@ -1036,11 +1061,11 @@ fn build_node_upgrade_script(node: &Node, panel_url: &str) -> String {
     if let Some(proxy_url) = build_node_proxy_url(node) {
         let quoted_proxy = shell_single_quote(&proxy_url);
         format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\nexport CONTROL_PROXY={quoted_proxy}\ncurl -fsSL --proxy \"$CONTROL_PROXY\" {quoted_script_url} | bash -s -- -u {quoted_panel} -t {quoted_token} -s {quoted_service} --proxy \"$CONTROL_PROXY\"{listen_args}\n"
+            "#!/usr/bin/env bash\nset -euo pipefail\nexport CONTROL_PROXY={quoted_proxy}\ncurl -fsSL --proxy \"$CONTROL_PROXY\" {quoted_script_url} | bash -s -- -u {quoted_panel} -t {quoted_token} -s {quoted_service} --proxy \"$CONTROL_PROXY\"{listen_args}{term_arg}\n"
         )
     } else {
         format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\ncurl -fsSL {quoted_script_url} | bash -s -- -u {quoted_panel} -t {quoted_token} -s {quoted_service}{listen_args}\n"
+            "#!/usr/bin/env bash\nset -euo pipefail\ncurl -fsSL {quoted_script_url} | bash -s -- -u {quoted_panel} -t {quoted_token} -s {quoted_service}{listen_args}{term_arg}\n"
         )
     }
 }
@@ -1108,6 +1133,12 @@ async fn upgrade_node(
     if !state.hub.is_node_connected(node.id).await {
         return Err(AppError::bad_request(
             "节点未在线或控制通道未连接，无法远程升级",
+        ));
+    }
+
+    if state.db.is_node_runtime_terminal_disabled(node.id).await? {
+        return Err(AppError::forbidden(
+            "该节点端已启用 DISABLE_TERMINAL 安全隔离，拒绝远程命令执行；请通过 SSH 手动执行安装命令升级",
         ));
     }
 
@@ -1328,6 +1359,10 @@ pub(crate) async fn create_rule_internal(
     req.egress_outbound_ip =
         validate_optional_ipv4(&req.egress_outbound_ip, "出口节点出站 IP")
             .map_err(AppError::bad_request)?;
+
+    req.listen_port = req.listen_port.filter(|&p| p > 0);
+    req.ix_port = req.ix_port.filter(|&p| p > 0);
+    req.egress_port = req.egress_port.filter(|&p| p > 0);
 
     let nodes = state.db.list_nodes().await?;
     let rules = state.db.list_rules().await?;
@@ -1757,6 +1792,684 @@ async fn toggle_rule(
     Ok(Json(toggle_rule_internal(&state, id).await?))
 }
 
+async fn get_cached_occupied_ports(
+    db: &Db,
+    cache: &mut HashMap<i64, (Vec<u16>, Vec<u16>)>,
+    node_id: i64,
+) -> Result<(Vec<u16>, Vec<u16>), AppError> {
+    if let Some(entry) = cache.get(&node_id) {
+        return Ok(entry.clone());
+    }
+    let ports = db.get_node_occupied_ports(node_id).await?;
+    cache.insert(node_id, ports.clone());
+    Ok(ports)
+}
+
+pub(crate) async fn batch_create_rules_internal(
+    state: &AppState,
+    mut batch_reqs: Vec<CreateRuleRequest>,
+) -> Result<BatchCreateRulesResponse, AppError> {
+    if batch_reqs.is_empty() {
+        return Err(AppError::bad_request("批量创建列表不能为空"));
+    }
+    if batch_reqs.len() > 200 {
+        return Err(AppError::bad_request("单次批量创建最多支持 200 条规则"));
+    }
+
+    let nodes = state.db.list_nodes().await?;
+    let mut working_rules = state.db.list_rules().await?;
+    let mut occupied_cache: HashMap<i64, (Vec<u16>, Vec<u16>)> = HashMap::new();
+    let mut prepared: Vec<(CreateRuleRequest, u16, Option<u16>, Option<u16>)> =
+        Vec::with_capacity(batch_reqs.len());
+    let mut affected: HashSet<i64> = HashSet::new();
+
+    for (idx, req) in batch_reqs.iter_mut().enumerate() {
+        let row_label = format!("第 {} 条规则", idx + 1);
+        if req.name.trim().is_empty() {
+            return Err(AppError::bad_request(format!("{row_label}：规则名称不能为空")));
+        }
+        validate_targets(&req.targets)
+            .map_err(|e| AppError::bad_request(format!("{row_label} ({}): {}", req.name.trim(), e.message)))?;
+
+        req.listen_port = req.listen_port.filter(|&p| p > 0);
+        req.ix_port = req.ix_port.filter(|&p| p > 0);
+        req.egress_port = req.egress_port.filter(|&p| p > 0);
+
+        req.entry_outbound_ip = validate_optional_ipv4(&req.entry_outbound_ip, "入口出站 IP")
+            .map_err(|m| AppError::bad_request(format!("{row_label}: {m}")))?;
+        req.exit_outbound_ip = validate_optional_ipv4(&req.exit_outbound_ip, "IX 出口出站 IP")
+            .map_err(|m| AppError::bad_request(format!("{row_label}: {m}")))?;
+        req.egress_outbound_ip = validate_optional_ipv4(&req.egress_outbound_ip, "出口节点出站 IP")
+            .map_err(|m| AppError::bad_request(format!("{row_label}: {m}")))?;
+
+        let entry_node = nodes
+            .iter()
+            .find(|n| n.id == req.entry_node_id)
+            .ok_or_else(|| AppError::bad_request(format!("{row_label}: 入口节点不存在")))?;
+
+        let listen_port = match req.listen_port {
+            Some(p) => {
+                if !check_port_available(entry_node.id, p, req.protocol, &working_rules, None) {
+                    return Err(AppError::conflict(format!(
+                        "{row_label} ({}): 入口节点 {} 的端口 {} 已被占用",
+                        req.name.trim(),
+                        entry_node.name,
+                        p
+                    )));
+                }
+                p
+            }
+            None => {
+                let (host_tcp, host_udp) =
+                    get_cached_occupied_ports(&state.db, &mut occupied_cache, entry_node.id).await?;
+                auto_assign_port(
+                    entry_node,
+                    req.protocol,
+                    &working_rules,
+                    None,
+                    &host_tcp,
+                    &host_udp,
+                )
+                .map_err(|m| AppError::bad_request(format!("{row_label}: {m}")))?
+            }
+        };
+        affected.insert(entry_node.id);
+
+        let ix_port = match req.mode {
+            RuleMode::Direct => {
+                req.exit_node_id = None;
+                req.exit_outbound_ip = None;
+                req.ix_proxy_protocol = false;
+                None
+            }
+            RuleMode::IxChain => {
+                let exit_id = req
+                    .exit_node_id
+                    .ok_or_else(|| AppError::bad_request(format!("{row_label}: IX 专线模式必须选择出口节点")))?;
+                if exit_id == req.entry_node_id {
+                    return Err(AppError::bad_request(format!(
+                        "{row_label}: 入口节点和 IX 出口节点不能是同一台机器"
+                    )));
+                }
+                let exit_node = nodes
+                    .iter()
+                    .find(|n| n.id == exit_id)
+                    .ok_or_else(|| AppError::bad_request(format!("{row_label}: IX 出口节点不存在")))?;
+                if exit_node.private_ip.trim().is_empty() && exit_node.public_ip.trim().is_empty() {
+                    return Err(AppError::bad_request(format!(
+                        "{row_label}: IX 出口节点 {} 未填写内网专线 IP 或公网 IP",
+                        exit_node.name
+                    )));
+                }
+                let p = match req.ix_port {
+                    Some(p) => {
+                        if !check_port_available(exit_node.id, p, req.protocol, &working_rules, None)
+                        {
+                            return Err(AppError::conflict(format!(
+                                "{row_label} ({}): IX 出口节点 {} 的端口 {} 已被占用",
+                                req.name.trim(),
+                                exit_node.name,
+                                p
+                            )));
+                        }
+                        p
+                    }
+                    None => {
+                        let (host_tcp, host_udp) =
+                            get_cached_occupied_ports(&state.db, &mut occupied_cache, exit_node.id)
+                                .await?;
+                        auto_assign_port(
+                            exit_node,
+                            req.protocol,
+                            &working_rules,
+                            None,
+                            &host_tcp,
+                            &host_udp,
+                        )
+                        .map_err(|m| AppError::bad_request(format!("{row_label}: {m}")))?
+                    }
+                };
+                affected.insert(exit_id);
+                Some(p)
+            }
+        };
+
+        let egress_port = match req.egress_node_id {
+            None => {
+                req.egress_outbound_ip = None;
+                req.egress_proxy_protocol = false;
+                None
+            }
+            Some(eg_id) => {
+                if eg_id == req.entry_node_id {
+                    return Err(AppError::bad_request(format!(
+                        "{row_label}: 入口节点和出口节点不能是同一台机器"
+                    )));
+                }
+                if req.mode == RuleMode::IxChain && req.exit_node_id == Some(eg_id) {
+                    return Err(AppError::bad_request(format!(
+                        "{row_label}: IX 出口节点和出口节点不能是同一台机器"
+                    )));
+                }
+                let egress_node = nodes
+                    .iter()
+                    .find(|n| n.id == eg_id)
+                    .ok_or_else(|| AppError::bad_request(format!("{row_label}: 出口节点不存在")))?;
+                if egress_hop_host(egress_node).is_empty() {
+                    return Err(AppError::bad_request(format!(
+                        "{row_label}: 出口节点 {} 未填写公网 IP 或内网 IP",
+                        egress_node.name
+                    )));
+                }
+                let p = match req.egress_port {
+                    Some(p) => {
+                        if !check_port_available(
+                            egress_node.id,
+                            p,
+                            req.protocol,
+                            &working_rules,
+                            None,
+                        ) {
+                            return Err(AppError::conflict(format!(
+                                "{row_label} ({}): 出口节点 {} 的端口 {} 已被占用",
+                                req.name.trim(),
+                                egress_node.name,
+                                p
+                            )));
+                        }
+                        p
+                    }
+                    None => {
+                        let (host_tcp, host_udp) = get_cached_occupied_ports(
+                            &state.db,
+                            &mut occupied_cache,
+                            egress_node.id,
+                        )
+                        .await?;
+                        auto_assign_port(
+                            egress_node,
+                            req.protocol,
+                            &working_rules,
+                            None,
+                            &host_tcp,
+                            &host_udp,
+                        )
+                        .map_err(|m| AppError::bad_request(format!("{row_label}: {m}")))?
+                    }
+                };
+                affected.insert(eg_id);
+                Some(p)
+            }
+        };
+
+        let temp_id = -((idx as i64) + 1);
+        working_rules.push(ForwardRule {
+            id: temp_id,
+            name: req.name.trim().to_string(),
+            enabled: req.enabled,
+            mode: req.mode,
+            protocol: req.protocol,
+            entry_node_id: req.entry_node_id,
+            listen_port,
+            entry_outbound_ip: req.entry_outbound_ip.clone(),
+            exit_node_id: req.exit_node_id,
+            ix_port,
+            exit_outbound_ip: req.exit_outbound_ip.clone(),
+            egress_node_id: req.egress_node_id,
+            egress_port,
+            egress_outbound_ip: req.egress_outbound_ip.clone(),
+            egress_proxy_protocol: req.egress_proxy_protocol,
+            targets: req.targets.clone(),
+            load_balance_strategy: req.load_balance_strategy,
+            proxy_protocol_send: req.proxy_protocol_send,
+            ix_proxy_protocol: req.ix_proxy_protocol,
+            upload_bytes: 0,
+            download_bytes: 0,
+            rule_group: req.rule_group,
+            remark: req.remark.trim().to_string(),
+            created_at: String::new(),
+        });
+
+        prepared.push((req.clone(), listen_port, ix_port, egress_port));
+    }
+
+    let created = state.db.apply_batch_rule_creates(&prepared).await?;
+    state.bump_revision();
+    let notify_ids: Vec<i64> = affected.into_iter().collect();
+    state.hub.notify_nodes(&notify_ids).await;
+
+    Ok(BatchCreateRulesResponse {
+        created_count: created.len(),
+        rules: created,
+    })
+}
+
+async fn batch_create_rules(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<BatchCreateRulesRequest>,
+) -> Result<(StatusCode, Json<BatchCreateRulesResponse>), AppError> {
+    let resp = batch_create_rules_internal(&state, req.rules).await?;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+pub(crate) async fn batch_rule_operation_internal(
+    state: &AppState,
+    req: BatchRuleOperationRequest,
+) -> Result<BatchRuleOperationResponse, AppError> {
+    let mut seen_ids = HashSet::new();
+    let target_ids: Vec<i64> = req
+        .rule_ids
+        .into_iter()
+        .filter(|&id| id > 0 && seen_ids.insert(id))
+        .collect();
+
+    if target_ids.is_empty() {
+        return Err(AppError::bad_request("请至少勾选一条转发规则"));
+    }
+    if target_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量操作最多支持 500 条规则"));
+    }
+
+    let target_set: HashSet<i64> = target_ids.iter().copied().collect();
+    let mut all_rules = state.db.list_rules().await?;
+
+    let matched_count = all_rules.iter().filter(|r| target_set.contains(&r.id)).count();
+    if matched_count == 0 {
+        return Err(AppError::not_found("未找到选中的规则"));
+    }
+
+    if matches!(req.action, BatchRuleAction::Delete) {
+        let mut affected: HashSet<i64> = HashSet::new();
+        for r in all_rules.iter().filter(|r| target_set.contains(&r.id)) {
+            affected.insert(r.entry_node_id);
+            if let Some(eid) = r.exit_node_id {
+                affected.insert(eid);
+            }
+            if let Some(eg_id) = r.egress_node_id {
+                affected.insert(eg_id);
+            }
+        }
+        let deleted = state.db.apply_batch_rule_deletes(&target_ids).await?;
+        state.bump_revision();
+        let notify_ids: Vec<i64> = affected.into_iter().collect();
+        state.hub.notify_nodes(&notify_ids).await;
+        return Ok(BatchRuleOperationResponse {
+            affected_count: deleted,
+            rules: Vec::new(),
+        });
+    }
+
+    if let BatchRuleAction::ReplaceTargets {
+        ref search_host,
+        ref replace_host,
+        replace_port,
+        ref append_target,
+        set_strategy,
+    } = req.action
+    {
+        let s_trim = search_host.trim();
+        let r_trim = replace_host.trim();
+        if s_trim.is_empty()
+            && replace_port.is_none()
+            && append_target.is_none()
+            && set_strategy.is_none()
+        {
+            return Err(AppError::bad_request(
+                "批量修改目标时请至少指定查找主机、新端口、追加目标或调度策略中的一项",
+            ));
+        }
+        if !s_trim.is_empty() && r_trim.is_empty() {
+            return Err(AppError::bad_request("替换后的目标地址不能为空"));
+        }
+        if let Some(p) = replace_port {
+            if p == 0 {
+                return Err(AppError::bad_request("替换端口必须在 1-65535 之间"));
+            }
+        }
+    }
+
+    let nodes = state.db.list_nodes().await?;
+    let mut occupied_cache: HashMap<i64, (Vec<u16>, Vec<u16>)> = HashMap::new();
+    let mut affected: HashSet<i64> = HashSet::new();
+    let mut updated_indices: Vec<usize> = Vec::new();
+
+    for idx in 0..all_rules.len() {
+        if !target_set.contains(&all_rules[idx].id) {
+            continue;
+        }
+
+        let old_entry = all_rules[idx].entry_node_id;
+        let old_exit = all_rules[idx].exit_node_id;
+        let old_egress = all_rules[idx].egress_node_id;
+        affected.insert(old_entry);
+        if let Some(eid) = old_exit {
+            affected.insert(eid);
+        }
+        if let Some(eg_id) = old_egress {
+            affected.insert(eg_id);
+        }
+
+        let mut candidate = all_rules[idx].clone();
+
+        match &req.action {
+            BatchRuleAction::Enable => {
+                candidate.enabled = true;
+            }
+            BatchRuleAction::Disable => {
+                candidate.enabled = false;
+            }
+            BatchRuleAction::Delete => unreachable!(),
+            BatchRuleAction::SetGroup { rule_group } => {
+                candidate.rule_group = *rule_group;
+            }
+            BatchRuleAction::SetLoadBalance {
+                load_balance_strategy,
+            } => {
+                candidate.load_balance_strategy = *load_balance_strategy;
+            }
+            BatchRuleAction::SwitchNodes {
+                entry_node_id,
+                entry_outbound_ip,
+                exit_node_id,
+                exit_outbound_ip,
+                egress_node_id,
+                egress_outbound_ip,
+                reassign_listen_port_on_conflict,
+            } => {
+                if let Some(new_entry_id) = *entry_node_id {
+                    let changed = candidate.entry_node_id != new_entry_id;
+                    candidate.entry_node_id = new_entry_id;
+                    if entry_outbound_ip.is_none() && changed {
+                        candidate.entry_outbound_ip = None;
+                    }
+                }
+                if let Some(ref ip_opt) = entry_outbound_ip {
+                    candidate.entry_outbound_ip =
+                        validate_optional_ipv4(&normalize_opt_ip(ip_opt), "入口出站 IP")
+                            .map_err(AppError::bad_request)?;
+                }
+
+                if let Some(exit_opt) = *exit_node_id {
+                    match exit_opt {
+                        Some(new_exit_id) => {
+                            if candidate.mode == RuleMode::IxChain {
+                                let changed = candidate.exit_node_id != Some(new_exit_id);
+                                candidate.exit_node_id = Some(new_exit_id);
+                                if exit_outbound_ip.is_none() && changed {
+                                    candidate.exit_outbound_ip = None;
+                                }
+                            }
+                        }
+                        None => {
+                            candidate.mode = RuleMode::Direct;
+                            candidate.exit_node_id = None;
+                            candidate.ix_port = None;
+                            candidate.exit_outbound_ip = None;
+                            candidate.ix_proxy_protocol = false;
+                        }
+                    }
+                }
+                if let Some(ref ip_opt) = exit_outbound_ip {
+                    if candidate.mode == RuleMode::IxChain {
+                        candidate.exit_outbound_ip =
+                            validate_optional_ipv4(&normalize_opt_ip(ip_opt), "IX 出口出站 IP")
+                                .map_err(AppError::bad_request)?;
+                    }
+                }
+
+                if let Some(eg_opt) = *egress_node_id {
+                    let changed = candidate.egress_node_id != eg_opt;
+                    candidate.egress_node_id = eg_opt;
+                    if eg_opt.is_none() {
+                        candidate.egress_port = None;
+                        candidate.egress_outbound_ip = None;
+                        candidate.egress_proxy_protocol = false;
+                    } else if egress_outbound_ip.is_none() && changed {
+                        candidate.egress_outbound_ip = None;
+                    }
+                }
+                if let Some(ref ip_opt) = egress_outbound_ip {
+                    if candidate.egress_node_id.is_some() {
+                        candidate.egress_outbound_ip =
+                            validate_optional_ipv4(&normalize_opt_ip(ip_opt), "出口节点出站 IP")
+                                .map_err(AppError::bad_request)?;
+                    }
+                }
+
+                let entry_node = nodes
+                    .iter()
+                    .find(|n| n.id == candidate.entry_node_id)
+                    .ok_or_else(|| AppError::bad_request("所选入口节点不存在"))?;
+
+                if !check_port_available(
+                    entry_node.id,
+                    candidate.listen_port,
+                    candidate.protocol,
+                    &all_rules,
+                    Some(candidate.id),
+                ) {
+                    if *reassign_listen_port_on_conflict {
+                        let (host_tcp, host_udp) = get_cached_occupied_ports(
+                            &state.db,
+                            &mut occupied_cache,
+                            entry_node.id,
+                        )
+                        .await?;
+                        candidate.listen_port = auto_assign_port(
+                            entry_node,
+                            candidate.protocol,
+                            &all_rules,
+                            Some(candidate.id),
+                            &host_tcp,
+                            &host_udp,
+                        )
+                        .map_err(AppError::bad_request)?;
+                    } else {
+                        return Err(AppError::conflict(format!(
+                            "规则「{}」在入口节点 {} 上的端口 {} 已被占用（可勾选冲突时自动重分配入口端口）",
+                            candidate.name, entry_node.name, candidate.listen_port
+                        )));
+                    }
+                }
+
+                if candidate.mode == RuleMode::IxChain {
+                    let exit_id = candidate
+                        .exit_node_id
+                        .ok_or_else(|| AppError::bad_request("IX 专线规则必须具有 IX 出口节点"))?;
+                    if exit_id == candidate.entry_node_id {
+                        return Err(AppError::bad_request(format!(
+                            "规则「{}」：入口节点与 IX 出口节点不能为同一台机器",
+                            candidate.name
+                        )));
+                    }
+                    let exit_node = nodes
+                        .iter()
+                        .find(|n| n.id == exit_id)
+                        .ok_or_else(|| AppError::bad_request("所选 IX 出口节点不存在"))?;
+                    if exit_node.private_ip.trim().is_empty()
+                        && exit_node.public_ip.trim().is_empty()
+                    {
+                        return Err(AppError::bad_request(format!(
+                            "IX 出口节点 {} 未配置内网或公网 IP",
+                            exit_node.name
+                        )));
+                    }
+                    let keep_ix = candidate.ix_port.filter(|&p| {
+                        check_port_available(
+                            exit_node.id,
+                            p,
+                            candidate.protocol,
+                            &all_rules,
+                            Some(candidate.id),
+                        )
+                    });
+                    let next_ix = match keep_ix {
+                        Some(p) => p,
+                        None => {
+                            let (host_tcp, host_udp) = get_cached_occupied_ports(
+                                &state.db,
+                                &mut occupied_cache,
+                                exit_node.id,
+                            )
+                            .await?;
+                            auto_assign_port(
+                                exit_node,
+                                candidate.protocol,
+                                &all_rules,
+                                Some(candidate.id),
+                                &host_tcp,
+                                &host_udp,
+                            )
+                            .map_err(AppError::bad_request)?
+                        }
+                    };
+                    candidate.ix_port = Some(next_ix);
+                }
+
+                if let Some(eg_id) = candidate.egress_node_id {
+                    if eg_id == candidate.entry_node_id {
+                        return Err(AppError::bad_request(format!(
+                            "规则「{}」：入口节点与出口节点不能为同一台机器",
+                            candidate.name
+                        )));
+                    }
+                    if candidate.mode == RuleMode::IxChain && candidate.exit_node_id == Some(eg_id)
+                    {
+                        return Err(AppError::bad_request(format!(
+                            "规则「{}」：IX 出口节点与出口节点不能为同一台机器",
+                            candidate.name
+                        )));
+                    }
+                    let egress_node = nodes
+                        .iter()
+                        .find(|n| n.id == eg_id)
+                        .ok_or_else(|| AppError::bad_request("所选出口节点不存在"))?;
+                    if egress_hop_host(egress_node).is_empty() {
+                        return Err(AppError::bad_request(format!(
+                            "出口节点 {} 未配置公网或内网 IP",
+                            egress_node.name
+                        )));
+                    }
+                    let keep_eg = candidate.egress_port.filter(|&p| {
+                        check_port_available(
+                            egress_node.id,
+                            p,
+                            candidate.protocol,
+                            &all_rules,
+                            Some(candidate.id),
+                        )
+                    });
+                    let next_eg = match keep_eg {
+                        Some(p) => p,
+                        None => {
+                            let (host_tcp, host_udp) = get_cached_occupied_ports(
+                                &state.db,
+                                &mut occupied_cache,
+                                egress_node.id,
+                            )
+                            .await?;
+                            auto_assign_port(
+                                egress_node,
+                                candidate.protocol,
+                                &all_rules,
+                                Some(candidate.id),
+                                &host_tcp,
+                                &host_udp,
+                            )
+                            .map_err(AppError::bad_request)?
+                        }
+                    };
+                    candidate.egress_port = Some(next_eg);
+                }
+            }
+            BatchRuleAction::ReplaceTargets {
+                search_host,
+                replace_host,
+                replace_port,
+                append_target,
+                set_strategy,
+            } => {
+                let s_trim = search_host.trim();
+                let r_trim = replace_host.trim();
+                for t in &mut candidate.targets {
+                    if !s_trim.is_empty() {
+                        if t.host.eq_ignore_ascii_case(s_trim) {
+                            t.host = r_trim.to_string();
+                            if let Some(rp) = *replace_port {
+                                t.port = rp;
+                            }
+                        } else if t.host.contains(s_trim) {
+                            t.host = t.host.replace(s_trim, r_trim);
+                            if let Some(rp) = *replace_port {
+                                t.port = rp;
+                            }
+                        }
+                    } else if append_target.is_none() {
+                        if let Some(rp) = *replace_port {
+                            t.port = rp;
+                        }
+                    }
+                }
+                if let Some(extra) = append_target {
+                    let clean_extra = RuleTarget {
+                        host: extra.host.trim().to_string(),
+                        port: extra.port,
+                        enabled: extra.enabled,
+                    };
+                    let exists = candidate.targets.iter().any(|t| {
+                        t.host.eq_ignore_ascii_case(&clean_extra.host)
+                            && t.port == clean_extra.port
+                    });
+                    if !exists {
+                        candidate.targets.push(clean_extra);
+                    }
+                }
+                if let Some(strat) = *set_strategy {
+                    candidate.load_balance_strategy = strat;
+                }
+                validate_targets(&candidate.targets).map_err(|e| {
+                    AppError::bad_request(format!("规则「{}」: {}", candidate.name, e.message))
+                })?;
+            }
+        }
+
+        affected.insert(candidate.entry_node_id);
+        if let Some(eid) = candidate.exit_node_id {
+            affected.insert(eid);
+        }
+        if let Some(eg_id) = candidate.egress_node_id {
+            affected.insert(eg_id);
+        }
+
+        all_rules[idx] = candidate;
+        updated_indices.push(idx);
+    }
+
+    let updated_rules: Vec<ForwardRule> = updated_indices
+        .into_iter()
+        .map(|i| all_rules[i].clone())
+        .collect();
+
+    state.db.apply_batch_rule_updates(&updated_rules).await?;
+    state.bump_revision();
+    let notify_ids: Vec<i64> = affected.into_iter().collect();
+    state.hub.notify_nodes(&notify_ids).await;
+
+    Ok(BatchRuleOperationResponse {
+        affected_count: updated_rules.len(),
+        rules: updated_rules,
+    })
+}
+
+async fn batch_rule_operation(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<BatchRuleOperationRequest>,
+) -> Result<Json<BatchRuleOperationResponse>, AppError> {
+    Ok(Json(batch_rule_operation_internal(&state, req).await?))
+}
+
 #[derive(Debug, Serialize)]
 struct RuleDiagHop {
     role: String,
@@ -1870,18 +2583,11 @@ async fn execute_diag_hop(
     }
 }
 
-async fn diagnose_rule(
-    _auth: AdminAuth,
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Result<Json<RuleDiagResponse>, AppError> {
-    let rules = state.db.list_rules().await?;
-    let Some(rule) = rules.into_iter().find(|r| r.id == id) else {
-        return Err(AppError::not_found("规则不存在"));
-    };
-    let nodes = state.db.list_nodes().await?;
-    let node_map: HashMap<i64, Node> = nodes.into_iter().map(|n| (n.id, n)).collect();
-
+async fn diagnose_single_rule(
+    hub: &WsHub,
+    rule: &ForwardRule,
+    node_map: &HashMap<i64, Node>,
+) -> Result<RuleDiagResponse, AppError> {
     let enabled_targets: Vec<String> = rule
         .targets
         .iter()
@@ -1909,30 +2615,31 @@ async fn diagnose_rule(
         }
     };
 
-    let egress_target_spec = |eg_id: i64, bind_ip: &Option<String>| -> (Vec<DiagTargetSpec>, Option<String>) {
-        match (node_map.get(&eg_id), rule.egress_port) {
-            (Some(eg_node), Some(port)) if port > 0 => {
-                let host = egress_hop_host(eg_node);
-                if host.is_empty() {
-                    (
-                        Vec::new(),
-                        Some("出口节点未配置公网或内网 IP，无法定位下一跳".to_string()),
-                    )
-                } else {
-                    (
-                        vec![DiagTargetSpec {
-                            target: format_host_port(host, port),
-                            outbound_bind_ipv4: bind_ip.clone(),
-                            protocol: rule_proto,
-                        }],
-                        None,
-                    )
+    let egress_target_spec =
+        |eg_id: i64, bind_ip: &Option<String>| -> (Vec<DiagTargetSpec>, Option<String>) {
+            match (node_map.get(&eg_id), rule.egress_port) {
+                (Some(eg_node), Some(port)) if port > 0 => {
+                    let host = egress_hop_host(eg_node);
+                    if host.is_empty() {
+                        (
+                            Vec::new(),
+                            Some("出口节点未配置公网或内网 IP，无法定位下一跳".to_string()),
+                        )
+                    } else {
+                        (
+                            vec![DiagTargetSpec {
+                                target: format_host_port(host, port),
+                                outbound_bind_ipv4: bind_ip.clone(),
+                                protocol: rule_proto,
+                            }],
+                            None,
+                        )
+                    }
                 }
+                (None, _) => (Vec::new(), Some("出口节点不存在".to_string())),
+                (_, _) => (Vec::new(), Some("规则缺少出口节点中继端口".to_string())),
             }
-            (None, _) => (Vec::new(), Some("出口节点不存在".to_string())),
-            (_, _) => (Vec::new(), Some("规则缺少出口节点中继端口".to_string())),
-        }
-    };
+        };
 
     struct PlannedHop {
         role: &'static str,
@@ -2044,7 +2751,6 @@ async fn diagnose_rule(
     }
 
     let hop_futs = plan.into_iter().map(|h| {
-        let hub = &state.hub;
         let node_opt = node_map.get(&h.node_id);
         execute_diag_hop(
             hub,
@@ -2075,9 +2781,9 @@ async fn diagnose_rule(
     let inbound = hop_results.remove(0).0;
     let outbounds = hop_results.into_iter().map(|(hop, _, _)| hop).collect();
 
-    Ok(Json(RuleDiagResponse {
+    Ok(RuleDiagResponse {
         rule_id: rule.id,
-        rule_name: rule.name,
+        rule_name: rule.name.clone(),
         mode: rule.mode,
         inbound,
         outbounds,
@@ -2086,6 +2792,281 @@ async fn diagnose_rule(
             failed,
             received,
         },
+    })
+}
+
+async fn diagnose_rule(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<RuleDiagResponse>, AppError> {
+    let rules = state.db.list_rules().await?;
+    let Some(rule) = rules.into_iter().find(|r| r.id == id) else {
+        return Err(AppError::not_found("规则不存在"));
+    };
+    let nodes = state.db.list_nodes().await?;
+    let node_map: HashMap<i64, Node> = nodes.into_iter().map(|n| (n.id, n)).collect();
+    let res = diagnose_single_rule(&state.hub, &rule, &node_map).await?;
+    Ok(Json(res))
+}
+
+async fn batch_diagnose_rules(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<BatchDiagnoseRequest>,
+) -> Result<Json<Vec<RuleDiagResponse>>, AppError> {
+    let mut seen = HashSet::new();
+    let ids: Vec<i64> = req
+        .rule_ids
+        .into_iter()
+        .filter(|&id| id > 0 && seen.insert(id))
+        .collect();
+    if ids.is_empty() {
+        return Err(AppError::bad_request("请至少选择一条规则进行诊断"));
+    }
+    if ids.len() > 30 {
+        return Err(AppError::bad_request("单次批量诊断最多支持 30 条规则"));
+    }
+
+    let rules = state.db.list_rules().await?;
+    let rule_map: HashMap<i64, ForwardRule> = rules.into_iter().map(|r| (r.id, r)).collect();
+    let nodes = state.db.list_nodes().await?;
+    let node_map: HashMap<i64, Node> = nodes.into_iter().map(|n| (n.id, n)).collect();
+
+    let target_rules: Vec<&ForwardRule> = ids.iter().filter_map(|id| rule_map.get(id)).collect();
+    let futs = target_rules
+        .into_iter()
+        .map(|r| diagnose_single_rule(&state.hub, r, &node_map));
+    let raw = futures_util::future::join_all(futs).await;
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        out.push(item?);
+    }
+    Ok(Json(out))
+}
+
+pub(crate) fn normalize_looking_glass_target(
+    raw: &str,
+    default_port: Option<u16>,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入需要测试的目标 IP 或域名".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+    {
+        return Err(format!("目标地址格式不合法: '{trimmed}'"));
+    }
+    let fallback_port = match default_port {
+        Some(0) => return Err("默认端口必须在 1-65535 之间".to_string()),
+        Some(p) => p,
+        None => 443,
+    };
+
+    if trimmed.starts_with('[') {
+        let Some(close_idx) = trimmed.find(']') else {
+            return Err("IPv6 地址缺少闭合右括号 ']'".to_string());
+        };
+        let host = &trimmed[1..close_idx];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("括号内不是合法的 IPv6 地址: '{host}'"));
+        }
+        let rest = &trimmed[close_idx + 1..];
+        if rest.is_empty() {
+            return Ok(format!("[{host}]:{fallback_port}"));
+        }
+        if let Some(p_str) = rest.strip_prefix(':') {
+            let port: u16 = p_str
+                .parse()
+                .ok()
+                .filter(|&p| p >= 1)
+                .ok_or_else(|| format!("目标端口不合法: '{p_str}'"))?;
+            return Ok(format!("[{host}]:{port}"));
+        }
+        return Err(format!("IPv6 目标格式应为 [IPv6]:端口，当前为 '{trimmed}'"));
+    }
+
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(format!("[{trimmed}]:{fallback_port}"));
+    }
+
+    if let Some((host_part, port_part)) = trimmed.rsplit_once(':') {
+        if host_part.contains(':') || host_part.is_empty() {
+            return Err(format!("目标地址格式不合法: '{trimmed}'"));
+        }
+        let port: u16 = port_part
+            .parse()
+            .ok()
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| format!("目标端口不合法: '{port_part}' (需 1-65535)"))?;
+        return Ok(format!("{host_part}:{port}"));
+    }
+
+    Ok(format!("{trimmed}:{fallback_port}"))
+}
+
+async fn looking_glass_probe(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<LookingGlassRequest>,
+) -> Result<Json<LookingGlassResponse>, AppError> {
+    let normalized_target = normalize_looking_glass_target(&req.target, req.default_port)
+        .map_err(AppError::bad_request)?;
+
+    if req.probes.is_empty() {
+        return Err(AppError::bad_request("请至少选择一台在线节点进行探测"));
+    }
+    if req.probes.len() > 64 {
+        return Err(AppError::bad_request("单次 Looking Glass 探测最多支持 64 个节点/源 IP 组合"));
+    }
+
+    let mut dedup_probes = Vec::new();
+    let mut seen = HashSet::new();
+    for item in req.probes {
+        let clean_ip = validate_optional_ipv4(&item.outbound_bind_ipv4, "探测源 IPv4")
+            .map_err(AppError::bad_request)?;
+        if seen.insert((item.node_id, clean_ip.clone())) {
+            dedup_probes.push((item.node_id, clean_ip));
+        }
+    }
+
+    let node_views = state.db.list_node_views().await?;
+    let view_map: HashMap<i64, NodeView> = node_views.into_iter().map(|v| (v.node.id, v)).collect();
+
+    let mut by_node: HashMap<i64, Vec<Option<String>>> = HashMap::new();
+    for (nid, bind_ip) in &dedup_probes {
+        by_node.entry(*nid).or_default().push(bind_ip.clone());
+    }
+
+    let protocol = req.protocol;
+    let target_ref = &normalized_target;
+    let hub = &state.hub;
+    let view_map_ref = &view_map;
+
+    let node_futs = by_node.into_iter().map(|(node_id, bind_ips)| async move {
+        let Some(nv) = view_map_ref.get(&node_id) else {
+            return bind_ips
+                .into_iter()
+                .map(|ip| LookingGlassResultItem {
+                    node_id,
+                    node_name: format!("节点 #{node_id}"),
+                    node_role: NodeRole::Entry,
+                    node_region: String::new(),
+                    node_line_tag: String::new(),
+                    outbound_bind_ipv4: ip,
+                    interface_name: None,
+                    ok: false,
+                    latency_ms: None,
+                    error: Some("节点不存在".to_string()),
+                    detail: None,
+                })
+                .collect::<Vec<_>>();
+        };
+
+        let specs: Vec<DiagTargetSpec> = bind_ips
+            .iter()
+            .map(|ip| DiagTargetSpec {
+                target: target_ref.clone(),
+                outbound_bind_ipv4: ip.clone(),
+                protocol,
+            })
+            .collect();
+
+        match hub.request_diag(node_id, specs, Duration::from_secs(6)).await {
+            Ok(diag_results) => bind_ips
+                .into_iter()
+                .enumerate()
+                .map(|(i, bind_ip)| {
+                    let iface_name = bind_ip.as_ref().and_then(|ip| {
+                        nv.runtime
+                            .interfaces
+                            .iter()
+                            .find(|iface| &iface.ipv4 == ip)
+                            .map(|iface| iface.name.clone())
+                    });
+                    if let Some(res) = diag_results.get(i) {
+                        LookingGlassResultItem {
+                            node_id,
+                            node_name: nv.node.name.clone(),
+                            node_role: nv.node.role,
+                            node_region: nv.node.region.clone(),
+                            node_line_tag: nv.node.line_tag.clone(),
+                            outbound_bind_ipv4: bind_ip,
+                            interface_name: iface_name,
+                            ok: res.ok,
+                            latency_ms: res.latency_ms,
+                            error: res.error.clone(),
+                            detail: res.detail.clone(),
+                        }
+                    } else {
+                        LookingGlassResultItem {
+                            node_id,
+                            node_name: nv.node.name.clone(),
+                            node_role: nv.node.role,
+                            node_region: nv.node.region.clone(),
+                            node_line_tag: nv.node.line_tag.clone(),
+                            outbound_bind_ipv4: bind_ip,
+                            interface_name: iface_name,
+                            ok: false,
+                            latency_ms: None,
+                            error: Some("节点未返回对应探测项结果".to_string()),
+                            detail: None,
+                        }
+                    }
+                })
+                .collect(),
+            Err(err) => bind_ips
+                .into_iter()
+                .map(|bind_ip| {
+                    let iface_name = bind_ip.as_ref().and_then(|ip| {
+                        nv.runtime
+                            .interfaces
+                            .iter()
+                            .find(|iface| &iface.ipv4 == ip)
+                            .map(|iface| iface.name.clone())
+                    });
+                    LookingGlassResultItem {
+                        node_id,
+                        node_name: nv.node.name.clone(),
+                        node_role: nv.node.role,
+                        node_region: nv.node.region.clone(),
+                        node_line_tag: nv.node.line_tag.clone(),
+                        outbound_bind_ipv4: bind_ip,
+                        interface_name: iface_name,
+                        ok: false,
+                        latency_ms: None,
+                        error: Some(err.clone()),
+                        detail: None,
+                    }
+                })
+                .collect(),
+        }
+    });
+
+    let mut results: Vec<LookingGlassResultItem> = futures_util::future::join_all(node_futs)
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
+
+    results.sort_by(|a, b| {
+        b.ok.cmp(&a.ok)
+            .then_with(|| match (a.latency_ms, b.latency_ms) {
+                (Some(la), Some(lb)) => la.cmp(&lb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| a.node_id.cmp(&b.node_id))
+            .then_with(|| a.outbound_bind_ipv4.cmp(&b.outbound_bind_ipv4))
+    });
+
+    Ok(Json(LookingGlassResponse {
+        target: normalized_target,
+        protocol,
+        results,
     }))
 }
 
@@ -2239,11 +3220,17 @@ async fn node_terminal_ws(
     auth::verify_jwt(&state.jwt_secret, &token)
         .map_err(|_| AppError::unauthorized("登录已过期，请重新登录"))?;
 
-    let _node = state
+    let node = state
         .db
         .get_node(id)
         .await?
         .ok_or_else(|| AppError::not_found("节点不存在"))?;
+
+    if node.disable_terminal || state.db.is_node_runtime_terminal_disabled(id).await? {
+        return Err(AppError::forbidden(
+            "该节点已启用「禁用远程 Web 终端」安全隔离 (DISABLE_TERMINAL)",
+        ));
+    }
 
     if !state.hub.is_node_connected(id).await {
         return Err(AppError::conflict(
@@ -2441,24 +3428,28 @@ mod tests {
                     proxy_port: None,
                     proxy_username: String::new(),
                     proxy_password: String::new(),
+                    disable_terminal: true,
                 },
                 "tok-v6",
             )
             .await
             .expect("create v6 node");
         assert_eq!(created.ip_stack, conduit_deck_shared::models::IpStack::Ipv6);
+        assert!(created.disable_terminal);
 
         let mut updated = created.clone();
         updated.ip_stack = conduit_deck_shared::models::IpStack::Dual;
+        updated.disable_terminal = false;
         db.update_node_record(&updated)
             .await
             .expect("update dual node");
         let fetched = db.get_node(created.id).await.expect("get").unwrap();
         assert_eq!(fetched.ip_stack, conduit_deck_shared::models::IpStack::Dual);
+        assert!(!fetched.disable_terminal);
     }
 
     #[test]
-    fn builds_upgrade_scripts_respecting_role_ip_stack_and_proxy() {
+    fn builds_upgrade_scripts_respecting_role_ip_stack_proxy_and_disable_terminal() {
         let base_node = Node {
             id: 1,
             name: "Entry-V4".into(),
@@ -2477,6 +3468,7 @@ mod tests {
             proxy_port: None,
             proxy_username: String::new(),
             proxy_password: String::new(),
+            disable_terminal: false,
             created_at: String::new(),
         };
 
@@ -2484,13 +3476,15 @@ mod tests {
         assert!(s_entry.contains("-u 'https://conduit.example.com' -t 'tok-entry' -s 'conduit-deck-entry'"));
         assert!(!s_entry.contains("--listen6"));
         assert!(!s_entry.contains("--proxy"));
+        assert!(!s_entry.contains("--disable-terminal"));
 
         let mut exit_v6 = base_node.clone();
         exit_v6.role = NodeRole::Exit;
         exit_v6.ip_stack = IpStack::Ipv6;
+        exit_v6.disable_terminal = true;
         exit_v6.token = "tok-v6".into();
         let s_v6 = build_node_upgrade_script(&exit_v6, "https://conduit.example.com");
-        assert!(s_v6.contains("-s 'conduit-deck-exit' --listen \"\" --listen6 \"::\""));
+        assert!(s_v6.contains("-s 'conduit-deck-exit' --listen \"\" --listen6 \"::\" --disable-terminal"));
 
         let mut relay_dual_po = base_node;
         relay_dual_po.role = NodeRole::Relay;
@@ -2505,5 +3499,185 @@ mod tests {
         assert!(s_dual.contains("export CONTROL_PROXY='socks5h://u:p%40s@10.0.0.2:1080'"));
         assert!(s_dual.contains("curl -fsSL --proxy \"$CONTROL_PROXY\" 'https://conduit.example.com/install.sh'"));
         assert!(s_dual.contains("-s 'conduit-deck-relay' --proxy \"$CONTROL_PROXY\" --listen \"0.0.0.0\" --listen6 \"::\""));
+    }
+
+    #[test]
+    fn normalizes_looking_glass_targets_across_ipv4_ipv6_and_domains() {
+        assert_eq!(
+            normalize_looking_glass_target("1.1.1.1:8443", None).unwrap(),
+            "1.1.1.1:8443"
+        );
+        assert_eq!(
+            normalize_looking_glass_target("1.1.1.1", Some(443)).unwrap(),
+            "1.1.1.1:443"
+        );
+        assert_eq!(
+            normalize_looking_glass_target("2606:4700:4700::1111", Some(53)).unwrap(),
+            "[2606:4700:4700::1111]:53"
+        );
+        assert_eq!(
+            normalize_looking_glass_target("[2606:4700:4700::1111]:853", None).unwrap(),
+            "[2606:4700:4700::1111]:853"
+        );
+        assert_eq!(
+            normalize_looking_glass_target("hk.example.com", None).unwrap(),
+            "hk.example.com:443"
+        );
+        assert!(normalize_looking_glass_target("https://1.1.1.1", None).is_err());
+        assert!(normalize_looking_glass_target("1.1.1.1:0", None).is_err());
+        assert!(normalize_looking_glass_target("", None).is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_create_and_batch_operations_assign_unique_ports_switch_nodes_and_replace_targets() {
+        use conduit_deck_shared::models::{
+            LoadBalanceStrategy, ProxyProtocolVersion, RuleGroup,
+        };
+
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let notifier = TelegramNotifier::new(db.clone());
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier,
+        };
+
+        let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str, range: &str| CreateNodeRequest {
+            name: name.to_string(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: pub_ip.to_string(),
+            private_ip: priv_ip.to_string(),
+            region: "HK".to_string(),
+            line_tag: "IX".to_string(),
+            port_range: range.to_string(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+        };
+
+        let entry1 = db.create_node(&mk_node("Entry-1", NodeRole::Entry, "1.1.1.1", "10.0.0.1", "20000-20005"), "t1").await.unwrap();
+        let entry2 = db.create_node(&mk_node("Entry-2", NodeRole::Entry, "1.1.1.2", "10.0.0.2", "20000-20005"), "t2").await.unwrap();
+        let exit1 = db.create_node(&mk_node("Exit-1", NodeRole::Exit, "2.2.2.1", "10.0.1.1", "30000-30005"), "t3").await.unwrap();
+        let exit2 = db.create_node(&mk_node("Exit-2", NodeRole::Exit, "2.2.2.2", "10.0.1.2", "30000-30005"), "t4").await.unwrap();
+
+        let mk_req = |name: &str, host: &str, port: u16| CreateRuleRequest {
+            name: name.to_string(),
+            enabled: true,
+            mode: RuleMode::IxChain,
+            protocol: Protocol::Tcp,
+            entry_node_id: entry1.id,
+            listen_port: Some(0), // 0 triggers collision-free auto assignment
+            entry_outbound_ip: Some("10.0.0.1".into()),
+            exit_node_id: Some(exit1.id),
+            ix_port: None,
+            exit_outbound_ip: Some("2.2.2.1".into()),
+            egress_node_id: None,
+            egress_port: None,
+            egress_outbound_ip: None,
+            egress_proxy_protocol: false,
+            targets: vec![RuleTarget {
+                host: host.to_string(),
+                port,
+                enabled: true,
+            }],
+            load_balance_strategy: LoadBalanceStrategy::First,
+            proxy_protocol_send: ProxyProtocolVersion::Off,
+            ix_proxy_protocol: false,
+            rule_group: RuleGroup::DedicatedOnly,
+            remark: String::new(),
+        };
+
+        let batch_created = batch_create_rules_internal(
+            &state,
+            vec![
+                mk_req("R1", "45.1.1.1", 443),
+                mk_req("R2", "45.1.1.1", 8443),
+                mk_req("R3", "45.1.1.2", 443),
+            ],
+        )
+        .await
+        .expect("batch create 3 rules");
+
+        assert_eq!(batch_created.created_count, 3);
+        let listen_ports: HashSet<u16> = batch_created.rules.iter().map(|r| r.listen_port).collect();
+        let ix_ports: HashSet<u16> = batch_created.rules.iter().filter_map(|r| r.ix_port).collect();
+        assert_eq!(listen_ports.len(), 3, "all 3 auto-assigned listen ports must be unique");
+        assert_eq!(ix_ports.len(), 3, "all 3 auto-assigned ix ports must be unique");
+        assert_eq!(state.current_revision(), 2, "batch create bumps revision once");
+
+        let ids: Vec<i64> = batch_created.rules.iter().map(|r| r.id).collect();
+
+        // Batch switch nodes: Entry-1 -> Entry-2, Exit-1 -> Exit-2 (clears old NIC IPs automatically)
+        let switched = batch_rule_operation_internal(
+            &state,
+            BatchRuleOperationRequest {
+                rule_ids: ids.clone(),
+                action: BatchRuleAction::SwitchNodes {
+                    entry_node_id: Some(entry2.id),
+                    entry_outbound_ip: None,
+                    exit_node_id: Some(Some(exit2.id)),
+                    exit_outbound_ip: Some(Some("2.2.2.2".into())),
+                    egress_node_id: None,
+                    egress_outbound_ip: None,
+                    reassign_listen_port_on_conflict: false,
+                },
+            },
+        )
+        .await
+        .expect("batch switch nodes");
+        assert_eq!(switched.affected_count, 3);
+        assert!(switched.rules.iter().all(|r| r.entry_node_id == entry2.id && r.entry_outbound_ip.is_none()));
+        assert!(switched.rules.iter().all(|r| r.exit_node_id == Some(exit2.id) && r.exit_outbound_ip.as_deref() == Some("2.2.2.2")));
+
+        // Batch replace targets + append backup + set failover
+        let replaced = batch_rule_operation_internal(
+            &state,
+            BatchRuleOperationRequest {
+                rule_ids: ids.clone(),
+                action: BatchRuleAction::ReplaceTargets {
+                    search_host: "45.1.1.1".into(),
+                    replace_host: "99.9.9.9".into(),
+                    replace_port: None,
+                    append_target: Some(RuleTarget {
+                        host: "100.1.1.1".into(),
+                        port: 443,
+                        enabled: true,
+                    }),
+                    set_strategy: Some(LoadBalanceStrategy::Failover),
+                },
+            },
+        )
+        .await
+        .expect("batch replace targets");
+        assert_eq!(replaced.rules[0].targets[0].host, "99.9.9.9");
+        assert_eq!(replaced.rules[0].targets[0].port, 443);
+        assert_eq!(replaced.rules[1].targets[0].host, "99.9.9.9");
+        assert_eq!(replaced.rules[1].targets[0].port, 8443);
+        assert_eq!(replaced.rules[2].targets[0].host, "45.1.1.2");
+        assert!(replaced.rules.iter().all(|r| r.targets.len() == 2 && r.load_balance_strategy == LoadBalanceStrategy::Failover));
+
+        // Batch delete
+        let deleted = batch_rule_operation_internal(
+            &state,
+            BatchRuleOperationRequest {
+                rule_ids: ids,
+                action: BatchRuleAction::Delete,
+            },
+        )
+        .await
+        .expect("batch delete");
+        assert_eq!(deleted.affected_count, 3);
+        assert!(db.list_rules().await.unwrap().is_empty());
     }
 }

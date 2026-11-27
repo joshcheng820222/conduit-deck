@@ -60,6 +60,7 @@ export function NodeDrawer({
   const [proxyPort, setProxyPort] = useState('1080');
   const [proxyUsername, setProxyUsername] = useState('');
   const [proxyPassword, setProxyPassword] = useState('');
+  const [disableTerminal, setDisableTerminal] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -93,6 +94,7 @@ export function NodeDrawer({
       );
       setProxyUsername(editing.proxy_username || '');
       setProxyPassword(editing.proxy_password || '');
+      setDisableTerminal(Boolean(editing.disable_terminal));
     } else {
       setName('');
       setRole('entry');
@@ -109,6 +111,7 @@ export function NodeDrawer({
       setProxyPort('1080');
       setProxyUsername('');
       setProxyPassword('');
+      setDisableTerminal(false);
     }
   }, [open, editing]);
 
@@ -129,6 +132,7 @@ export function NodeDrawer({
         proxyPort,
         proxyUsername,
         proxyPassword,
+        disableTerminal,
       })
     : '';
   const uninstallSnippet = buildNodeUninstallSnippet(role);
@@ -176,6 +180,7 @@ export function NodeDrawer({
       proxy_port: isPoIntranet ? finalPort : null,
       proxy_username: isPoIntranet ? proxyUsername.trim() : '',
       proxy_password: isPoIntranet ? proxyPassword : '',
+      disable_terminal: disableTerminal,
     };
 
     setSaving(true);
@@ -517,6 +522,32 @@ export function NodeDrawer({
                 </p>
               </div>
             )}
+          </div>
+
+          {/* Security Hardening: Disable Remote Terminal */}
+          <div
+            style={{
+              borderColor: disableTerminal ? 'var(--warn)' : 'var(--border)',
+              backgroundColor: 'var(--bg-canvas)',
+            }}
+            className="rounded-md border p-3.5"
+          >
+            <label className="flex items-start gap-2.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={disableTerminal}
+                onChange={(e) => setDisableTerminal(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+              />
+              <span>
+                <span className="block text-[12.5px] font-semibold text-[var(--text-primary)]">
+                  禁用远程 Web 终端（DISABLE_TERMINAL 安全隔离）
+                </span>
+                <span className="block text-[11.5px] text-[var(--text-muted)]">
+                  开启后安装命令将附加 <code className="font-mono">--disable-terminal</code>，节点端彻底拒绝创建 PTY Shell，仅保留零拷贝转发与 TCP/UDP 探测；后续升级需经 SSH 手动执行。
+                </span>
+              </span>
+            </label>
           </div>
 
           <div>

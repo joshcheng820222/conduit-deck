@@ -63,7 +63,7 @@ impl Default for TelegramSettingsRecord {
 }
 const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, private_ip, region, line_tag, \
     port_range, remark, is_po_intranet, proxy_protocol, proxy_host, proxy_port, \
-    proxy_username, proxy_password, created_at";
+    proxy_username, proxy_password, disable_terminal, created_at";
 
 #[derive(Clone)]
 pub struct Db {
@@ -159,6 +159,7 @@ impl Db {
                 proxy_port INTEGER,
                 proxy_username TEXT NOT NULL DEFAULT '',
                 proxy_password TEXT NOT NULL DEFAULT '',
+                disable_terminal INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             "#,
@@ -212,7 +213,9 @@ impl Db {
                 interfaces_json TEXT NOT NULL DEFAULT '[]',
                 listener_errors_json TEXT NOT NULL DEFAULT '[]',
                 occupied_tcp_ports_json TEXT NOT NULL DEFAULT '[]',
-                occupied_udp_ports_json TEXT NOT NULL DEFAULT '[]'
+                occupied_udp_ports_json TEXT NOT NULL DEFAULT '[]',
+                terminal_disabled INTEGER NOT NULL DEFAULT 0,
+                applied_revision INTEGER
             );
             "#,
         )
@@ -234,6 +237,20 @@ impl Db {
         if !col_names.contains("occupied_udp_ports_json") {
             sqlx::query(
                 "ALTER TABLE node_runtime_status ADD COLUMN occupied_udp_ports_json TEXT NOT NULL DEFAULT '[]'",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+        if !col_names.contains("terminal_disabled") {
+            sqlx::query(
+                "ALTER TABLE node_runtime_status ADD COLUMN terminal_disabled INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+        if !col_names.contains("applied_revision") {
+            sqlx::query(
+                "ALTER TABLE node_runtime_status ADD COLUMN applied_revision INTEGER",
             )
             .execute(&self.pool)
             .await?;
@@ -270,6 +287,10 @@ impl Db {
             (
                 "proxy_password",
                 "ALTER TABLE nodes ADD COLUMN proxy_password TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "disable_terminal",
+                "ALTER TABLE nodes ADD COLUMN disable_terminal INTEGER NOT NULL DEFAULT 0",
             ),
         ] {
             if !node_col_names.contains(col) {
@@ -422,8 +443,8 @@ impl Db {
     pub async fn create_node(&self, req: &CreateNodeRequest, token: &str) -> Result<Node, sqlx::Error> {
         let res = sqlx::query(
             "INSERT INTO nodes (name, role, ip_stack, token, public_ip, private_ip, region, line_tag, port_range, remark, \
-             is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password, disable_terminal) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.name.trim())
         .bind(req.role.as_str())
@@ -441,6 +462,7 @@ impl Db {
         .bind(req.proxy_port.map(|p| p as i64))
         .bind(req.proxy_username.trim())
         .bind(&req.proxy_password)
+        .bind(if req.disable_terminal { 1i64 } else { 0i64 })
         .execute(&self.pool)
         .await?;
         let id = res.last_insert_rowid();
@@ -451,7 +473,7 @@ impl Db {
         let res = sqlx::query(
             "UPDATE nodes SET name = ?, role = ?, ip_stack = ?, public_ip = ?, private_ip = ?, region = ?, line_tag = ?, \
              port_range = ?, remark = ?, is_po_intranet = ?, proxy_protocol = ?, proxy_host = ?, proxy_port = ?, \
-             proxy_username = ?, proxy_password = ? WHERE id = ?",
+             proxy_username = ?, proxy_password = ?, disable_terminal = ? WHERE id = ?",
         )
         .bind(&node.name)
         .bind(node.role.as_str())
@@ -468,6 +490,7 @@ impl Db {
         .bind(node.proxy_port.map(|p| p as i64))
         .bind(&node.proxy_username)
         .bind(&node.proxy_password)
+        .bind(if node.disable_terminal { 1i64 } else { 0i64 })
         .bind(node.id)
         .execute(&self.pool)
         .await?;
@@ -572,6 +595,55 @@ impl Db {
         Ok(self.get_rule(id).await?.expect("inserted rule exists"))
     }
 
+    pub async fn apply_batch_rule_creates(
+        &self,
+        items: &[(CreateRuleRequest, u16, Option<u16>, Option<u16>)],
+    ) -> Result<Vec<ForwardRule>, sqlx::Error> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut ids = Vec::with_capacity(items.len());
+        for (req, listen_port, ix_port, egress_port) in items {
+            let targets_json = serde_json::to_string(&req.targets).unwrap_or_else(|_| "[]".into());
+            let res = sqlx::query(
+                "INSERT INTO rules (name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
+                 exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
+                 egress_proxy_protocol, targets_json, load_balance_strategy, \
+                 proxy_protocol_send, ix_proxy_protocol, rule_group, remark) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(req.name.trim())
+            .bind(if req.enabled { 1i64 } else { 0i64 })
+            .bind(req.mode.as_str())
+            .bind(req.protocol.as_str())
+            .bind(req.entry_node_id)
+            .bind(*listen_port as i64)
+            .bind(normalize_opt_ip(&req.entry_outbound_ip))
+            .bind(req.exit_node_id)
+            .bind(ix_port.map(|p| p as i64))
+            .bind(normalize_opt_ip(&req.exit_outbound_ip))
+            .bind(req.egress_node_id)
+            .bind(egress_port.map(|p| p as i64))
+            .bind(normalize_opt_ip(&req.egress_outbound_ip))
+            .bind(if req.egress_proxy_protocol { 1i64 } else { 0i64 })
+            .bind(&targets_json)
+            .bind(req.load_balance_strategy.as_str())
+            .bind(req.proxy_protocol_send.as_str())
+            .bind(if req.ix_proxy_protocol { 1i64 } else { 0i64 })
+            .bind(req.rule_group.as_str())
+            .bind(req.remark.trim())
+            .execute(&mut *tx)
+            .await?;
+            ids.push(res.last_insert_rowid());
+        }
+        tx.commit().await?;
+
+        let all = self.list_rules().await?;
+        let id_set: std::collections::HashSet<i64> = ids.into_iter().collect();
+        Ok(all.into_iter().filter(|r| id_set.contains(&r.id)).collect())
+    }
+
     pub async fn update_rule_record(&self, rule: &ForwardRule) -> Result<(), sqlx::Error> {
         let targets_json = serde_json::to_string(&rule.targets).unwrap_or_else(|_| "[]".into());
         sqlx::query(
@@ -605,6 +677,67 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn apply_batch_rule_updates(&self, rules: &[ForwardRule]) -> Result<(), sqlx::Error> {
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin().await?;
+        for rule in rules {
+            let targets_json = serde_json::to_string(&rule.targets).unwrap_or_else(|_| "[]".into());
+            sqlx::query(
+                "UPDATE rules SET name = ?, enabled = ?, mode = ?, protocol = ?, entry_node_id = ?, listen_port = ?, \
+                 entry_outbound_ip = ?, exit_node_id = ?, ix_port = ?, exit_outbound_ip = ?, \
+                 egress_node_id = ?, egress_port = ?, egress_outbound_ip = ?, egress_proxy_protocol = ?, \
+                 targets_json = ?, load_balance_strategy = ?, proxy_protocol_send = ?, ix_proxy_protocol = ?, \
+                 rule_group = ?, remark = ? WHERE id = ?",
+            )
+            .bind(&rule.name)
+            .bind(if rule.enabled { 1i64 } else { 0i64 })
+            .bind(rule.mode.as_str())
+            .bind(rule.protocol.as_str())
+            .bind(rule.entry_node_id)
+            .bind(rule.listen_port as i64)
+            .bind(&rule.entry_outbound_ip)
+            .bind(rule.exit_node_id)
+            .bind(rule.ix_port.map(|p| p as i64))
+            .bind(&rule.exit_outbound_ip)
+            .bind(rule.egress_node_id)
+            .bind(rule.egress_port.map(|p| p as i64))
+            .bind(&rule.egress_outbound_ip)
+            .bind(if rule.egress_proxy_protocol { 1i64 } else { 0i64 })
+            .bind(&targets_json)
+            .bind(rule.load_balance_strategy.as_str())
+            .bind(rule.proxy_protocol_send.as_str())
+            .bind(if rule.ix_proxy_protocol { 1i64 } else { 0i64 })
+            .bind(rule.rule_group.as_str())
+            .bind(&rule.remark)
+            .bind(rule.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn apply_batch_rule_deletes(&self, ids: &[i64]) -> Result<usize, sqlx::Error> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut deleted = 0usize;
+        for &id in ids {
+            let res = sqlx::query("DELETE FROM rules WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            if res.rows_affected() > 0 {
+                deleted += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     pub async fn toggle_rule(&self, id: i64) -> Result<Option<ForwardRule>, sqlx::Error> {
@@ -646,8 +779,8 @@ impl Db {
         sqlx::query(
             r#"
             INSERT INTO node_runtime_status
-                (node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, uptime_secs, interfaces_json, listener_errors_json, occupied_tcp_ports_json, occupied_udp_ports_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, uptime_secs, interfaces_json, listener_errors_json, occupied_tcp_ports_json, occupied_udp_ports_json, terminal_disabled, applied_revision)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET
                 last_seen = excluded.last_seen,
                 node_version = excluded.node_version,
@@ -658,7 +791,9 @@ impl Db {
                 interfaces_json = excluded.interfaces_json,
                 listener_errors_json = excluded.listener_errors_json,
                 occupied_tcp_ports_json = excluded.occupied_tcp_ports_json,
-                occupied_udp_ports_json = excluded.occupied_udp_ports_json
+                occupied_udp_ports_json = excluded.occupied_udp_ports_json,
+                terminal_disabled = excluded.terminal_disabled,
+                applied_revision = excluded.applied_revision
             "#,
         )
         .bind(node_id)
@@ -672,10 +807,22 @@ impl Db {
         .bind(&errors_json)
         .bind(&occupied_tcp_json)
         .bind(&occupied_udp_json)
+        .bind(if report.terminal_disabled { 1i64 } else { 0i64 })
+        .bind(report.applied_revision.map(|r| r as i64))
         .execute(&self.pool)
         .await?;
 
         Ok(())
+    }
+
+    pub async fn is_node_runtime_terminal_disabled(&self, node_id: i64) -> Result<bool, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT terminal_disabled FROM node_runtime_status WHERE node_id = ?",
+        )
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some_and(|r| r.get::<i64, _>("terminal_disabled") != 0))
     }
 
     pub async fn get_node_occupied_ports(
@@ -740,7 +887,8 @@ impl Db {
         let rules = self.list_rules().await?;
         let status_rows = sqlx::query(
             "SELECT node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, \
-             uptime_secs, interfaces_json, listener_errors_json FROM node_runtime_status",
+             uptime_secs, interfaces_json, listener_errors_json, terminal_disabled, applied_revision \
+             FROM node_runtime_status",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -759,6 +907,10 @@ impl Db {
             let listener_errors: Vec<ListenerError> =
                 serde_json::from_str(row.get::<String, _>("listener_errors_json").as_str())
                     .unwrap_or_default();
+            let terminal_disabled = row.get::<i64, _>("terminal_disabled") != 0;
+            let applied_revision = row
+                .get::<Option<i64>, _>("applied_revision")
+                .and_then(|r| u64::try_from(r).ok());
             status_map.insert(
                 node_id,
                 NodeRuntimeView {
@@ -772,6 +924,8 @@ impl Db {
                     interfaces,
                     listener_errors,
                     security_health: None,
+                    terminal_disabled,
+                    applied_revision,
                 },
             );
         }
@@ -787,6 +941,7 @@ impl Db {
                             || r.egress_node_id == Some(node.id)
                     })
                     .count();
+                let default_term_disabled = node.disable_terminal;
                 let runtime = status_map.remove(&node.id).unwrap_or(NodeRuntimeView {
                     online: false,
                     last_seen: None,
@@ -798,6 +953,8 @@ impl Db {
                     interfaces: vec![],
                     listener_errors: vec![],
                     security_health: None,
+                    terminal_disabled: default_term_disabled,
+                    applied_revision: None,
                 });
                 NodeView {
                     node,
@@ -1085,6 +1242,7 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
             .and_then(|p| u16::try_from(p).ok()),
         proxy_username: row.get("proxy_username"),
         proxy_password: row.get("proxy_password"),
+        disable_terminal: row.get::<i64, _>("disable_terminal") != 0,
         created_at: row.get("created_at"),
     }
 }
