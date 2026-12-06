@@ -624,6 +624,18 @@ pub struct TelegramLogEntry {
     pub created_at: String,
 }
 
+fn default_report_frequency() -> String {
+    "daily".to_string()
+}
+
+fn default_report_hour() -> u8 {
+    21
+}
+
+fn default_report_interval_hours() -> u8 {
+    12
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramSettingsView {
     pub enabled: bool,
@@ -643,6 +655,8 @@ pub struct TelegramSettingsView {
     pub report_frequency: String,
     pub report_hour: u8,
     pub report_interval_hours: u8,
+    #[serde(default)]
+    pub report_times: Vec<String>,
     pub notify_traffic_spike: bool,
     pub traffic_spike_gb: u64,
     pub logs: Vec<TelegramLogEntry>,
@@ -666,9 +680,14 @@ pub struct UpdateTelegramSettingsRequest {
     pub alert_cooldown_mins: u64,
     pub notify_listener_error: bool,
     pub notify_daily_report: bool,
+    #[serde(default = "default_report_frequency")]
     pub report_frequency: String,
+    #[serde(default = "default_report_hour")]
     pub report_hour: u8,
+    #[serde(default = "default_report_interval_hours")]
     pub report_interval_hours: u8,
+    #[serde(default)]
+    pub report_times: Option<Vec<String>>,
     pub notify_traffic_spike: bool,
     pub traffic_spike_gb: u64,
 }

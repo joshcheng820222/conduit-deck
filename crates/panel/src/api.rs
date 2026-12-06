@@ -39,7 +39,10 @@ use crate::compiler::{
 };
 use crate::db::{normalize_opt_ip, Db, TelegramSettingsRecord};
 use crate::hub::WsHub;
-use crate::notifier::{mask_bot_token, TelegramNotifier};
+use crate::notifier::{
+    mask_bot_token, normalize_report_times, parse_report_time, resolve_effective_report_times,
+    TelegramNotifier,
+};
 use crate::telemetry::TrafficTelemetry;
 
 const MAX_LOGIN_FAILURES: u32 = 5;
@@ -613,6 +616,7 @@ async fn build_telegram_view(db: &Db) -> Result<TelegramSettingsView, AppError> 
         report_frequency: rec.report_frequency,
         report_hour: rec.report_hour,
         report_interval_hours: rec.report_interval_hours,
+        report_times: rec.report_times,
         notify_traffic_spike: rec.notify_traffic_spike,
         traffic_spike_gb: rec.traffic_spike_gb,
         logs,
@@ -671,20 +675,54 @@ async fn update_telegram_settings(
     if req.offline_threshold_secs < 15 || req.offline_threshold_secs > 86400 {
         return Err(AppError::bad_request("离线判定阈值必须在 15–86400 秒之间"));
     }
-    if !matches!(
-        req.report_frequency.as_str(),
-        "daily" | "weekly" | "interval_hours"
-    ) {
-        return Err(AppError::bad_request(
-            "报告频率必须为 daily、weekly 或 interval_hours",
-        ));
-    }
-    if req.report_hour > 23 {
-        return Err(AppError::bad_request("定时报告小时必须在 0–23 之间"));
-    }
-    if req.report_interval_hours < 1 || req.report_interval_hours > 24 {
-        return Err(AppError::bad_request("间隔小时数必须在 1–24 之间"));
-    }
+
+    let (report_frequency, report_hour, report_interval_hours, report_times) =
+        if let Some(ref raw_times) = req.report_times {
+            let times = normalize_report_times(raw_times).map_err(AppError::bad_request)?;
+            let first_hour = parse_report_time(&times[0]).map(|(h, _)| h).unwrap_or(21);
+            (
+                "daily".to_string(),
+                first_hour,
+                req.report_interval_hours.clamp(6, 24),
+                times,
+            )
+        } else {
+            if !matches!(
+                req.report_frequency.as_str(),
+                "daily" | "weekly" | "interval_hours"
+            ) {
+                return Err(AppError::bad_request(
+                    "报告频率必须为 daily、weekly 或 interval_hours",
+                ));
+            }
+            if req.report_hour > 23 {
+                return Err(AppError::bad_request("定时报告小时必须在 0–23 之间"));
+            }
+            if req.report_frequency == "interval_hours"
+                && (req.report_interval_hours < 6 || req.report_interval_hours > 24)
+            {
+                return Err(AppError::bad_request(
+                    "间隔小时数必须在 6–24 之间（每天最多 4 次）",
+                ));
+            }
+            if req.report_interval_hours < 1 || req.report_interval_hours > 24 {
+                return Err(AppError::bad_request("间隔小时数必须在 1–24 之间"));
+            }
+            let times = resolve_effective_report_times(
+                &[],
+                &req.report_frequency,
+                req.report_hour,
+                req.report_interval_hours,
+            );
+            let first_hour = parse_report_time(&times[0]).map(|(h, _)| h).unwrap_or(21);
+            (
+                "daily".to_string(),
+                first_hour,
+                req.report_interval_hours.clamp(6, 24),
+                times,
+            )
+        };
+
     if req.notify_traffic_spike && req.traffic_spike_gb < 1 {
         return Err(AppError::bad_request("单日流量突增阈值至少为 1 GB"));
     }
@@ -703,9 +741,12 @@ async fn update_telegram_settings(
         alert_cooldown_mins: req.alert_cooldown_mins,
         notify_listener_error: req.notify_listener_error,
         notify_daily_report: req.notify_daily_report,
-        report_frequency: req.report_frequency,
-        report_hour: req.report_hour,
-        report_interval_hours: req.report_interval_hours,
+        report_frequency,
+        report_hour,
+        report_interval_hours,
+        report_times,
+        sent_report_slots: existing.sent_report_slots,
+        last_report_total_bytes: existing.last_report_total_bytes,
         notify_traffic_spike: req.notify_traffic_spike,
         traffic_spike_gb: req.traffic_spike_gb.max(1),
     };
@@ -3943,5 +3984,134 @@ mod tests {
         assert_eq!(views_zero[0].traffic_quota.used_bytes, 0);
         assert_eq!(views_zero[0].traffic_quota.rx_bytes, 0);
         assert_eq!(views_zero[0].traffic_quota.tx_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn telegram_settings_migrates_legacy_rows_and_preserves_runtime_state() {
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+
+        // Simulate a legacy row where report_times_json is '[]' and report_hour = 7
+        sqlx::query(
+            "INSERT INTO telegram_settings (
+                id, enabled, bot_token, chat_id, report_frequency, report_hour,
+                report_interval_hours, report_times_json
+             ) VALUES (1, 1, '12345:abc', '999', 'daily', 7, 12, '[]')",
+        )
+        .execute(db.pool())
+        .await
+        .expect("insert legacy telegram row");
+
+        let migrated = db.get_telegram_settings().await.expect("get migrated settings");
+        assert_eq!(migrated.report_times, vec!["07:00"]);
+
+        // Persist runtime report tracking state
+        db.save_telegram_report_state(&["2026-12-06@07:00".to_string()], 987_654)
+            .await
+            .expect("save report runtime state");
+
+        let with_state = db.get_telegram_settings().await.expect("get with runtime state");
+        assert_eq!(with_state.sent_report_slots, vec!["2026-12-06@07:00"]);
+        assert_eq!(with_state.last_report_total_bytes, Some(987_654));
+
+        // Saving user settings with 4 custom report_times updates config AND preserves runtime state
+        let mut updated_cfg = with_state.clone();
+        updated_cfg.report_times = vec![
+            "08:15".to_string(),
+            "12:30".to_string(),
+            "18:45".to_string(),
+            "22:00".to_string(),
+        ];
+        db.save_telegram_settings(&updated_cfg)
+            .await
+            .expect("save 4 custom times");
+
+        let after_save = db.get_telegram_settings().await.expect("get after config save");
+        assert_eq!(
+            after_save.report_times,
+            vec!["08:15", "12:30", "18:45", "22:00"]
+        );
+        assert_eq!(after_save.sent_report_slots, vec!["2026-12-06@07:00"]);
+        assert_eq!(after_save.last_report_total_bytes, Some(987_654));
+
+        // Also test update_telegram_settings handler validation (>4 slots rejected, 4 unsorted accepted)
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+        };
+
+        let too_many_req = UpdateTelegramSettingsRequest {
+            enabled: true,
+            bot_token: None,
+            clear_bot_token: false,
+            chat_id: "999".to_string(),
+            timezone_offset_hours: 8,
+            schedule_enabled: true,
+            active_start_hour: 8,
+            active_end_hour: 23,
+            notify_offline: true,
+            notify_recovery: true,
+            offline_threshold_secs: 60,
+            alert_cooldown_mins: 60,
+            notify_listener_error: true,
+            notify_daily_report: true,
+            report_frequency: "daily".to_string(),
+            report_hour: 8,
+            report_interval_hours: 12,
+            report_times: Some(vec![
+                "08:00".into(),
+                "10:00".into(),
+                "12:00".into(),
+                "16:00".into(),
+                "20:00".into(),
+            ]),
+            notify_traffic_spike: false,
+            traffic_spike_gb: 50,
+        };
+        assert!(
+            update_telegram_settings(AdminAuth, State(state.clone()), Json(too_many_req))
+                .await
+                .is_err()
+        );
+
+        let valid_req = UpdateTelegramSettingsRequest {
+            enabled: true,
+            bot_token: None,
+            clear_bot_token: false,
+            chat_id: "999".to_string(),
+            timezone_offset_hours: 8,
+            schedule_enabled: true,
+            active_start_hour: 8,
+            active_end_hour: 23,
+            notify_offline: true,
+            notify_recovery: true,
+            offline_threshold_secs: 60,
+            alert_cooldown_mins: 60,
+            notify_listener_error: true,
+            notify_daily_report: true,
+            report_frequency: "daily".to_string(),
+            report_hour: 22,
+            report_interval_hours: 12,
+            report_times: Some(vec![
+                "22:10".into(),
+                "9:05".into(),
+                "14:20".into(),
+            ]),
+            notify_traffic_spike: false,
+            traffic_spike_gb: 50,
+        };
+        let view = update_telegram_settings(AdminAuth, State(state), Json(valid_req))
+            .await
+            .expect("update telegram settings")
+            .0;
+        assert_eq!(view.report_times, vec!["09:05", "14:20", "22:10"]);
+        let preserved = db.get_telegram_settings().await.unwrap();
+        assert_eq!(preserved.sent_report_slots, vec!["2026-12-06@07:00"]);
+        assert_eq!(preserved.last_report_total_bytes, Some(987_654));
     }
 }
