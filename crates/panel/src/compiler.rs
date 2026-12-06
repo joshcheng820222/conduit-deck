@@ -440,6 +440,11 @@ mod tests {
             proxy_username: String::new(),
             proxy_password: String::new(),
             disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
             created_at: String::new(),
         }
     }

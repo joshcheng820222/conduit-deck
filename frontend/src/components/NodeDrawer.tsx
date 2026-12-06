@@ -7,6 +7,8 @@ import type {
   NodeRole,
   NodeView,
   ProxyProtocol,
+  TrafficCountMode,
+  TrafficQuotaCycle,
 } from '../api/types';
 import { Badge, ConfirmDialog, CopyButton, Drawer } from './ui';
 import {
@@ -15,6 +17,7 @@ import {
   buildProxyUrl,
   nodeServiceName,
 } from '../utils/deploy';
+import { formatBytes, formatQuotaPct } from '../utils/format';
 
 interface NodeDrawerProps {
   open: boolean;
@@ -36,6 +39,44 @@ const IP_STACK_OPTIONS: { value: IpStack; label: string; hint: string }[] = [
   { value: 'ipv6', label: '仅 IPv6', hint: '监听 :: (V6 单栈)' },
   { value: 'dual', label: '双栈 (v4+v6)', hint: '同时监听 0.0.0.0 与 ::' },
 ];
+
+const QUOTA_CYCLE_OPTIONS: { value: TrafficQuotaCycle; label: string; hint: string }[] = [
+  { value: 'unlimited', label: '无限流量', hint: '仅统计累计流量，不设上限' },
+  { value: 'monthly', label: '月度周期', hint: '按每月账单日自动循环重置' },
+  { value: 'yearly', label: '年度周期', hint: '按每年账单月/日自动循环重置' },
+];
+
+const COUNT_MODE_OPTIONS: { value: TrafficCountMode; label: string; hint: string }[] = [
+  { value: 'bidirectional', label: '双向 (出 + 入)', hint: '入站与出站流量合计' },
+  { value: 'outbound', label: '单向 · 出站', hint: '常见 VPS 计费（仅 TX）' },
+  { value: 'inbound', label: '单向 · 入站', hint: '仅统计入站（仅 RX）' },
+];
+
+const GIB = 1024 ** 3;
+const TIB = 1024 ** 4;
+
+function bytesToUnitInput(bytes: number | null | undefined): {
+  value: string;
+  unit: 'GB' | 'TB';
+} {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
+    return { value: '', unit: 'GB' };
+  }
+  if (bytes >= TIB && bytes % TIB === 0) {
+    return { value: String(bytes / TIB), unit: 'TB' };
+  }
+  const gb = bytes / GIB;
+  const rounded = Number.isInteger(gb) ? String(gb) : gb.toFixed(2).replace(/\.?0+$/, '');
+  return { value: rounded, unit: 'GB' };
+}
+
+function unitInputToBytes(raw: string, unit: 'GB' | 'TB'): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0) return Number.NaN;
+  return Math.round(num * (unit === 'TB' ? TIB : GIB));
+}
 
 export function NodeDrawer({
   open,
@@ -61,6 +102,18 @@ export function NodeDrawer({
   const [proxyUsername, setProxyUsername] = useState('');
   const [proxyPassword, setProxyPassword] = useState('');
   const [disableTerminal, setDisableTerminal] = useState(false);
+
+  const [trafficQuotaCycle, setTrafficQuotaCycle] = useState<TrafficQuotaCycle>('unlimited');
+  const [trafficLimitInput, setTrafficLimitInput] = useState('1000');
+  const [trafficLimitUnit, setTrafficLimitUnit] = useState<'GB' | 'TB'>('GB');
+  const [trafficCountMode, setTrafficCountMode] = useState<TrafficCountMode>('bidirectional');
+  const [trafficResetDay, setTrafficResetDay] = useState(1);
+  const [trafficResetMonth, setTrafficResetMonth] = useState(1);
+  const [initialUsedInput, setInitialUsedInput] = useState('');
+  const [initialUsedUnit, setInitialUsedUnit] = useState<'GB' | 'TB'>('GB');
+  const [calibrateUsed, setCalibrateUsed] = useState(false);
+  const [calibrateUsedInput, setCalibrateUsedInput] = useState('0');
+  const [calibrateUsedUnit, setCalibrateUsedUnit] = useState<'GB' | 'TB'>('GB');
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,6 +148,20 @@ export function NodeDrawer({
       setProxyUsername(editing.proxy_username || '');
       setProxyPassword(editing.proxy_password || '');
       setDisableTerminal(Boolean(editing.disable_terminal));
+      const cycle = editing.traffic_quota_cycle || 'unlimited';
+      setTrafficQuotaCycle(cycle);
+      const limitFmt = bytesToUnitInput(editing.traffic_limit_bytes);
+      setTrafficLimitInput(limitFmt.value || '1000');
+      setTrafficLimitUnit(limitFmt.unit);
+      setTrafficCountMode(editing.traffic_count_mode || 'bidirectional');
+      setTrafficResetDay(editing.traffic_reset_day || 1);
+      setTrafficResetMonth(editing.traffic_reset_month || 1);
+      setInitialUsedInput('');
+      setInitialUsedUnit('GB');
+      setCalibrateUsed(false);
+      const usedFmt = bytesToUnitInput(editing.traffic_quota?.used_bytes ?? 0);
+      setCalibrateUsedInput(usedFmt.value || '0');
+      setCalibrateUsedUnit(usedFmt.unit);
     } else {
       setName('');
       setRole('entry');
@@ -112,6 +179,17 @@ export function NodeDrawer({
       setProxyUsername('');
       setProxyPassword('');
       setDisableTerminal(false);
+      setTrafficQuotaCycle('unlimited');
+      setTrafficLimitInput('1000');
+      setTrafficLimitUnit('GB');
+      setTrafficCountMode('bidirectional');
+      setTrafficResetDay(1);
+      setTrafficResetMonth(1);
+      setInitialUsedInput('');
+      setInitialUsedUnit('GB');
+      setCalibrateUsed(false);
+      setCalibrateUsedInput('0');
+      setCalibrateUsedUnit('GB');
     }
   }, [open, editing]);
 
@@ -164,6 +242,38 @@ export function NodeDrawer({
       finalPort = parsedPort;
     }
 
+    let finalLimitBytes: number | null = null;
+    if (trafficQuotaCycle !== 'unlimited') {
+      const parsedLimit = unitInputToBytes(trafficLimitInput, trafficLimitUnit);
+      if (parsedLimit === null || Number.isNaN(parsedLimit) || parsedLimit <= 0) {
+        setError('请填写大于 0 的流量额度上限');
+        return;
+      }
+      finalLimitBytes = parsedLimit;
+    }
+
+    const targetNode = editing ?? localNode;
+    let initialUsedBytes: number | undefined;
+    let setUsedBytes: number | undefined;
+
+    if (!targetNode && trafficQuotaCycle !== 'unlimited' && initialUsedInput.trim() !== '') {
+      const parsedInit = unitInputToBytes(initialUsedInput, initialUsedUnit);
+      if (parsedInit === null || Number.isNaN(parsedInit) || parsedInit < 0) {
+        setError('初始已用流量必须为大于或等于 0 的数字');
+        return;
+      }
+      initialUsedBytes = parsedInit;
+    }
+
+    if (targetNode && trafficQuotaCycle !== 'unlimited' && calibrateUsed) {
+      const parsedCal = unitInputToBytes(calibrateUsedInput || '0', calibrateUsedUnit);
+      if (parsedCal === null || Number.isNaN(parsedCal) || parsedCal < 0) {
+        setError('校准已用流量必须为大于或等于 0 的数字');
+        return;
+      }
+      setUsedBytes = parsedCal;
+    }
+
     const payload: CreateNodePayload = {
       name: name.trim(),
       role,
@@ -181,15 +291,25 @@ export function NodeDrawer({
       proxy_username: isPoIntranet ? proxyUsername.trim() : '',
       proxy_password: isPoIntranet ? proxyPassword : '',
       disable_terminal: disableTerminal,
+      traffic_quota_cycle: trafficQuotaCycle,
+      traffic_limit_bytes: finalLimitBytes,
+      traffic_count_mode: trafficCountMode,
+      traffic_reset_day: Math.min(31, Math.max(1, trafficResetDay)),
+      traffic_reset_month: Math.min(12, Math.max(1, trafficResetMonth)),
+      ...(initialUsedBytes !== undefined ? { initial_used_bytes: initialUsedBytes } : {}),
+      ...(setUsedBytes !== undefined ? { set_used_bytes: setUsedBytes } : {}),
     };
 
     setSaving(true);
     try {
-      const targetNode = editing ?? localNode;
       const saved = targetNode
         ? await api.updateNode(targetNode.id, payload)
         : await api.createNode(payload);
       setLocalNode(saved);
+      setCalibrateUsed(false);
+      const nextUsed = bytesToUnitInput(saved.traffic_quota?.used_bytes ?? 0);
+      setCalibrateUsedInput(nextUsed.value || '0');
+      setCalibrateUsedUnit(nextUsed.unit);
       onSaved(saved);
       if (targetNode) {
         onNotify('ok', '节点已更新');
@@ -409,6 +529,253 @@ export function NodeDrawer({
                 onChange={(e) => setLineTag(e.target.value)}
               />
             </div>
+          </div>
+
+          {/* Traffic Quota & Billing Cycle */}
+          <div
+            style={{
+              borderColor:
+                trafficQuotaCycle !== 'unlimited' ? 'var(--accent)' : 'var(--border)',
+              backgroundColor: 'var(--bg-canvas)',
+            }}
+            className="rounded-md border p-3.5 space-y-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                  节点流量额度控制
+                </div>
+                <div className="text-[11.5px] text-[var(--text-muted)]">
+                  基于宿主机网卡 RX/TX 统计并按账单周期自动循环重置（仅告警展示，不自动断流）
+                </div>
+              </div>
+              {activeNode?.traffic_quota && activeNode.traffic_quota.cycle !== 'unlimited' && (
+                <Badge tone="neutral" className="font-mono text-[11px]">
+                  当前 {formatBytes(activeNode.traffic_quota.used_bytes)}
+                  {activeNode.traffic_quota.usage_pct !== null
+                    ? ` (${formatQuotaPct(activeNode.traffic_quota.usage_pct)})`
+                    : ''}
+                </Badge>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1.5">
+                计费周期
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {QUOTA_CYCLE_OPTIONS.map((opt) => {
+                  const active = trafficQuotaCycle === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => {
+                        setTrafficQuotaCycle(opt.value);
+                        if (opt.value !== 'unlimited' && !trafficLimitInput.trim()) {
+                          setTrafficLimitInput('1000');
+                        }
+                      }}
+                      style={{
+                        backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                        borderColor: active ? 'var(--accent)' : 'var(--border)',
+                        color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
+                      }}
+                      className="rounded-md border px-3 py-2 text-left transition-colors cursor-pointer"
+                    >
+                      <div className="text-[12.5px] font-medium">{opt.label}</div>
+                      <div className="mt-0.5 text-[11px] opacity-80">{opt.hint}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {trafficQuotaCycle !== 'unlimited' && (
+              <div className="space-y-3.5 pt-0.5">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                      周期流量额度
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0.01"
+                        className="rd-input min-w-0 flex-1 font-mono"
+                        placeholder="例如 1000"
+                        value={trafficLimitInput}
+                        onChange={(e) => setTrafficLimitInput(e.target.value)}
+                      />
+                      <select
+                        className="rd-input w-24 shrink-0 font-mono"
+                        value={trafficLimitUnit}
+                        onChange={(e) =>
+                          setTrafficLimitUnit(e.target.value as 'GB' | 'TB')
+                        }
+                      >
+                        <option value="GB">GB</option>
+                        <option value="TB">TB</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                      账单周期重置日（自动循环）
+                    </label>
+                    <div className="flex items-center gap-2">
+                      {trafficQuotaCycle === 'yearly' && (
+                        <select
+                          className="rd-input min-w-0 flex-1 font-mono"
+                          value={trafficResetMonth}
+                          onChange={(e) => setTrafficResetMonth(Number(e.target.value))}
+                        >
+                          {Array.from({ length: 12 }, (_, idx) => idx + 1).map((m) => (
+                            <option key={m} value={m}>
+                              每年 {m} 月
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <select
+                        className="rd-input min-w-0 flex-1 font-mono"
+                        value={trafficResetDay}
+                        onChange={(e) => setTrafficResetDay(Number(e.target.value))}
+                      >
+                        {Array.from({ length: 31 }, (_, idx) => idx + 1).map((day) => (
+                          <option key={day} value={day}>
+                            {trafficQuotaCycle === 'monthly' ? `每月 ${day} 日` : `${day} 日`}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1.5">
+                    统计方式
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {COUNT_MODE_OPTIONS.map((opt) => {
+                      const active = trafficCountMode === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setTrafficCountMode(opt.value)}
+                          style={{
+                            backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                            borderColor: active ? 'var(--accent)' : 'var(--border)',
+                            color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
+                          }}
+                          className="rounded-md border px-2.5 py-2 text-left transition-colors cursor-pointer"
+                        >
+                          <div className="text-[12.5px] font-medium">{opt.label}</div>
+                          <div className="mt-0.5 text-[11px] opacity-80">{opt.hint}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <p className="text-[11.5px] leading-relaxed text-[var(--text-muted)]">
+                  若选择 29–31 日，遇到小月或平年 2 月会自动按月末最后一天（28/29/30 日）对齐重置；未升级的旧版节点端会自动回退使用面板转发累计估算。
+                </p>
+
+                {!activeNode ? (
+                  <div
+                    style={{ borderColor: 'var(--border)' }}
+                    className="border-t pt-3"
+                  >
+                    <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                      初始已用流量（可选，用于月中接入节点对齐账单）
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        className="rd-input min-w-0 flex-1 font-mono"
+                        placeholder="留空默认从 0 开始"
+                        value={initialUsedInput}
+                        onChange={(e) => setInitialUsedInput(e.target.value)}
+                      />
+                      <select
+                        className="rd-input w-24 shrink-0 font-mono"
+                        value={initialUsedUnit}
+                        onChange={(e) =>
+                          setInitialUsedUnit(e.target.value as 'GB' | 'TB')
+                        }
+                      >
+                        <option value="GB">GB</option>
+                        <option value="TB">TB</option>
+                      </select>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    style={{ borderColor: 'var(--border)' }}
+                    className="space-y-2 border-t pt-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex items-center gap-2 cursor-pointer text-[12px] font-medium text-[var(--text-primary)]">
+                        <input
+                          type="checkbox"
+                          checked={calibrateUsed}
+                          onChange={(e) => setCalibrateUsed(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-[var(--accent)]"
+                        />
+                        手动校准本周期已用流量
+                      </label>
+                      {activeNode.traffic_quota.cycle_start &&
+                        activeNode.traffic_quota.cycle_end && (
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                            周期 {activeNode.traffic_quota.cycle_start} ~{' '}
+                            {activeNode.traffic_quota.cycle_end}
+                          </span>
+                        )}
+                    </div>
+
+                    {calibrateUsed && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          className="rd-input min-w-0 flex-1 font-mono"
+                          placeholder="0"
+                          value={calibrateUsedInput}
+                          onChange={(e) => setCalibrateUsedInput(e.target.value)}
+                        />
+                        <select
+                          className="rd-input w-24 shrink-0 font-mono"
+                          value={calibrateUsedUnit}
+                          onChange={(e) =>
+                            setCalibrateUsedUnit(e.target.value as 'GB' | 'TB')
+                          }
+                        >
+                          <option value="GB">GB</option>
+                          <option value="TB">TB</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCalibrateUsedInput('0');
+                            setCalibrateUsedUnit('GB');
+                          }}
+                          className="rd-btn-secondary shrink-0 px-2.5 text-[12px]"
+                        >
+                          清零本周期
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* PO Intranet Control-Plane Proxy Settings */}

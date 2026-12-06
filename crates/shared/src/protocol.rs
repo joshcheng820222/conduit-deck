@@ -1,6 +1,7 @@
 use crate::models::{
     ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
-    Protocol, ProxyProtocolVersion, RuleGroup, RuleMode, RuleTarget,
+    Protocol, ProxyProtocolVersion, RuleGroup, RuleMode, RuleTarget, TrafficCountMode,
+    TrafficQuotaCycle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -179,6 +180,10 @@ pub struct NodeStatusReport {
     pub terminal_disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nic_rx_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nic_tx_delta: Option<u64>,
 }
 
 // === Admin Auth API ===
@@ -200,6 +205,14 @@ pub struct ChangePasswordRequest {
 }
 
 // === Admin Nodes API ===
+
+fn default_reset_day() -> u8 {
+    1
+}
+
+fn default_reset_month() -> u8 {
+    1
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateNodeRequest {
@@ -233,6 +246,18 @@ pub struct CreateNodeRequest {
     pub proxy_password: String,
     #[serde(default)]
     pub disable_terminal: bool,
+    #[serde(default)]
+    pub traffic_quota_cycle: TrafficQuotaCycle,
+    #[serde(default)]
+    pub traffic_limit_bytes: Option<i64>,
+    #[serde(default)]
+    pub traffic_count_mode: TrafficCountMode,
+    #[serde(default = "default_reset_day")]
+    pub traffic_reset_day: u8,
+    #[serde(default = "default_reset_month")]
+    pub traffic_reset_month: u8,
+    #[serde(default)]
+    pub initial_used_bytes: Option<i64>,
 }
 
 fn default_port_range() -> String {
@@ -258,6 +283,53 @@ pub struct UpdateNodeRequest {
     pub proxy_username: Option<String>,
     pub proxy_password: Option<String>,
     pub disable_terminal: Option<bool>,
+    pub traffic_quota_cycle: Option<TrafficQuotaCycle>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub traffic_limit_bytes: Option<Option<i64>>,
+    pub traffic_count_mode: Option<TrafficCountMode>,
+    pub traffic_reset_day: Option<u8>,
+    pub traffic_reset_month: Option<u8>,
+    #[serde(default)]
+    pub set_used_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeTrafficQuotaUsage {
+    pub cycle: TrafficQuotaCycle,
+    pub count_mode: TrafficCountMode,
+    pub limit_bytes: Option<i64>,
+    pub used_bytes: i64,
+    pub rx_bytes: i64,
+    pub tx_bytes: i64,
+    pub offset_bytes: i64,
+    pub usage_pct: Option<f64>,
+    pub reset_day: u8,
+    pub reset_month: u8,
+    pub cycle_start: Option<String>,
+    pub cycle_end: Option<String>,
+    pub days_until_reset: Option<i64>,
+    pub source: String,
+}
+
+impl Default for NodeTrafficQuotaUsage {
+    fn default() -> Self {
+        Self {
+            cycle: TrafficQuotaCycle::Unlimited,
+            count_mode: TrafficCountMode::Bidirectional,
+            limit_bytes: None,
+            used_bytes: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            offset_bytes: 0,
+            usage_pct: None,
+            reset_day: 1,
+            reset_month: 1,
+            cycle_start: None,
+            cycle_end: None,
+            days_until_reset: None,
+            source: "none".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +358,8 @@ pub struct NodeView {
     #[serde(flatten)]
     pub runtime: NodeRuntimeView,
     pub rule_count: usize,
+    #[serde(default)]
+    pub traffic_quota: NodeTrafficQuotaUsage,
 }
 
 // === Admin Rules API ===

@@ -1,10 +1,11 @@
 use std::path::Path;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
     ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
-    Protocol, ProxyProtocolVersion, RuleGroup, RuleMode, RuleTarget,
+    Protocol, ProxyProtocolVersion, RuleGroup, RuleMode, RuleTarget, TrafficCountMode,
+    TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
     CreateNodeRequest, CreateRuleRequest, McpSettingsView, NodeRuntimeView, NodeStatusReport,
@@ -12,6 +13,10 @@ use conduit_deck_shared::protocol::{
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
+
+use crate::quota::{
+    compute_active_cycle, compute_counted_bytes, compute_quota_usage, local_today,
+};
 
 const ONLINE_WINDOW_SECS: i64 = 20;
 
@@ -63,7 +68,8 @@ impl Default for TelegramSettingsRecord {
 }
 const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, private_ip, region, line_tag, \
     port_range, remark, is_po_intranet, proxy_protocol, proxy_host, proxy_port, \
-    proxy_username, proxy_password, disable_terminal, created_at";
+    proxy_username, proxy_password, disable_terminal, traffic_quota_cycle, traffic_limit_bytes, \
+    traffic_count_mode, traffic_reset_day, traffic_reset_month, created_at";
 
 #[derive(Clone)]
 pub struct Db {
@@ -160,6 +166,11 @@ impl Db {
                 proxy_username TEXT NOT NULL DEFAULT '',
                 proxy_password TEXT NOT NULL DEFAULT '',
                 disable_terminal INTEGER NOT NULL DEFAULT 0,
+                traffic_quota_cycle TEXT NOT NULL DEFAULT 'unlimited',
+                traffic_limit_bytes INTEGER,
+                traffic_count_mode TEXT NOT NULL DEFAULT 'bidirectional',
+                traffic_reset_day INTEGER NOT NULL DEFAULT 1,
+                traffic_reset_month INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             "#,
@@ -292,6 +303,26 @@ impl Db {
                 "disable_terminal",
                 "ALTER TABLE nodes ADD COLUMN disable_terminal INTEGER NOT NULL DEFAULT 0",
             ),
+            (
+                "traffic_quota_cycle",
+                "ALTER TABLE nodes ADD COLUMN traffic_quota_cycle TEXT NOT NULL DEFAULT 'unlimited'",
+            ),
+            (
+                "traffic_limit_bytes",
+                "ALTER TABLE nodes ADD COLUMN traffic_limit_bytes INTEGER",
+            ),
+            (
+                "traffic_count_mode",
+                "ALTER TABLE nodes ADD COLUMN traffic_count_mode TEXT NOT NULL DEFAULT 'bidirectional'",
+            ),
+            (
+                "traffic_reset_day",
+                "ALTER TABLE nodes ADD COLUMN traffic_reset_day INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "traffic_reset_month",
+                "ALTER TABLE nodes ADD COLUMN traffic_reset_month INTEGER NOT NULL DEFAULT 1",
+            ),
         ] {
             if !node_col_names.contains(col) {
                 sqlx::query(ddl).execute(&self.pool).await?;
@@ -383,6 +414,25 @@ impl Db {
         .execute(&self.pool)
         .await?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS node_traffic_cycles (
+                node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                cycle_key TEXT NOT NULL,
+                cycle_start TEXT NOT NULL DEFAULT '',
+                cycle_end TEXT NOT NULL DEFAULT '',
+                rx_bytes INTEGER NOT NULL DEFAULT 0,
+                tx_bytes INTEGER NOT NULL DEFAULT 0,
+                offset_bytes INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'none',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (node_id, cycle_key)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         Ok(())
     }
 
@@ -443,8 +493,9 @@ impl Db {
     pub async fn create_node(&self, req: &CreateNodeRequest, token: &str) -> Result<Node, sqlx::Error> {
         let res = sqlx::query(
             "INSERT INTO nodes (name, role, ip_stack, token, public_ip, private_ip, region, line_tag, port_range, remark, \
-             is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password, disable_terminal) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password, disable_terminal, \
+             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.name.trim())
         .bind(req.role.as_str())
@@ -463,6 +514,11 @@ impl Db {
         .bind(req.proxy_username.trim())
         .bind(&req.proxy_password)
         .bind(if req.disable_terminal { 1i64 } else { 0i64 })
+        .bind(req.traffic_quota_cycle.as_str())
+        .bind(req.traffic_limit_bytes)
+        .bind(req.traffic_count_mode.as_str())
+        .bind(req.traffic_reset_day.clamp(1, 31) as i64)
+        .bind(req.traffic_reset_month.clamp(1, 12) as i64)
         .execute(&self.pool)
         .await?;
         let id = res.last_insert_rowid();
@@ -473,7 +529,9 @@ impl Db {
         let res = sqlx::query(
             "UPDATE nodes SET name = ?, role = ?, ip_stack = ?, public_ip = ?, private_ip = ?, region = ?, line_tag = ?, \
              port_range = ?, remark = ?, is_po_intranet = ?, proxy_protocol = ?, proxy_host = ?, proxy_port = ?, \
-             proxy_username = ?, proxy_password = ?, disable_terminal = ? WHERE id = ?",
+             proxy_username = ?, proxy_password = ?, disable_terminal = ?, \
+             traffic_quota_cycle = ?, traffic_limit_bytes = ?, traffic_count_mode = ?, \
+             traffic_reset_day = ?, traffic_reset_month = ? WHERE id = ?",
         )
         .bind(&node.name)
         .bind(node.role.as_str())
@@ -491,6 +549,11 @@ impl Db {
         .bind(&node.proxy_username)
         .bind(&node.proxy_password)
         .bind(if node.disable_terminal { 1i64 } else { 0i64 })
+        .bind(node.traffic_quota_cycle.as_str())
+        .bind(node.traffic_limit_bytes)
+        .bind(node.traffic_count_mode.as_str())
+        .bind(node.traffic_reset_day.clamp(1, 31) as i64)
+        .bind(node.traffic_reset_month.clamp(1, 12) as i64)
         .bind(node.id)
         .execute(&self.pool)
         .await?;
@@ -882,7 +945,177 @@ impl Db {
         Ok(applied)
     }
 
+    pub async fn get_timezone_offset_hours(&self) -> Result<i32, sqlx::Error> {
+        let row = sqlx::query("SELECT timezone_offset_hours FROM telegram_settings WHERE id = 1")
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row
+            .map(|r| r.get::<i64, _>("timezone_offset_hours") as i32)
+            .unwrap_or(8))
+    }
+
+    pub async fn record_node_traffic_delta(
+        &self,
+        node: &Node,
+        rx_delta: u64,
+        tx_delta: u64,
+        source: &str,
+    ) -> Result<(), sqlx::Error> {
+        let tz_offset = self.get_timezone_offset_hours().await.unwrap_or(8);
+        let today = local_today(Utc::now(), tz_offset);
+        self.record_node_traffic_delta_on_date(node, today, rx_delta, tx_delta, source)
+            .await
+    }
+
+    pub async fn record_node_traffic_delta_on_date(
+        &self,
+        node: &Node,
+        today: NaiveDate,
+        rx_delta: u64,
+        tx_delta: u64,
+        source: &str,
+    ) -> Result<(), sqlx::Error> {
+        let window = compute_active_cycle(
+            today,
+            node.traffic_quota_cycle,
+            node.traffic_reset_day,
+            node.traffic_reset_month,
+        );
+        let cycle_start = window.cycle_start.unwrap_or_default();
+        let cycle_end = window.cycle_end.unwrap_or_default();
+        let rx_i64 = i64::try_from(rx_delta).unwrap_or(i64::MAX);
+        let tx_i64 = i64::try_from(tx_delta).unwrap_or(i64::MAX);
+
+        sqlx::query(
+            r#"
+            INSERT INTO node_traffic_cycles
+                (node_id, cycle_key, cycle_start, cycle_end, rx_bytes, tx_bytes, offset_bytes, source, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, datetime('now'))
+            ON CONFLICT(node_id, cycle_key) DO UPDATE SET
+                cycle_start = excluded.cycle_start,
+                cycle_end = excluded.cycle_end,
+                rx_bytes = node_traffic_cycles.rx_bytes + excluded.rx_bytes,
+                tx_bytes = node_traffic_cycles.tx_bytes + excluded.tx_bytes,
+                source = CASE
+                    WHEN excluded.source = 'nic' THEN 'nic'
+                    WHEN node_traffic_cycles.source = 'nic' THEN 'nic'
+                    ELSE excluded.source
+                END,
+                updated_at = datetime('now')
+            "#,
+        )
+        .bind(node.id)
+        .bind(&window.cycle_key)
+        .bind(&cycle_start)
+        .bind(&cycle_end)
+        .bind(rx_i64)
+        .bind(tx_i64)
+        .bind(source)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn set_node_cycle_used_bytes(
+        &self,
+        node: &Node,
+        desired_used_bytes: i64,
+    ) -> Result<(), sqlx::Error> {
+        let tz_offset = self.get_timezone_offset_hours().await.unwrap_or(8);
+        let today = local_today(Utc::now(), tz_offset);
+        self.set_node_cycle_used_bytes_on_date(node, today, desired_used_bytes)
+            .await
+    }
+
+    pub async fn set_node_cycle_used_bytes_on_date(
+        &self,
+        node: &Node,
+        today: NaiveDate,
+        desired_used_bytes: i64,
+    ) -> Result<(), sqlx::Error> {
+        let window = compute_active_cycle(
+            today,
+            node.traffic_quota_cycle,
+            node.traffic_reset_day,
+            node.traffic_reset_month,
+        );
+        let cycle_start = window.cycle_start.unwrap_or_default();
+        let cycle_end = window.cycle_end.unwrap_or_default();
+        let clamped_desired = desired_used_bytes.max(0);
+
+        if clamped_desired == 0 {
+            sqlx::query(
+                r#"
+                INSERT INTO node_traffic_cycles
+                    (node_id, cycle_key, cycle_start, cycle_end, rx_bytes, tx_bytes, offset_bytes, source, updated_at)
+                VALUES (?, ?, ?, ?, 0, 0, 0, 'manual', datetime('now'))
+                ON CONFLICT(node_id, cycle_key) DO UPDATE SET
+                    cycle_start = excluded.cycle_start,
+                    cycle_end = excluded.cycle_end,
+                    rx_bytes = 0,
+                    tx_bytes = 0,
+                    offset_bytes = 0,
+                    updated_at = datetime('now')
+                "#,
+            )
+            .bind(node.id)
+            .bind(&window.cycle_key)
+            .bind(&cycle_start)
+            .bind(&cycle_end)
+            .execute(&self.pool)
+            .await?;
+            return Ok(());
+        }
+
+        let existing = sqlx::query(
+            "SELECT rx_bytes, tx_bytes FROM node_traffic_cycles WHERE node_id = ? AND cycle_key = ?",
+        )
+        .bind(node.id)
+        .bind(&window.cycle_key)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let (rx_bytes, tx_bytes) = match existing {
+            Some(r) => (r.get::<i64, _>("rx_bytes"), r.get::<i64, _>("tx_bytes")),
+            None => (0, 0),
+        };
+        let raw_base = compute_counted_bytes(node.traffic_count_mode, rx_bytes, tx_bytes, 0);
+        let offset_bytes = clamped_desired.saturating_sub(raw_base);
+
+        sqlx::query(
+            r#"
+            INSERT INTO node_traffic_cycles
+                (node_id, cycle_key, cycle_start, cycle_end, rx_bytes, tx_bytes, offset_bytes, source, updated_at)
+            VALUES (?, ?, ?, ?, 0, 0, ?, 'manual', datetime('now'))
+            ON CONFLICT(node_id, cycle_key) DO UPDATE SET
+                cycle_start = excluded.cycle_start,
+                cycle_end = excluded.cycle_end,
+                offset_bytes = excluded.offset_bytes,
+                updated_at = datetime('now')
+            "#,
+        )
+        .bind(node.id)
+        .bind(&window.cycle_key)
+        .bind(&cycle_start)
+        .bind(&cycle_end)
+        .bind(offset_bytes)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
     pub async fn list_node_views(&self) -> Result<Vec<NodeView>, sqlx::Error> {
+        let tz_offset = self.get_timezone_offset_hours().await.unwrap_or(8);
+        let today = local_today(Utc::now(), tz_offset);
+        self.list_node_views_on_date(today).await
+    }
+
+    pub async fn list_node_views_on_date(
+        &self,
+        today: NaiveDate,
+    ) -> Result<Vec<NodeView>, sqlx::Error> {
         let nodes = self.list_nodes().await?;
         let rules = self.list_rules().await?;
         let status_rows = sqlx::query(
@@ -892,6 +1125,27 @@ impl Db {
         )
         .fetch_all(&self.pool)
         .await?;
+
+        let cycle_rows = sqlx::query(
+            "SELECT node_id, cycle_key, rx_bytes, tx_bytes, offset_bytes, source FROM node_traffic_cycles",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut cycle_map: std::collections::HashMap<(i64, String), (i64, i64, i64, String)> =
+            std::collections::HashMap::with_capacity(cycle_rows.len());
+        for row in cycle_rows {
+            let nid: i64 = row.get("node_id");
+            let ckey: String = row.get("cycle_key");
+            cycle_map.insert(
+                (nid, ckey),
+                (
+                    row.get("rx_bytes"),
+                    row.get("tx_bytes"),
+                    row.get("offset_bytes"),
+                    row.get("source"),
+                ),
+            );
+        }
 
         let now = Utc::now();
         let mut status_map = std::collections::HashMap::new();
@@ -941,6 +1195,14 @@ impl Db {
                             || r.egress_node_id == Some(node.id)
                     })
                     .count();
+                let window = compute_active_cycle(
+                    today,
+                    node.traffic_quota_cycle,
+                    node.traffic_reset_day,
+                    node.traffic_reset_month,
+                );
+                let cycle_row = cycle_map.remove(&(node.id, window.cycle_key));
+                let traffic_quota = compute_quota_usage(&node, today, cycle_row);
                 let default_term_disabled = node.disable_terminal;
                 let runtime = status_map.remove(&node.id).unwrap_or(NodeRuntimeView {
                     online: false,
@@ -960,6 +1222,7 @@ impl Db {
                     node,
                     runtime,
                     rule_count,
+                    traffic_quota,
                 }
             })
             .collect();
@@ -1243,6 +1506,15 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
         proxy_username: row.get("proxy_username"),
         proxy_password: row.get("proxy_password"),
         disable_terminal: row.get::<i64, _>("disable_terminal") != 0,
+        traffic_quota_cycle: TrafficQuotaCycle::from_db_str(
+            row.get::<String, _>("traffic_quota_cycle").as_str(),
+        ),
+        traffic_limit_bytes: row.get("traffic_limit_bytes"),
+        traffic_count_mode: TrafficCountMode::from_db_str(
+            row.get::<String, _>("traffic_count_mode").as_str(),
+        ),
+        traffic_reset_day: row.get::<i64, _>("traffic_reset_day").clamp(1, 31) as u8,
+        traffic_reset_month: row.get::<i64, _>("traffic_reset_month").clamp(1, 12) as u8,
         created_at: row.get("created_at"),
     }
 }

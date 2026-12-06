@@ -797,6 +797,59 @@ fn validate_and_normalize_node_proxy(fields: ProxyFields<'_>) -> Result<(), AppE
     Ok(())
 }
 
+struct QuotaFields<'a> {
+    cycle: conduit_deck_shared::models::TrafficQuotaCycle,
+    limit_bytes: &'a mut Option<i64>,
+    reset_day: &'a mut u8,
+    reset_month: &'a mut u8,
+}
+
+fn validate_and_normalize_node_quota(fields: QuotaFields<'_>) -> Result<(), AppError> {
+    use conduit_deck_shared::models::TrafficQuotaCycle;
+    match fields.cycle {
+        TrafficQuotaCycle::Unlimited => {
+            *fields.limit_bytes = None;
+            if *fields.reset_day == 0 {
+                *fields.reset_day = 1;
+            } else {
+                *fields.reset_day = (*fields.reset_day).clamp(1, 31);
+            }
+            if *fields.reset_month == 0 {
+                *fields.reset_month = 1;
+            } else {
+                *fields.reset_month = (*fields.reset_month).clamp(1, 12);
+            }
+            Ok(())
+        }
+        TrafficQuotaCycle::Monthly => {
+            if !fields.limit_bytes.is_some_and(|v| v > 0) {
+                return Err(AppError::bad_request("月度流量额度必须大于 0"));
+            }
+            if !(1..=31).contains(fields.reset_day) {
+                return Err(AppError::bad_request("账单周期重置日必须在 1-31 之间"));
+            }
+            if *fields.reset_month == 0 {
+                *fields.reset_month = 1;
+            } else {
+                *fields.reset_month = (*fields.reset_month).clamp(1, 12);
+            }
+            Ok(())
+        }
+        TrafficQuotaCycle::Yearly => {
+            if !fields.limit_bytes.is_some_and(|v| v > 0) {
+                return Err(AppError::bad_request("年度流量额度必须大于 0"));
+            }
+            if !(1..=12).contains(fields.reset_month) {
+                return Err(AppError::bad_request("年度账单重置月份必须在 1-12 之间"));
+            }
+            if !(1..=31).contains(fields.reset_day) {
+                return Err(AppError::bad_request("账单周期重置日必须在 1-31 之间"));
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn create_node(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -813,8 +866,20 @@ async fn create_node(
         proxy_username: &mut req.proxy_username,
         proxy_password: &mut req.proxy_password,
     })?;
+    validate_and_normalize_node_quota(QuotaFields {
+        cycle: req.traffic_quota_cycle,
+        limit_bytes: &mut req.traffic_limit_bytes,
+        reset_day: &mut req.traffic_reset_day,
+        reset_month: &mut req.traffic_reset_month,
+    })?;
+    if req.initial_used_bytes.is_some_and(|v| v < 0) {
+        return Err(AppError::bad_request("已用流量不能为负数"));
+    }
     let token = uuid::Uuid::new_v4().to_string();
     let node = state.db.create_node(&req, &token).await?;
+    if let Some(init) = req.initial_used_bytes.filter(|&v| v > 0) {
+        state.db.set_node_cycle_used_bytes(&node, init).await?;
+    }
     let views = state.db.list_node_views().await?;
     let view = views
         .into_iter()
@@ -884,6 +949,24 @@ async fn update_node(
     if let Some(dt) = req.disable_terminal {
         node.disable_terminal = dt;
     }
+    if let Some(cycle) = req.traffic_quota_cycle {
+        node.traffic_quota_cycle = cycle;
+    }
+    if let Some(limit_opt) = req.traffic_limit_bytes {
+        node.traffic_limit_bytes = limit_opt;
+    }
+    if let Some(mode) = req.traffic_count_mode {
+        node.traffic_count_mode = mode;
+    }
+    if let Some(day) = req.traffic_reset_day {
+        node.traffic_reset_day = day;
+    }
+    if let Some(month) = req.traffic_reset_month {
+        node.traffic_reset_month = month;
+    }
+    if req.set_used_bytes.is_some_and(|v| v < 0) {
+        return Err(AppError::bad_request("已用流量不能为负数"));
+    }
 
     validate_and_normalize_node_proxy(ProxyFields {
         is_po_intranet: node.is_po_intranet,
@@ -893,8 +976,20 @@ async fn update_node(
         proxy_username: &mut node.proxy_username,
         proxy_password: &mut node.proxy_password,
     })?;
+    validate_and_normalize_node_quota(QuotaFields {
+        cycle: node.traffic_quota_cycle,
+        limit_bytes: &mut node.traffic_limit_bytes,
+        reset_day: &mut node.traffic_reset_day,
+        reset_month: &mut node.traffic_reset_month,
+    })?;
 
     state.db.update_node_record(&node).await?;
+    if let Some(desired_used) = req.set_used_bytes {
+        state
+            .db
+            .set_node_cycle_used_bytes(&node, desired_used)
+            .await?;
+    }
     let updated_id = node.id;
 
     // Changing a node's private_ip or public_ip affects entry nodes targeting it.
@@ -3084,6 +3179,19 @@ async fn node_report(
 ) -> Result<Json<serde_json::Value>, AppError> {
     state.db.upsert_node_status(node.id, &report).await?;
     let applied = state.db.apply_traffic(node.id, &report.traffic).await?;
+    let (rx_delta, tx_delta, source) = match (report.nic_rx_delta, report.nic_tx_delta) {
+        (Some(rx), Some(tx)) => (rx, tx, "nic"),
+        _ => {
+            let forwarded: u64 = report.traffic.iter().fold(0u64, |acc, d| {
+                acc.saturating_add(d.upload).saturating_add(d.download)
+            });
+            (forwarded, forwarded, "forward_fallback")
+        }
+    };
+    state
+        .db
+        .record_node_traffic_delta(&node, rx_delta, tx_delta, source)
+        .await?;
     state
         .telemetry
         .record_node_report(node.id, &report.traffic, &applied)
@@ -3429,6 +3537,12 @@ mod tests {
                     proxy_username: String::new(),
                     proxy_password: String::new(),
                     disable_terminal: true,
+                    traffic_quota_cycle: Default::default(),
+                    traffic_limit_bytes: None,
+                    traffic_count_mode: Default::default(),
+                    traffic_reset_day: 1,
+                    traffic_reset_month: 1,
+                    initial_used_bytes: None,
                 },
                 "tok-v6",
             )
@@ -3469,6 +3583,11 @@ mod tests {
             proxy_username: String::new(),
             proxy_password: String::new(),
             disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
             created_at: String::new(),
         };
 
@@ -3564,6 +3683,12 @@ mod tests {
             proxy_username: String::new(),
             proxy_password: String::new(),
             disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
         };
 
         let entry1 = db.create_node(&mk_node("Entry-1", NodeRole::Entry, "1.1.1.1", "10.0.0.1", "20000-20005"), "t1").await.unwrap();
@@ -3679,5 +3804,144 @@ mod tests {
         .expect("batch delete");
         assert_eq!(deleted.affected_count, 3);
         assert!(db.list_rules().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn validates_and_normalizes_node_quota_fields() {
+        use conduit_deck_shared::models::TrafficQuotaCycle;
+
+        let mut limit = Some(1_000);
+        let mut day = 0;
+        let mut month = 0;
+        validate_and_normalize_node_quota(QuotaFields {
+            cycle: TrafficQuotaCycle::Unlimited,
+            limit_bytes: &mut limit,
+            reset_day: &mut day,
+            reset_month: &mut month,
+        })
+        .expect("unlimited clears limit and clamps dates");
+        assert_eq!(limit, None);
+        assert_eq!(day, 1);
+        assert_eq!(month, 1);
+
+        let mut bad_limit = Some(0);
+        let mut d15 = 15;
+        let mut m1 = 1;
+        assert!(validate_and_normalize_node_quota(QuotaFields {
+            cycle: TrafficQuotaCycle::Monthly,
+            limit_bytes: &mut bad_limit,
+            reset_day: &mut d15,
+            reset_month: &mut m1,
+        })
+        .is_err());
+
+        let mut bad_day = 32;
+        let mut ok_limit = Some(1024);
+        assert!(validate_and_normalize_node_quota(QuotaFields {
+            cycle: TrafficQuotaCycle::Monthly,
+            limit_bytes: &mut ok_limit,
+            reset_day: &mut bad_day,
+            reset_month: &mut m1,
+        })
+        .is_err());
+
+        let mut bad_month = 13;
+        assert!(validate_and_normalize_node_quota(QuotaFields {
+            cycle: TrafficQuotaCycle::Yearly,
+            limit_bytes: &mut ok_limit,
+            reset_day: &mut d15,
+            reset_month: &mut bad_month,
+        })
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn node_quota_persists_tracks_nic_fallback_rollover_and_calibration() {
+        use chrono::NaiveDate;
+        use conduit_deck_shared::models::{TrafficCountMode, TrafficQuotaCycle};
+
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let created = db
+            .create_node(
+                &CreateNodeRequest {
+                    name: "VPS-Billing-15".into(),
+                    role: NodeRole::Entry,
+                    ip_stack: IpStack::Ipv4,
+                    public_ip: "1.2.3.4".into(),
+                    private_ip: String::new(),
+                    region: "JP".into(),
+                    line_tag: String::new(),
+                    port_range: "10000-60000".into(),
+                    remark: String::new(),
+                    is_po_intranet: false,
+                    proxy_protocol: String::new(),
+                    proxy_host: String::new(),
+                    proxy_port: None,
+                    proxy_username: String::new(),
+                    proxy_password: String::new(),
+                    disable_terminal: false,
+                    traffic_quota_cycle: TrafficQuotaCycle::Monthly,
+                    traffic_limit_bytes: Some(1_000),
+                    traffic_count_mode: TrafficCountMode::Outbound,
+                    traffic_reset_day: 15,
+                    traffic_reset_month: 1,
+                    initial_used_bytes: None,
+                },
+                "tok-q",
+            )
+            .await
+            .expect("create quota node");
+
+        assert_eq!(created.traffic_quota_cycle, TrafficQuotaCycle::Monthly);
+        assert_eq!(created.traffic_limit_bytes, Some(1_000));
+        assert_eq!(created.traffic_count_mode, TrafficCountMode::Outbound);
+        assert_eq!(created.traffic_reset_day, 15);
+
+        let d1 = NaiveDate::from_ymd_opt(2025, 4, 20).unwrap();
+        // Legacy fallback sample first
+        db.record_node_traffic_delta_on_date(&created, d1, 100, 100, "forward_fallback")
+            .await
+            .unwrap();
+        // Upgraded NIC sample later upgrades source to "nic" without reverting
+        db.record_node_traffic_delta_on_date(&created, d1, 200, 300, "nic")
+            .await
+            .unwrap();
+        db.record_node_traffic_delta_on_date(&created, d1, 50, 50, "forward_fallback")
+            .await
+            .unwrap();
+
+        let views_c1 = db.list_node_views_on_date(d1).await.unwrap();
+        let q1 = &views_c1[0].traffic_quota;
+        assert_eq!(q1.source, "nic");
+        assert_eq!(q1.rx_bytes, 350);
+        assert_eq!(q1.tx_bytes, 450);
+        assert_eq!(q1.used_bytes, 450); // Outbound counts TX only
+        assert!((q1.usage_pct.unwrap() - 45.0).abs() < 1e-6);
+        assert_eq!(q1.cycle_start.as_deref(), Some("2025-04-15"));
+        assert_eq!(q1.cycle_end.as_deref(), Some("2025-05-15"));
+
+        // Calibrate used bytes to 800 (450 + offset 350 = 800)
+        db.set_node_cycle_used_bytes_on_date(&created, d1, 800)
+            .await
+            .unwrap();
+        let views_cal = db.list_node_views_on_date(d1).await.unwrap();
+        assert_eq!(views_cal[0].traffic_quota.used_bytes, 800);
+        assert_eq!(views_cal[0].traffic_quota.offset_bytes, 350);
+
+        // Next billing cycle automatically starts at 0
+        let d2 = NaiveDate::from_ymd_opt(2025, 5, 15).unwrap();
+        let views_c2 = db.list_node_views_on_date(d2).await.unwrap();
+        assert_eq!(views_c2[0].traffic_quota.used_bytes, 0);
+        assert_eq!(views_c2[0].traffic_quota.cycle_start.as_deref(), Some("2025-05-15"));
+        assert_eq!(views_c2[0].traffic_quota.cycle_end.as_deref(), Some("2025-06-15"));
+
+        // Reset calibration to 0 on cycle 1
+        db.set_node_cycle_used_bytes_on_date(&created, d1, 0)
+            .await
+            .unwrap();
+        let views_zero = db.list_node_views_on_date(d1).await.unwrap();
+        assert_eq!(views_zero[0].traffic_quota.used_bytes, 0);
+        assert_eq!(views_zero[0].traffic_quota.rx_bytes, 0);
+        assert_eq!(views_zero[0].traffic_quota.tx_bytes, 0);
     }
 }

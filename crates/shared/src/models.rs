@@ -57,6 +57,68 @@ impl IpStack {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficQuotaCycle {
+    #[default]
+    Unlimited,
+    Monthly,
+    Yearly,
+}
+
+impl TrafficQuotaCycle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unlimited => "unlimited",
+            Self::Monthly => "monthly",
+            Self::Yearly => "yearly",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "monthly" => Self::Monthly,
+            "yearly" => Self::Yearly,
+            _ => Self::Unlimited,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficCountMode {
+    #[default]
+    Bidirectional,
+    Outbound,
+    Inbound,
+}
+
+impl TrafficCountMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bidirectional => "bidirectional",
+            Self::Outbound => "outbound",
+            Self::Inbound => "inbound",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "outbound" => Self::Outbound,
+            "inbound" => Self::Inbound,
+            _ => Self::Bidirectional,
+        }
+    }
+}
+
+fn default_reset_day() -> u8 {
+    1
+}
+
+fn default_reset_month() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
     pub id: i64,
@@ -86,6 +148,16 @@ pub struct Node {
     pub proxy_password: String,
     #[serde(default)]
     pub disable_terminal: bool,
+    #[serde(default)]
+    pub traffic_quota_cycle: TrafficQuotaCycle,
+    #[serde(default)]
+    pub traffic_limit_bytes: Option<i64>,
+    #[serde(default)]
+    pub traffic_count_mode: TrafficCountMode,
+    #[serde(default = "default_reset_day")]
+    pub traffic_reset_day: u8,
+    #[serde(default = "default_reset_month")]
+    pub traffic_reset_month: u8,
     pub created_at: String,
 }
 

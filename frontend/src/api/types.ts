@@ -1,6 +1,8 @@
 export type NodeRole = 'entry' | 'exit' | 'relay' | 'egress';
 export type IpStack = 'ipv4' | 'ipv6' | 'dual';
 export type ProxyProtocol = '' | 'socks5' | 'http';
+export type TrafficQuotaCycle = 'unlimited' | 'monthly' | 'yearly';
+export type TrafficCountMode = 'bidirectional' | 'outbound' | 'inbound';
 export type RuleMode = 'direct' | 'ix_chain';
 export type RuleGroup =
   | 'dedicated_only'
@@ -37,6 +39,23 @@ export interface NodeSecurityHealth {
   reasons: string[];
 }
 
+export interface NodeTrafficQuotaUsage {
+  cycle: TrafficQuotaCycle;
+  count_mode: TrafficCountMode;
+  limit_bytes: number | null;
+  used_bytes: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  offset_bytes: number;
+  usage_pct: number | null;
+  reset_day: number;
+  reset_month: number;
+  cycle_start: string | null;
+  cycle_end: string | null;
+  days_until_reset: number | null;
+  source: string;
+}
+
 export interface NodeView {
   id: number;
   name: string;
@@ -56,6 +75,11 @@ export interface NodeView {
   proxy_username: string;
   proxy_password: string;
   disable_terminal: boolean;
+  traffic_quota_cycle: TrafficQuotaCycle;
+  traffic_limit_bytes: number | null;
+  traffic_count_mode: TrafficCountMode;
+  traffic_reset_day: number;
+  traffic_reset_month: number;
   created_at: string;
   online: boolean;
   last_seen: string | null;
@@ -70,6 +94,7 @@ export interface NodeView {
   terminal_disabled?: boolean;
   applied_revision?: number | null;
   rule_count: number;
+  traffic_quota: NodeTrafficQuotaUsage;
 }
 
 export interface RuleTarget {
@@ -176,6 +201,13 @@ export interface CreateNodePayload {
   proxy_username: string;
   proxy_password: string;
   disable_terminal: boolean;
+  traffic_quota_cycle: TrafficQuotaCycle;
+  traffic_limit_bytes: number | null;
+  traffic_count_mode: TrafficCountMode;
+  traffic_reset_day: number;
+  traffic_reset_month: number;
+  initial_used_bytes?: number | null;
+  set_used_bytes?: number | null;
 }
 
 export interface CreateRulePayload {

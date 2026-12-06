@@ -206,6 +206,114 @@ impl MetricsCollector {
     }
 }
 
+fn is_ignored_quota_interface(iface: &str) -> bool {
+    let lower = iface.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "lo" {
+        return true;
+    }
+    const IGNORED_PREFIXES: &[&str] = &[
+        "docker",
+        "veth",
+        "br-",
+        "virbr",
+        "cni",
+        "flannel",
+        "cali",
+        "podman",
+        "kube",
+        "dummy",
+        "tun",
+        "tap",
+        "wg",
+        "tailscale",
+        "zt",
+        "sit",
+        "gre",
+        "ip6tnl",
+        "ip_vti",
+    ];
+    IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+pub fn parse_proc_net_dev_bytes(content: &str) -> (u64, u64) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in content.lines() {
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        if is_ignored_quota_interface(iface) {
+            continue;
+        }
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        if cols.len() < 9 {
+            continue;
+        }
+        let rx = cols[0].parse::<u64>().unwrap_or(0);
+        let tx = cols[8].parse::<u64>().unwrap_or(0);
+        rx_total = rx_total.saturating_add(rx);
+        tx_total = tx_total.saturating_add(tx);
+    }
+    (rx_total, tx_total)
+}
+
+#[derive(Debug, Default)]
+pub struct NicTrafficCollector {
+    initialized: bool,
+    last_rx: u64,
+    last_tx: u64,
+    pending_rx: u64,
+    pending_tx: u64,
+}
+
+impl NicTrafficCollector {
+    pub fn new() -> Self {
+        let mut collector = Self::default();
+        #[cfg(target_os = "linux")]
+        if let Ok(content) = std::fs::read_to_string("/proc/net/dev") {
+            let (rx, tx) = parse_proc_net_dev_bytes(&content);
+            collector.last_rx = rx;
+            collector.last_tx = tx;
+            collector.initialized = true;
+        }
+        collector
+    }
+
+    pub fn sample_from_totals(&mut self, cur_rx: u64, cur_tx: u64) -> (u64, u64) {
+        if !self.initialized {
+            self.last_rx = cur_rx;
+            self.last_tx = cur_tx;
+            self.initialized = true;
+            return (self.pending_rx, self.pending_tx);
+        }
+        let delta_rx = cur_rx.saturating_sub(self.last_rx);
+        let delta_tx = cur_tx.saturating_sub(self.last_tx);
+        self.last_rx = cur_rx;
+        self.last_tx = cur_tx;
+        self.pending_rx = self.pending_rx.saturating_add(delta_rx);
+        self.pending_tx = self.pending_tx.saturating_add(delta_tx);
+        (self.pending_rx, self.pending_tx)
+    }
+
+    pub fn peek_delta(&mut self) -> Option<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        {
+            let content = std::fs::read_to_string("/proc/net/dev").ok()?;
+            let (cur_rx, cur_tx) = parse_proc_net_dev_bytes(&content);
+            Some(self.sample_from_totals(cur_rx, cur_tx))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    pub fn commit_reported(&mut self, rx: u64, tx: u64) {
+        self.pending_rx = self.pending_rx.saturating_sub(rx);
+        self.pending_tx = self.pending_tx.saturating_sub(tx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +334,42 @@ mod tests {
    1: 00000000:0000 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 20002 2
 ";
         assert_eq!(parse_proc_net_ports(udp_sample, false), vec![53]);
+    }
+
+    #[test]
+    fn parse_proc_net_dev_bytes_ignores_virtual_and_loopback_interfaces() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 99999999   1000    0    0    0     0          0         0 99999999   1000    0    0    0     0       0          0
+  eth0: 1000000     500    0    0    0     0          0         0 2500000     800    0    0    0     0       0          0
+  ens3:  500000     200    0    0    0     0          0         0  750000     300    0    0    0     0       0          0
+docker0: 888888     100    0    0    0     0          0         0  777777     100    0    0    0     0       0          0
+veth12a: 444444     100    0    0    0     0          0         0  333333     100    0    0    0     0       0          0
+br-abc1: 222222     100    0    0    0     0          0         0  111111     100    0    0    0     0       0          0
+   wg0:  666666     100    0    0    0     0          0         0  555555     100    0    0    0     0       0          0
+tailscale0: 333333  100    0    0    0     0          0         0  222222     100    0    0    0     0       0          0
+";
+        assert_eq!(parse_proc_net_dev_bytes(sample), (1_500_000, 3_250_000));
+    }
+
+    #[test]
+    fn nic_traffic_collector_seeds_accumulates_commits_and_handles_resets() {
+        let mut c = NicTrafficCollector::default();
+        // Initial seed produces 0 delta instead of boot totals
+        assert_eq!(c.sample_from_totals(10_000, 20_000), (0, 0));
+
+        // First report delta
+        assert_eq!(c.sample_from_totals(11_500, 24_000), (1_500, 4_000));
+        // Report failed (not committed) -> next tick accumulates on top
+        assert_eq!(c.sample_from_totals(12_000, 25_000), (2_000, 5_000));
+
+        // Commit clears pending
+        c.commit_reported(2_000, 5_000);
+        assert_eq!(c.sample_from_totals(12_000, 25_000), (0, 0));
+
+        // Counter wrap / NIC reset (cur < last) -> 0 delta via saturating_sub, re-anchors cleanly
+        assert_eq!(c.sample_from_totals(300, 400), (0, 0));
+        assert_eq!(c.sample_from_totals(800, 1_400), (500, 1_000));
     }
 }
