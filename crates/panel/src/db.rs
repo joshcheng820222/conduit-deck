@@ -38,6 +38,9 @@ pub struct TelegramSettingsRecord {
     pub report_frequency: String,
     pub report_hour: u8,
     pub report_interval_hours: u8,
+    pub report_times: Vec<String>,
+    pub sent_report_slots: Vec<String>,
+    pub last_report_total_bytes: Option<u64>,
     pub notify_traffic_spike: bool,
     pub traffic_spike_gb: u64,
 }
@@ -61,6 +64,9 @@ impl Default for TelegramSettingsRecord {
             report_frequency: "daily".to_string(),
             report_hour: 21,
             report_interval_hours: 12,
+            report_times: vec!["21:00".to_string()],
+            sent_report_slots: Vec::new(),
+            last_report_total_bytes: None,
             notify_traffic_spike: false,
             traffic_spike_gb: 50,
         }
@@ -102,6 +108,11 @@ impl Db {
         let db = Self { pool };
         db.migrate().await?;
         Ok(db)
+    }
+
+    #[cfg(test)]
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
     }
 
     async fn migrate(&self) -> Result<(), sqlx::Error> {
@@ -390,6 +401,9 @@ impl Db {
                 report_frequency TEXT NOT NULL DEFAULT 'daily',
                 report_hour INTEGER NOT NULL DEFAULT 21,
                 report_interval_hours INTEGER NOT NULL DEFAULT 12,
+                report_times_json TEXT NOT NULL DEFAULT '["21:00"]',
+                sent_report_slots_json TEXT NOT NULL DEFAULT '[]',
+                last_report_total_bytes INTEGER,
                 notify_traffic_spike INTEGER NOT NULL DEFAULT 0,
                 traffic_spike_gb INTEGER NOT NULL DEFAULT 50,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -398,6 +412,30 @@ impl Db {
         )
         .execute(&self.pool)
         .await?;
+
+        let tg_cols = sqlx::query("PRAGMA table_info(telegram_settings)")
+            .fetch_all(&self.pool)
+            .await?;
+        let tg_col_names: std::collections::HashSet<String> =
+            tg_cols.into_iter().map(|r| r.get::<String, _>("name")).collect();
+        for (col, ddl) in [
+            (
+                "report_times_json",
+                "ALTER TABLE telegram_settings ADD COLUMN report_times_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "sent_report_slots_json",
+                "ALTER TABLE telegram_settings ADD COLUMN sent_report_slots_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "last_report_total_bytes",
+                "ALTER TABLE telegram_settings ADD COLUMN last_report_total_bytes INTEGER",
+            ),
+        ] {
+            if !tg_col_names.contains(col) {
+                sqlx::query(ddl).execute(&self.pool).await?;
+            }
+        }
 
         sqlx::query(
             r#"
@@ -1236,6 +1274,7 @@ impl Db {
              active_start_hour, active_end_hour, notify_offline, notify_recovery, \
              offline_threshold_secs, alert_cooldown_mins, notify_listener_error, \
              notify_daily_report, report_frequency, report_hour, report_interval_hours, \
+             report_times_json, sent_report_slots_json, last_report_total_bytes, \
              notify_traffic_spike, traffic_spike_gb \
              FROM telegram_settings WHERE id = 1",
         )
@@ -1245,6 +1284,25 @@ impl Db {
         let Some(row) = row else {
             return Ok(TelegramSettingsRecord::default());
         };
+
+        let report_frequency: String = row.get("report_frequency");
+        let report_hour = (row.get::<i64, _>("report_hour").clamp(0, 23)) as u8;
+        let report_interval_hours = (row.get::<i64, _>("report_interval_hours").clamp(1, 24)) as u8;
+        let report_times_raw_json: String = row.get("report_times_json");
+        let stored_times: Vec<String> =
+            serde_json::from_str(&report_times_raw_json).unwrap_or_default();
+        let report_times = crate::notifier::resolve_effective_report_times(
+            &stored_times,
+            &report_frequency,
+            report_hour,
+            report_interval_hours,
+        );
+        let sent_slots_raw_json: String = row.get("sent_report_slots_json");
+        let sent_report_slots: Vec<String> =
+            serde_json::from_str(&sent_slots_raw_json).unwrap_or_default();
+        let last_report_total_bytes = row
+            .get::<Option<i64>, _>("last_report_total_bytes")
+            .and_then(|v| u64::try_from(v).ok());
 
         Ok(TelegramSettingsRecord {
             enabled: row.get::<i64, _>("enabled") != 0,
@@ -1260,9 +1318,12 @@ impl Db {
             alert_cooldown_mins: row.get::<i64, _>("alert_cooldown_mins").max(0) as u64,
             notify_listener_error: row.get::<i64, _>("notify_listener_error") != 0,
             notify_daily_report: row.get::<i64, _>("notify_daily_report") != 0,
-            report_frequency: row.get("report_frequency"),
-            report_hour: (row.get::<i64, _>("report_hour").clamp(0, 23)) as u8,
-            report_interval_hours: (row.get::<i64, _>("report_interval_hours").clamp(1, 24)) as u8,
+            report_frequency,
+            report_hour,
+            report_interval_hours,
+            report_times,
+            sent_report_slots,
+            last_report_total_bytes,
             notify_traffic_spike: row.get::<i64, _>("notify_traffic_spike") != 0,
             traffic_spike_gb: row.get::<i64, _>("traffic_spike_gb").max(1) as u64,
         })
@@ -1273,6 +1334,8 @@ impl Db {
         rec: &TelegramSettingsRecord,
     ) -> Result<(), sqlx::Error> {
         let now = Utc::now().to_rfc3339();
+        let report_times_json =
+            serde_json::to_string(&rec.report_times).unwrap_or_else(|_| "[\"21:00\"]".to_string());
         sqlx::query(
             r#"
             INSERT INTO telegram_settings (
@@ -1280,9 +1343,9 @@ impl Db {
                 active_start_hour, active_end_hour, notify_offline, notify_recovery,
                 offline_threshold_secs, alert_cooldown_mins, notify_listener_error,
                 notify_daily_report, report_frequency, report_hour, report_interval_hours,
-                notify_traffic_spike, traffic_spike_gb, updated_at
+                report_times_json, notify_traffic_spike, traffic_spike_gb, updated_at
             )
-            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 enabled = excluded.enabled,
                 bot_token = excluded.bot_token,
@@ -1300,6 +1363,7 @@ impl Db {
                 report_frequency = excluded.report_frequency,
                 report_hour = excluded.report_hour,
                 report_interval_hours = excluded.report_interval_hours,
+                report_times_json = excluded.report_times_json,
                 notify_traffic_spike = excluded.notify_traffic_spike,
                 traffic_spike_gb = excluded.traffic_spike_gb,
                 updated_at = excluded.updated_at
@@ -1321,9 +1385,30 @@ impl Db {
         .bind(&rec.report_frequency)
         .bind(rec.report_hour as i64)
         .bind(rec.report_interval_hours as i64)
+        .bind(&report_times_json)
         .bind(if rec.notify_traffic_spike { 1i64 } else { 0i64 })
         .bind(rec.traffic_spike_gb as i64)
         .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    pub async fn save_telegram_report_state(
+        &self,
+        sent_slots: &[String],
+        last_total_bytes: u64,
+    ) -> Result<(), sqlx::Error> {
+        let sent_json = serde_json::to_string(sent_slots).unwrap_or_else(|_| "[]".to_string());
+        let bytes_i64 = i64::try_from(last_total_bytes).unwrap_or(i64::MAX);
+        sqlx::query(
+            "UPDATE telegram_settings \
+             SET sent_report_slots_json = ?, last_report_total_bytes = ? \
+             WHERE id = 1",
+        )
+        .bind(&sent_json)
+        .bind(bytes_i64)
         .execute(&self.pool)
         .await?;
 

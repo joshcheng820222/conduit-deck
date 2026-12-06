@@ -349,6 +349,7 @@ export interface TelegramSettingsView {
   report_frequency: TelegramReportFrequency;
   report_hour: number;
   report_interval_hours: number;
+  report_times: string[];
   notify_traffic_spike: boolean;
   traffic_spike_gb: number;
   logs: TelegramLogEntry[];
@@ -372,6 +373,7 @@ export interface UpdateTelegramSettingsPayload {
   report_frequency: TelegramReportFrequency;
   report_hour: number;
   report_interval_hours: number;
+  report_times: string[];
   notify_traffic_spike: boolean;
   traffic_spike_gb: number;
 }

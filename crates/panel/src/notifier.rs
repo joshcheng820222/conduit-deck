@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc, Weekday};
+use chrono::{DateTime, FixedOffset, Timelike, Utc};
 use conduit_deck_shared::models::ForwardRule;
 use conduit_deck_shared::protocol::NodeView;
 use serde::Deserialize;
@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 use crate::db::Db;
 
 const TICK_INTERVAL_SECS: u64 = 15;
+pub const MAX_DAILY_REPORT_TIMES: usize = 4;
+const REPORT_GRACE_MINUTES: u16 = 5;
 
 #[derive(Debug, Default, Clone)]
 struct OfflineAlertState {
@@ -22,9 +24,8 @@ struct OfflineAlertState {
 struct NotifierState {
     offline_alerts: HashMap<i64, OfflineAlertState>,
     listener_error_fingerprints: HashMap<i64, String>,
-    last_report_date: Option<String>,
-    last_report_week: Option<String>,
-    last_interval_report_ts: Option<i64>,
+    sent_report_slots: HashSet<String>,
+    report_state_loaded: bool,
     last_report_total_bytes: Option<u64>,
     daily_spike_date: Option<String>,
     daily_spike_baseline_bytes: u64,
@@ -80,6 +81,166 @@ pub fn is_within_active_window(hour: u32, start_hour: u8, end_hour: u8) -> bool 
     } else {
         h >= start || h < end
     }
+}
+
+pub fn parse_report_time(raw: &str) -> Option<(u8, u8)> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    if !(1..=2).contains(&h_str.len())
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: u8 = h_str.parse().ok()?;
+    let minute: u8 = m_str.parse().ok()?;
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    Some((hour, minute))
+}
+
+pub fn normalize_report_times(raw_times: &[String]) -> Result<Vec<String>, String> {
+    if raw_times.is_empty() {
+        return Err("至少需要配置 1 个定时报告推送时刻".to_string());
+    }
+    if raw_times.len() > MAX_DAILY_REPORT_TIMES {
+        return Err(format!(
+            "定时流量报告每天最多支持 {} 次推送",
+            MAX_DAILY_REPORT_TIMES
+        ));
+    }
+
+    let mut seen = HashSet::new();
+    let mut parsed = Vec::with_capacity(raw_times.len());
+    for raw in raw_times {
+        let Some((h, m)) = parse_report_time(raw) else {
+            return Err(format!("推送时刻格式不正确（需为 HH:MM）：{}", raw.trim()));
+        };
+        if !seen.insert((h, m)) {
+            return Err("定时报告推送时刻不能重复".to_string());
+        }
+        parsed.push((h, m));
+    }
+
+    parsed.sort_unstable();
+    Ok(parsed
+        .into_iter()
+        .map(|(h, m)| format!("{h:02}:{m:02}"))
+        .collect())
+}
+
+pub fn resolve_effective_report_times(
+    stored_times: &[String],
+    report_frequency: &str,
+    report_hour: u8,
+    report_interval_hours: u8,
+) -> Vec<String> {
+    let mut parsed: Vec<(u8, u8)> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in stored_times {
+        if let Some(hm) = parse_report_time(raw) {
+            if seen.insert(hm) {
+                parsed.push(hm);
+            }
+        }
+    }
+    if !parsed.is_empty() {
+        parsed.sort_unstable();
+        parsed.truncate(MAX_DAILY_REPORT_TIMES);
+        return parsed
+            .into_iter()
+            .map(|(h, m)| format!("{h:02}:{m:02}"))
+            .collect();
+    }
+
+    if report_frequency == "interval_hours" {
+        match report_interval_hours {
+            0..=6 => vec![
+                "08:00".to_string(),
+                "12:00".to_string(),
+                "18:00".to_string(),
+                "22:00".to_string(),
+            ],
+            7..=8 => vec![
+                "09:00".to_string(),
+                "15:00".to_string(),
+                "21:00".to_string(),
+            ],
+            9..=12 => vec!["09:00".to_string(), "21:00".to_string()],
+            _ => vec![format!("{:02}:00", report_hour.min(23))],
+        }
+    } else {
+        vec![format!("{:02}:00", report_hour.min(23))]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DueReportSlot {
+    slot_key: String,
+    time_str: String,
+    slot_index: usize,
+    total_slots: usize,
+}
+
+fn prune_sent_slots_for_date(sent_slots: &mut HashSet<String>, local_date: &str) {
+    let prefix = format!("{local_date}@");
+    sent_slots.retain(|slot| slot.starts_with(&prefix));
+}
+
+fn find_due_report_slots(
+    local_now: DateTime<FixedOffset>,
+    report_times: &[String],
+    sent_slots: &HashSet<String>,
+    schedule_enabled: bool,
+    active_start_hour: u8,
+    active_end_hour: u8,
+) -> Vec<DueReportSlot> {
+    if schedule_enabled
+        && !is_within_active_window(local_now.hour(), active_start_hour, active_end_hour)
+    {
+        return Vec::new();
+    }
+
+    let local_date = local_now.format("%Y-%m-%d").to_string();
+    let now_minutes = (local_now.hour() as u16) * 60 + (local_now.minute() as u16);
+
+    let mut parsed: Vec<(u8, u8)> = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in report_times {
+        if let Some(hm) = parse_report_time(raw) {
+            if seen.insert(hm) {
+                parsed.push(hm);
+            }
+        }
+    }
+    parsed.sort_unstable();
+    parsed.truncate(MAX_DAILY_REPORT_TIMES);
+
+    let total_slots = parsed.len();
+    let mut due = Vec::new();
+    for (idx, (h, m)) in parsed.into_iter().enumerate() {
+        if schedule_enabled
+            && !is_within_active_window(h as u32, active_start_hour, active_end_hour)
+        {
+            continue;
+        }
+        let slot_minutes = (h as u16) * 60 + (m as u16);
+        if now_minutes >= slot_minutes && now_minutes - slot_minutes < REPORT_GRACE_MINUTES {
+            let time_str = format!("{h:02}:{m:02}");
+            let slot_key = format!("{local_date}@{time_str}");
+            if !sent_slots.contains(&slot_key) {
+                due.push(DueReportSlot {
+                    slot_key,
+                    time_str,
+                    slot_index: idx + 1,
+                    total_slots,
+                });
+            }
+        }
+    }
+    due
 }
 
 pub fn escape_html(input: &str) -> String {
@@ -394,14 +555,13 @@ impl TelegramNotifier {
 
         let local_date = local_now.format("%Y-%m-%d").to_string();
         let local_time_str = local_now.format("%Y-%m-%d %H:%M:%S").to_string();
-        let iso_week = local_now.iso_week();
-        let week_key = format!("{}-W{:02}", iso_week.year(), iso_week.week());
 
         let (total_up, total_down) = total_rule_bytes(&rules);
         let total_bytes = total_up.saturating_add(total_down);
         let live_node_ids: HashSet<i64> = nodes.iter().map(|n| n.node.id).collect();
 
         let mut pending: Vec<(&'static str, String, String)> = Vec::new();
+        let mut report_state_to_persist: Option<(Vec<String>, u64)> = None;
 
         {
             let mut st = self.state.lock().await;
@@ -415,12 +575,17 @@ impl TelegramNotifier {
                 st.daily_spike_baseline_bytes = total_bytes;
                 st.daily_spike_alerted = false;
             }
-            if settings.report_frequency == "interval_hours"
-                && st.last_interval_report_ts.is_none()
-            {
-                st.last_interval_report_ts = Some(now_ts);
-                st.last_report_total_bytes.get_or_insert(total_bytes);
+            if !st.report_state_loaded {
+                let prefix = format!("{local_date}@");
+                for slot in &settings.sent_report_slots {
+                    if slot.starts_with(&prefix) {
+                        st.sent_report_slots.insert(slot.clone());
+                    }
+                }
+                st.last_report_total_bytes = settings.last_report_total_bytes;
+                st.report_state_loaded = true;
             }
+            prune_sent_slots_for_date(&mut st.sent_report_slots, &local_date);
 
             // 1. Offline & Recovery notifications
             for nv in &nodes {
@@ -551,47 +716,44 @@ impl TelegramNotifier {
                 }
             }
 
-            // 3. Scheduled traffic report
-            if allowed && settings.notify_daily_report {
-                let due = match settings.report_frequency.as_str() {
-                    "weekly" => {
-                        local_now.weekday() == Weekday::Mon
-                            && (local_now.hour() as u8) == settings.report_hour
-                            && st.last_report_week.as_deref() != Some(week_key.as_str())
-                    }
-                    "interval_hours" => {
-                        let interval_secs =
-                            (settings.report_interval_hours.clamp(1, 24) as i64) * 3600;
-                        st.last_interval_report_ts
-                            .is_some_and(|prev| now_ts - prev >= interval_secs)
-                    }
-                    _ => {
-                        (local_now.hour() as u8) == settings.report_hour
-                            && st.last_report_date.as_deref() != Some(local_date.as_str())
-                    }
-                };
-                if due {
+            // 3. Scheduled traffic report (up to 4 custom daily times)
+            if settings.notify_daily_report {
+                let due_slots = find_due_report_slots(
+                    local_now,
+                    &settings.report_times,
+                    &st.sent_report_slots,
+                    settings.schedule_enabled,
+                    settings.active_start_hour,
+                    settings.active_end_hour,
+                );
+                for due in due_slots {
                     let delta = st
                         .last_report_total_bytes
                         .map(|prev| total_bytes.saturating_sub(prev));
                     st.last_report_total_bytes = Some(total_bytes);
-                    st.last_report_date = Some(local_date.clone());
-                    st.last_report_week = Some(week_key);
-                    st.last_interval_report_ts = Some(now_ts);
+                    st.sent_report_slots.insert(due.slot_key.clone());
 
-                    let title = match settings.report_frequency.as_str() {
-                        "weekly" => "每周流量周报",
-                        "interval_hours" => "定时流量简报",
-                        _ => "每日流量日报",
-                    };
                     let html = build_traffic_report_html(
-                        title,
+                        "定时流量报告",
                         &local_time_str,
                         &nodes,
                         &rules,
                         delta,
                     );
-                    pending.push(("report", format!("{title}（{local_date}）"), html));
+                    let summary = if due.total_slots > 1 {
+                        format!(
+                            "定时流量报告（{} {} · 第 {}/{} 次）",
+                            local_date, due.time_str, due.slot_index, due.total_slots
+                        )
+                    } else {
+                        format!("定时流量报告（{} {}）", local_date, due.time_str)
+                    };
+                    pending.push(("report", summary, html));
+
+                    let mut persisted_slots: Vec<String> =
+                        st.sent_report_slots.iter().cloned().collect();
+                    persisted_slots.sort();
+                    report_state_to_persist = Some((persisted_slots, total_bytes));
                 }
             }
 
@@ -622,6 +784,12 @@ impl TelegramNotifier {
                     );
                     pending.push(("traffic_spike", summary, html));
                 }
+            }
+        }
+
+        if let Some((slots, bytes)) = report_state_to_persist {
+            if let Err(e) = self.db.save_telegram_report_state(&slots, bytes).await {
+                tracing::warn!("failed to persist telegram report state: {}", e);
             }
         }
 
@@ -685,5 +853,255 @@ mod tests {
         assert_eq!(format_bytes_human(0), "0 B");
         assert_eq!(format_bytes_human(1536), "1.50 KB");
         assert_eq!(format_bytes_human(10 * 1024 * 1024 * 1024), "10.00 GB");
+    }
+
+    #[test]
+    fn parse_and_normalize_report_times_validates_and_sorts() {
+        assert_eq!(parse_report_time("08:05"), Some((8, 5)));
+        assert_eq!(parse_report_time(" 9:00 "), Some((9, 0)));
+        assert_eq!(parse_report_time("23:59"), Some((23, 59)));
+        assert_eq!(parse_report_time("24:00"), None);
+        assert_eq!(parse_report_time("12:60"), None);
+        assert_eq!(parse_report_time("12:5"), None);
+        assert_eq!(parse_report_time("abc"), None);
+
+        let normalized = normalize_report_times(&[
+            "22:30".to_string(),
+            "9:05".to_string(),
+            "18:00".to_string(),
+            "08:15".to_string(),
+        ])
+        .expect("4 valid distinct slots");
+        assert_eq!(normalized, vec!["08:15", "09:05", "18:00", "22:30"]);
+
+        // Empty list rejected
+        assert!(normalize_report_times(&[]).is_err());
+
+        // > 4 times rejected
+        assert!(normalize_report_times(&[
+            "08:00".to_string(),
+            "10:00".to_string(),
+            "12:00".to_string(),
+            "18:00".to_string(),
+            "21:00".to_string(),
+        ])
+        .is_err());
+
+        // Duplicate times rejected even with different padding
+        assert!(normalize_report_times(&["9:00".to_string(), "09:00".to_string()]).is_err());
+
+        // Invalid time rejected
+        assert!(normalize_report_times(&["25:00".to_string()]).is_err());
+    }
+
+    #[test]
+    fn resolve_effective_report_times_handles_stored_and_legacy_rows() {
+        // Explicit stored times take precedence, are sorted, deduped, and truncated to 4
+        assert_eq!(
+            resolve_effective_report_times(
+                &[
+                    "22:00".to_string(),
+                    "08:30".to_string(),
+                    "8:30".to_string(),
+                    "12:00".to_string(),
+                    "18:00".to_string(),
+                    "23:30".to_string(),
+                ],
+                "daily",
+                21,
+                12
+            ),
+            vec!["08:30", "12:00", "18:00", "22:00"]
+        );
+
+        // Legacy daily & weekly with custom report_hour
+        assert_eq!(
+            resolve_effective_report_times(&[], "daily", 7, 12),
+            vec!["07:00"]
+        );
+        assert_eq!(
+            resolve_effective_report_times(&[], "weekly", 10, 12),
+            vec!["10:00"]
+        );
+
+        // Legacy interval_hours migration
+        assert_eq!(
+            resolve_effective_report_times(&[], "interval_hours", 21, 6),
+            vec!["08:00", "12:00", "18:00", "22:00"]
+        );
+        assert_eq!(
+            resolve_effective_report_times(&[], "interval_hours", 21, 8),
+            vec!["09:00", "15:00", "21:00"]
+        );
+        assert_eq!(
+            resolve_effective_report_times(&[], "interval_hours", 21, 12),
+            vec!["09:00", "21:00"]
+        );
+        assert_eq!(
+            resolve_effective_report_times(&[], "interval_hours", 21, 24),
+            vec!["21:00"]
+        );
+    }
+
+    #[test]
+    fn find_due_report_slots_fires_up_to_4_slots_with_grace_window_quiet_hours_and_pruning() {
+        use chrono::TimeZone;
+
+        let tz = FixedOffset::east_opt(8 * 3600).unwrap();
+        let slots = vec![
+            "08:00".to_string(),
+            "12:15".to_string(),
+            "18:30".to_string(),
+            "22:45".to_string(),
+        ];
+        let mut sent = HashSet::new();
+
+        // Fire all 4 slots across one day, each once
+        let checks = [
+            (8, 0, Some("2026-12-06@08:00"), 1),
+            (12, 16, Some("2026-12-06@12:15"), 2),
+            (18, 30, Some("2026-12-06@18:30"), 3),
+            (22, 49, Some("2026-12-06@22:45"), 4),
+        ];
+        for (h, m, expected_key, expected_idx) in checks {
+            let now = tz.with_ymd_and_hms(2026, 12, 6, h, m, 0).unwrap();
+            let due = find_due_report_slots(now, &slots, &sent, false, 8, 23);
+            assert_eq!(due.len(), 1);
+            assert_eq!(due[0].slot_key, expected_key.unwrap());
+            assert_eq!(due[0].slot_index, expected_idx);
+            assert_eq!(due[0].total_slots, 4);
+            sent.insert(due[0].slot_key.clone());
+
+            // Repeating immediately should not duplicate
+            let again = find_due_report_slots(now, &slots, &sent, false, 8, 23);
+            assert!(again.is_empty());
+        }
+
+        // Next day: pruning old date drops yesterday's slots so they fire again
+        prune_sent_slots_for_date(&mut sent, "2026-12-07");
+        assert!(sent.is_empty());
+        let next_day = tz.with_ymd_and_hms(2026, 12, 7, 8, 0, 0).unwrap();
+        assert_eq!(
+            find_due_report_slots(next_day, &slots, &sent, false, 8, 23).len(),
+            1
+        );
+
+        // Grace window boundary for 09:00: 08:59 (no), 09:00 (yes), 09:04 (yes), 09:05 (no)
+        let nine = vec!["09:00".to_string()];
+        let empty = HashSet::new();
+        assert!(find_due_report_slots(
+            tz.with_ymd_and_hms(2026, 12, 6, 8, 59, 59).unwrap(),
+            &nine,
+            &empty,
+            false,
+            8,
+            23
+        )
+        .is_empty());
+        assert_eq!(
+            find_due_report_slots(
+                tz.with_ymd_and_hms(2026, 12, 6, 9, 4, 30).unwrap(),
+                &nine,
+                &empty,
+                false,
+                8,
+                23
+            )
+            .len(),
+            1
+        );
+        assert!(find_due_report_slots(
+            tz.with_ymd_and_hms(2026, 12, 6, 9, 5, 0).unwrap(),
+            &nine,
+            &empty,
+            false,
+            8,
+            23
+        )
+        .is_empty());
+
+        // Close slots (09:00 and 09:02) fire independently without duplicate 09:00 at 09:03
+        let close = vec!["09:00".to_string(), "09:02".to_string()];
+        let mut close_sent = HashSet::new();
+        let d1 = find_due_report_slots(
+            tz.with_ymd_and_hms(2026, 12, 6, 9, 0, 15).unwrap(),
+            &close,
+            &close_sent,
+            false,
+            8,
+            23,
+        );
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].time_str, "09:00");
+        close_sent.insert(d1[0].slot_key.clone());
+
+        let d2 = find_due_report_slots(
+            tz.with_ymd_and_hms(2026, 12, 6, 9, 3, 0).unwrap(),
+            &close,
+            &close_sent,
+            false,
+            8,
+            23,
+        );
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].time_str, "09:02");
+
+        // Quiet hours suppression (08:00..23:00):
+        // 02:00 suppressed; 07:58 suppressed even when ticked at 08:01 (no grace-window leak)
+        let quiet_slots = vec!["02:00".to_string(), "07:58".to_string()];
+        assert!(find_due_report_slots(
+            tz.with_ymd_and_hms(2026, 12, 6, 2, 0, 0).unwrap(),
+            &quiet_slots,
+            &empty,
+            true,
+            8,
+            23
+        )
+        .is_empty());
+        assert!(find_due_report_slots(
+            tz.with_ymd_and_hms(2026, 12, 6, 8, 1, 0).unwrap(),
+            &quiet_slots,
+            &empty,
+            true,
+            8,
+            23
+        )
+        .is_empty());
+
+        // Overnight active window (22:00..06:00) permits 23:30 and 05:30, blocks 06:00
+        let overnight_slots = vec!["05:30".to_string(), "06:00".to_string(), "23:30".to_string()];
+        assert_eq!(
+            find_due_report_slots(
+                tz.with_ymd_and_hms(2026, 12, 6, 23, 30, 0).unwrap(),
+                &overnight_slots,
+                &empty,
+                true,
+                22,
+                6
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            find_due_report_slots(
+                tz.with_ymd_and_hms(2026, 12, 6, 5, 30, 0).unwrap(),
+                &overnight_slots,
+                &empty,
+                true,
+                22,
+                6
+            )
+            .len(),
+            1
+        );
+        assert!(find_due_report_slots(
+            tz.with_ymd_and_hms(2026, 12, 6, 6, 0, 0).unwrap(),
+            &overnight_slots,
+            &empty,
+            true,
+            22,
+            6
+        )
+        .is_empty());
     }
 }

@@ -10,7 +10,6 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
-  TelegramReportFrequency,
   TelegramSettingsView,
   UpdateTelegramSettingsPayload,
 } from '../api/types';
@@ -36,9 +35,42 @@ const TIMEZONE_OPTIONS = [
 ];
 
 const HOURS = Array.from({ length: 24 }, (_, h) => h);
+const MINUTES = Array.from({ length: 60 }, (_, m) => m);
+const REPORT_COUNT_OPTIONS = [1, 2, 3, 4] as const;
+const DEFAULT_REPORT_TIMES: Record<number, string[]> = {
+  1: ['21:00'],
+  2: ['09:00', '21:00'],
+  3: ['09:00', '15:00', '21:00'],
+  4: ['08:00', '12:00', '18:00', '22:00'],
+};
 
 function hourLabel(hour: number): string {
   return `${String(hour).padStart(2, '0')}:00`;
+}
+
+function formatTimeSlot(hour: number, minute: number): string {
+  const h = Math.min(23, Math.max(0, Math.trunc(hour) || 0));
+  const m = Math.min(59, Math.max(0, Math.trunc(minute) || 0));
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function parseTimeSlot(slot: string): { hour: number; minute: number } {
+  const [rawH, rawM] = slot.split(':');
+  const h = Number(rawH);
+  const m = Number(rawM);
+  return {
+    hour: Number.isInteger(h) && h >= 0 && h <= 23 ? h : 21,
+    minute: Number.isInteger(m) && m >= 0 && m <= 59 ? m : 0,
+  };
+}
+
+function isWithinActiveWindow(hour: number, startHour: number, endHour: number): boolean {
+  const h = ((hour % 24) + 24) % 24;
+  const start = Math.min(23, Math.max(0, startHour));
+  const end = Math.min(23, Math.max(0, endHour));
+  if (start === end) return true;
+  if (start < end) return h >= start && h < end;
+  return h >= start || h < end;
 }
 
 function eventLabel(eventType: string): string {
@@ -89,9 +121,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
   const [notifyListenerError, setNotifyListenerError] = useState(true);
 
   const [notifyReport, setNotifyReport] = useState(true);
-  const [reportFreq, setReportFreq] = useState<TelegramReportFrequency>('daily');
-  const [reportHour, setReportHour] = useState(21);
-  const [reportIntervalHours, setReportIntervalHours] = useState(12);
+  const [reportTimes, setReportTimes] = useState<string[]>(['21:00']);
 
   const [notifySpike, setNotifySpike] = useState(false);
   const [spikeGb, setSpikeGb] = useState(50);
@@ -110,9 +140,11 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
     setCooldownMins(view.alert_cooldown_mins);
     setNotifyListenerError(view.notify_listener_error);
     setNotifyReport(view.notify_daily_report);
-    setReportFreq(view.report_frequency);
-    setReportHour(view.report_hour);
-    setReportIntervalHours(view.report_interval_hours);
+    const nextTimes =
+      Array.isArray(view.report_times) && view.report_times.length > 0
+        ? view.report_times.slice(0, 4)
+        : [hourLabel(view.report_hour ?? 21)];
+    setReportTimes(nextTimes);
     setNotifySpike(view.notify_traffic_spike);
     setSpikeGb(view.traffic_spike_gb);
     setBotToken('');
@@ -138,6 +170,52 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
     loadSettings();
   }, [loadSettings]);
 
+  const handleReportCountChange = (nextCount: number) => {
+    if (nextCount === reportTimes.length) return;
+    const currentDefaults = DEFAULT_REPORT_TIMES[reportTimes.length];
+    const isUsingDefaults =
+      Boolean(currentDefaults) &&
+      reportTimes.length === currentDefaults.length &&
+      reportTimes.every((t, i) => t === currentDefaults[i]);
+
+    if (isUsingDefaults) {
+      setReportTimes([...DEFAULT_REPORT_TIMES[nextCount]]);
+      return;
+    }
+
+    if (nextCount < reportTimes.length) {
+      setReportTimes(reportTimes.slice(0, nextCount));
+      return;
+    }
+
+    const next = [...reportTimes];
+    const candidates = [
+      ...DEFAULT_REPORT_TIMES[nextCount],
+      '08:00',
+      '09:00',
+      '12:00',
+      '15:00',
+      '18:00',
+      '21:00',
+      '22:00',
+      ...HOURS.map(hourLabel),
+    ];
+    for (const candidate of candidates) {
+      if (next.length >= nextCount) break;
+      if (!next.includes(candidate)) {
+        next.push(candidate);
+      }
+    }
+    setReportTimes(next);
+  };
+
+  const handleReportSlotChange = (index: number, hour: number, minute: number) => {
+    const nextSlot = formatTimeSlot(hour, minute);
+    setReportTimes((prev) => prev.map((item, idx) => (idx === index ? nextSlot : item)));
+  };
+
+  const hasDuplicateReportTimes = new Set(reportTimes).size !== reportTimes.length;
+
   const buildPayload = (): UpdateTelegramSettingsPayload => ({
     enabled,
     bot_token: botToken.trim() ? botToken.trim() : null,
@@ -153,15 +231,20 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
     alert_cooldown_mins: Math.max(0, Number(cooldownMins) || 0),
     notify_listener_error: notifyListenerError,
     notify_daily_report: notifyReport,
-    report_frequency: reportFreq,
-    report_hour: reportHour,
-    report_interval_hours: Math.min(24, Math.max(1, Number(reportIntervalHours) || 12)),
+    report_frequency: 'daily',
+    report_hour: parseTimeSlot(reportTimes[0] ?? '21:00').hour,
+    report_interval_hours: 12,
+    report_times: reportTimes,
     notify_traffic_spike: notifySpike,
     traffic_spike_gb: Math.max(1, Number(spikeGb) || 50),
   });
 
   const handleSave = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (hasDuplicateReportTimes) {
+      onNotify('err', '定时流量报告的推送时刻不能重复，请修改后再保存');
+      return;
+    }
     setSaving(true);
     try {
       const updated = await api.updateTelegramSettings(buildPayload());
@@ -197,6 +280,10 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
   };
 
   const handleReportNow = async () => {
+    if (hasDuplicateReportTimes) {
+      onNotify('err', '定时流量报告的推送时刻不能重复，请修改后再保存');
+      return;
+    }
     setReporting(true);
     try {
       // Save any pending configuration edits cleanly before generating the report
@@ -599,7 +686,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
         {/* 3. Scheduled traffic report */}
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="rounded-md border p-4 space-y-3"
+          className="rounded-md border p-4 space-y-3.5"
         >
           <label className="flex items-start gap-2.5 cursor-pointer">
             <input
@@ -613,64 +700,139 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
                 定时流量报告
               </span>
               <span className="block text-[11.5px] text-[var(--text-muted)]">
-                汇总在线/离线节点、活跃连接数、本周期新增流量、累计总流量与规则流量 Top 5 排行。
+                汇总在线/离线节点、活跃连接数、本周期新增流量、累计总流量与规则流量 Top 5 排行（每天最多推送 4 次）。
               </span>
             </span>
           </label>
 
-          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+          <div className="space-y-3">
             <div>
-              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                发送频率
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1.5">
+                每日推送次数（最多 4 次）
               </label>
-              <select
-                className="rd-input"
-                disabled={!notifyReport}
-                value={reportFreq}
-                onChange={(e) =>
-                  setReportFreq(e.target.value as TelegramReportFrequency)
-                }
-              >
-                <option value="daily">每日定时发送</option>
-                <option value="weekly">每周一发送周报</option>
-                <option value="interval_hours">每隔 N 小时发送一次</option>
-              </select>
+              <div className="flex flex-wrap gap-1.5">
+                {REPORT_COUNT_OPTIONS.map((count) => {
+                  const active = reportTimes.length === count;
+                  return (
+                    <button
+                      key={count}
+                      type="button"
+                      disabled={!notifyReport}
+                      onClick={() => handleReportCountChange(count)}
+                      style={{
+                        backgroundColor: active
+                          ? 'var(--accent-soft)'
+                          : 'var(--bg-muted)',
+                        color: active
+                          ? 'var(--accent-soft-fg)'
+                          : 'var(--text-secondary)',
+                        borderColor: active ? 'var(--accent)' : 'var(--border)',
+                      }}
+                      className="rounded border px-3 py-1.5 text-[12px] font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {count} 次/天
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
-            {reportFreq === 'interval_hours' ? (
-              <div>
-                <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                  间隔小时数（1–24 小时）
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={24}
-                  disabled={!notifyReport}
-                  className="rd-input font-mono"
-                  value={reportIntervalHours}
-                  onChange={(e) => setReportIntervalHours(Number(e.target.value))}
-                />
+            <div>
+              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1.5">
+                通知时间维护（24 小时制 HH:MM）
+              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {(() => {
+                  const slotCounts = new Map<string, number>();
+                  for (const t of reportTimes) {
+                    slotCounts.set(t, (slotCounts.get(t) ?? 0) + 1);
+                  }
+                  return reportTimes.map((slot, idx) => {
+                    const { hour, minute } = parseTimeSlot(slot);
+                    const isDuplicate = (slotCounts.get(slot) ?? 0) > 1;
+                    const outsideActiveWindow =
+                      notifyReport &&
+                      scheduleEnabled &&
+                      !isWithinActiveWindow(hour, startHour, endHour);
+
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          borderColor: isDuplicate
+                            ? 'var(--err)'
+                            : outsideActiveWindow
+                              ? 'var(--warn)'
+                              : 'var(--border)',
+                          backgroundColor: 'var(--bg-canvas)',
+                        }}
+                        className="rounded-md border p-3 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                            第 {idx + 1} 次
+                          </span>
+                          {isDuplicate ? (
+                            <span className="text-[11px] font-medium text-[var(--err)]">
+                              推送时刻重复，请调整
+                            </span>
+                          ) : outsideActiveWindow ? (
+                            <span className="text-[11px] font-medium text-[var(--warn)]">
+                              处于免打扰时段，该时刻将跳过
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                              {slot}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <select
+                            aria-label={`第 ${idx + 1} 次小时`}
+                            className="rd-input font-mono flex-1"
+                            disabled={!notifyReport}
+                            value={hour}
+                            onChange={(e) =>
+                              handleReportSlotChange(idx, Number(e.target.value), minute)
+                            }
+                          >
+                            {HOURS.map((h) => (
+                              <option key={h} value={h}>
+                                {String(h).padStart(2, '0')} 时
+                              </option>
+                            ))}
+                          </select>
+                          <span className="font-mono text-[13px] font-semibold text-[var(--text-secondary)]">
+                            :
+                          </span>
+                          <select
+                            aria-label={`第 ${idx + 1} 次分钟`}
+                            className="rd-input font-mono flex-1"
+                            disabled={!notifyReport}
+                            value={minute}
+                            onChange={(e) =>
+                              handleReportSlotChange(idx, hour, Number(e.target.value))
+                            }
+                          >
+                            {MINUTES.map((m) => (
+                              <option key={m} value={m}>
+                                {String(m).padStart(2, '0')} 分
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                    );
+                  });
+                })()}
               </div>
-            ) : (
-              <div>
-                <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                  推送时刻（需落在允许时间段内）
-                </label>
-                <select
-                  className="rd-input font-mono"
-                  disabled={!notifyReport}
-                  value={reportHour}
-                  onChange={(e) => setReportHour(Number(e.target.value))}
-                >
-                  {HOURS.map((h) => (
-                    <option key={h} value={h}>
-                      {hourLabel(h)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+            </div>
+
+            <p className="text-[11.5px] text-[var(--text-muted)]">
+              {notifyReport
+                ? `每天按 UTC${timezoneOffset >= 0 ? `+${timezoneOffset}` : timezoneOffset} 共推送 ${reportTimes.length} 次：${[...reportTimes].sort().join('、')}（保存时自动按时间升序排列）。`
+                : `定时流量报告当前已关闭；开启后将按以上 ${reportTimes.length} 个时刻推送。`}
+            </p>
           </div>
         </div>
 
