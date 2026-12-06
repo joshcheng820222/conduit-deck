@@ -6,6 +6,7 @@ mod db;
 mod hub;
 mod mcp;
 mod notifier;
+mod quota;
 mod telemetry;
 
 use std::sync::atomic::AtomicU64;

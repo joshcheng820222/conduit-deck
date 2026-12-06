@@ -17,7 +17,8 @@ use tokio_tungstenite::WebSocketStream;
 use crate::config::NodeConfig;
 use crate::forwarder::manager::ForwarderManager;
 use crate::metrics::{
-    collect_interfaces, collect_occupied_ports, ConnectionTracker, MetricsCollector, TrafficCounter,
+    collect_interfaces, collect_occupied_ports, ConnectionTracker, MetricsCollector,
+    NicTrafficCollector, TrafficCounter,
 };
 use crate::probe::LatencyProber;
 use crate::proxy::connect_tcp_via_proxy;
@@ -303,6 +304,7 @@ pub async fn run_poll_and_report_loop(
 ) {
     let mut collector = MetricsCollector::new();
     let mut security = crate::security::SecurityHealthCollector::new();
+    let mut nic_traffic = NicTrafficCollector::new();
     let mut ticker = tokio::time::interval(Duration::from_secs(poll_interval));
 
     loop {
@@ -326,6 +328,7 @@ pub async fn run_poll_and_report_loop(
             (errs, mgr.applied_revision())
         };
         let traffic = counter.drain_deltas();
+        let nic_delta = nic_traffic.peek_delta();
         let (occupied_tcp_ports, occupied_udp_ports) = collect_occupied_ports();
         let rule_latencies = prober.snapshot().await;
         let report = NodeStatusReport {
@@ -343,10 +346,19 @@ pub async fn run_poll_and_report_loop(
             security_health,
             terminal_disabled: client.cfg.disable_terminal,
             applied_revision,
+            nic_rx_delta: nic_delta.map(|(rx, _)| rx),
+            nic_tx_delta: nic_delta.map(|(_, tx)| tx),
         };
 
-        if let Err(e) = client.report_status(&report).await {
-            tracing::warn!("status report failed: {}", e);
+        match client.report_status(&report).await {
+            Ok(()) => {
+                if let Some((rx, tx)) = nic_delta {
+                    nic_traffic.commit_reported(rx, tx);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("status report failed: {}", e);
+            }
         }
     }
 }

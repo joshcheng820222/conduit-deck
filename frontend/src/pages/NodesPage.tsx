@@ -23,11 +23,17 @@ import type {
   NodeView,
 } from '../api/types';
 import {
+  formatBytes,
   formatMbps,
   formatNodeHealthMetrics,
+  formatQuotaPct,
+  formatQuotaSchedule,
   formatUptime,
+  quotaToneColor,
   roleBadgeTone,
   roleLabel,
+  trafficCountModeShort,
+  trafficCycleLabel,
 } from '../utils/format';
 import {
   buildNodeUninstallSnippet,
@@ -56,7 +62,11 @@ interface NodesPageProps {
 const TARGET_NODE_VERSION = '1.2.0';
 
 function isNodeOutdated(n: NodeView): boolean {
-  return !n.security_health || n.node_version !== TARGET_NODE_VERSION;
+  return (
+    !n.security_health ||
+    n.node_version !== TARGET_NODE_VERSION ||
+    n.traffic_quota?.source === 'forward_fallback'
+  );
 }
 
 function usageBarColor(pct: number): string {
@@ -548,6 +558,69 @@ export function NodesPage({
                     </div>
                   </div>
 
+                  {/* Traffic Quota Progress */}
+                  {n.traffic_quota && (
+                    <div
+                      style={{
+                        borderColor: 'var(--border)',
+                        backgroundColor: 'var(--bg-canvas)',
+                      }}
+                      className="rounded-md border px-2.5 py-2 font-mono text-[11px] tabular"
+                    >
+                      {n.traffic_quota.cycle === 'unlimited' ? (
+                        <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
+                          <span>流量额度 · 无限</span>
+                          <span className="text-[var(--text-primary)]">
+                            累计 {formatBytes(n.traffic_quota.used_bytes)}
+                          </span>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span className="text-[var(--text-secondary)] truncate">
+                              {trafficCycleLabel(n.traffic_quota.cycle)} ·{' '}
+                              {trafficCountModeShort(n.traffic_quota.count_mode)} ·{' '}
+                              {formatQuotaSchedule(n.traffic_quota)}
+                            </span>
+                            <span
+                              className="font-semibold shrink-0"
+                              style={{ color: quotaToneColor(n.traffic_quota.usage_pct) }}
+                            >
+                              {n.traffic_quota.usage_pct !== null
+                                ? formatQuotaPct(n.traffic_quota.usage_pct)
+                                : '—'}
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-muted)]">
+                            <div
+                              className="h-full rounded-full transition-all"
+                              style={{
+                                width: `${Math.min(
+                                  100,
+                                  Math.max(n.traffic_quota.usage_pct ?? 0, 2),
+                                )}%`,
+                                backgroundColor: quotaToneColor(n.traffic_quota.usage_pct),
+                              }}
+                            />
+                          </div>
+                          <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-[var(--text-muted)]">
+                            <span>
+                              {formatBytes(n.traffic_quota.used_bytes)} /{' '}
+                              {formatBytes(n.traffic_quota.limit_bytes ?? 0)}
+                            </span>
+                            <span>
+                              {n.traffic_quota.days_until_reset === 0
+                                ? '今日重置'
+                                : n.traffic_quota.days_until_reset !== null
+                                  ? `${n.traffic_quota.days_until_reset}天后重置`
+                                  : ''}
+                            </span>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+
                   {/* Addresses & NICs */}
                   <div className="space-y-1 font-mono text-[11.5px]">
                     <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
@@ -800,6 +873,23 @@ export function NodesPage({
                         </div>
                       ) : (
                         <span className="text-[var(--text-muted)]">节点离线</span>
+                      )}
+                      {n.traffic_quota && n.traffic_quota.cycle !== 'unlimited' && (
+                        <div className="mt-1 flex items-center gap-1.5 text-[11px]">
+                          <span
+                            className="font-semibold"
+                            style={{ color: quotaToneColor(n.traffic_quota.usage_pct) }}
+                          >
+                            {n.traffic_quota.usage_pct !== null
+                              ? formatQuotaPct(n.traffic_quota.usage_pct)
+                              : '—'}
+                          </span>
+                          <span className="text-[var(--text-muted)]">
+                            {formatBytes(n.traffic_quota.used_bytes)}/
+                            {formatBytes(n.traffic_quota.limit_bytes ?? 0)} (
+                            {trafficCountModeShort(n.traffic_quota.count_mode)})
+                          </span>
+                        </div>
                       )}
                       {n.listener_errors.length > 0 && (
                         <div className="mt-1 flex items-center gap-1 text-[11.5px] text-[var(--err)]">

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Gauge,
   Maximize2,
   Minimize2,
   Plus,
@@ -16,12 +17,18 @@ import type {
 } from '../api/types';
 import {
   formatBytes,
+  formatQuotaPct,
+  formatQuotaSchedule,
   formatRate,
   lbLabel,
   protocolLabel,
+  quotaToneColor,
   roleBadgeTone,
   roleLabel,
+  trafficCountModeShort,
+  trafficCycleLabel,
 } from '../utils/format';
+import { TrafficQuotaRing } from '../components/TrafficQuotaRing';
 import { Badge, EmptyState } from '../components/ui';
 
 type FlowFilter = 'all' | 'active' | 'ix';
@@ -419,6 +426,273 @@ function ThroughputHistoryChart({
           </svg>
         )}
       </div>
+    </section>
+  );
+}
+
+function NodeQuotaDialsSection({
+  nodes,
+  onEditNode,
+}: {
+  nodes: NodeView[];
+  onEditNode: (node: NodeView) => void;
+}) {
+  const [quotaFilter, setQuotaFilter] = useState<'all' | 'limited'>('all');
+
+  const limitedCount = useMemo(
+    () => nodes.filter((n) => n.traffic_quota?.cycle !== 'unlimited').length,
+    [nodes],
+  );
+
+  const warnCount = useMemo(
+    () =>
+      nodes.filter((n) => {
+        const pct = n.traffic_quota?.usage_pct;
+        return pct !== null && pct !== undefined && pct >= 75 && pct < 90;
+      }).length,
+    [nodes],
+  );
+
+  const critCount = useMemo(
+    () =>
+      nodes.filter((n) => {
+        const pct = n.traffic_quota?.usage_pct;
+        return pct !== null && pct !== undefined && pct >= 90;
+      }).length,
+    [nodes],
+  );
+
+  const sortedNodes = useMemo(() => {
+    const base =
+      quotaFilter === 'limited'
+        ? nodes.filter((n) => n.traffic_quota?.cycle !== 'unlimited')
+        : nodes;
+    return [...base].sort((a, b) => {
+      const qa = a.traffic_quota;
+      const qb = b.traffic_quota;
+      const aLimited = qa?.cycle !== 'unlimited' && qa?.usage_pct !== null;
+      const bLimited = qb?.cycle !== 'unlimited' && qb?.usage_pct !== null;
+      if (aLimited !== bLimited) return aLimited ? -1 : 1;
+      if (aLimited && bLimited) {
+        const diff = (qb?.usage_pct ?? 0) - (qa?.usage_pct ?? 0);
+        if (Math.abs(diff) > 1e-6) return diff;
+      }
+      const usedDiff = (qb?.used_bytes ?? 0) - (qa?.used_bytes ?? 0);
+      if (usedDiff !== 0) return usedDiff;
+      return a.id - b.id;
+    });
+  }, [nodes, quotaFilter]);
+
+  if (nodes.length === 0) return null;
+
+  return (
+    <section className="rd-surface px-4 py-3.5 sm:px-5 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <Gauge className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
+          <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+            节点流量额度
+          </h2>
+          <Badge tone="neutral" className="font-mono text-[11px]">
+            {sortedNodes.length} 台
+          </Badge>
+          {critCount > 0 && (
+            <Badge tone="err" className="font-mono text-[11px]">
+              {critCount} 台告警
+            </Badge>
+          )}
+          {warnCount > 0 && (
+            <Badge tone="warn" className="font-mono text-[11px]">
+              {warnCount} 台注意
+            </Badge>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <span className="hidden md:inline text-[11.5px] text-[var(--text-muted)]">
+            点击圆盘卡片可调整节点额度或账单周期
+          </span>
+          <div
+            style={{
+              backgroundColor: 'var(--bg-muted)',
+              borderColor: 'var(--border)',
+            }}
+            className="inline-flex rounded-md border p-0.5 text-[11.5px]"
+          >
+            <button
+              type="button"
+              onClick={() => setQuotaFilter('all')}
+              style={{
+                backgroundColor: quotaFilter === 'all' ? 'var(--bg-surface)' : 'transparent',
+                color: quotaFilter === 'all' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              }}
+              className="rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+            >
+              全部节点 ({nodes.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setQuotaFilter('limited')}
+              style={{
+                backgroundColor:
+                  quotaFilter === 'limited' ? 'var(--bg-surface)' : 'transparent',
+                color:
+                  quotaFilter === 'limited' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              }}
+              className="rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+            >
+              仅限额节点 ({limitedCount})
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {sortedNodes.length === 0 ? (
+        <div
+          style={{ borderColor: 'var(--border)' }}
+          className="rounded-md border border-dashed px-4 py-6 text-center text-[12.5px] text-[var(--text-muted)]"
+        >
+          暂无配置月度或年度限额的节点；可在「节点管理」中编辑节点设置流量额度与账单日。
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
+          {sortedNodes.map((n) => {
+            const q = n.traffic_quota ?? {
+              cycle: n.traffic_quota_cycle || 'unlimited',
+              count_mode: n.traffic_count_mode || 'bidirectional',
+              limit_bytes: n.traffic_limit_bytes,
+              used_bytes: 0,
+              rx_bytes: 0,
+              tx_bytes: 0,
+              offset_bytes: 0,
+              usage_pct: null,
+              reset_day: n.traffic_reset_day || 1,
+              reset_month: n.traffic_reset_month || 1,
+              cycle_start: null,
+              cycle_end: null,
+              days_until_reset: null,
+              source: 'none',
+            };
+            const isUnlimited = q.cycle === 'unlimited';
+            const pct = q.usage_pct;
+            const borderTone =
+              !isUnlimited && pct !== null && pct >= 90
+                ? 'var(--err)'
+                : !isUnlimited && pct !== null && pct >= 75
+                  ? 'var(--warn)'
+                  : 'var(--border)';
+
+            const txCounted = q.count_mode === 'outbound' || q.count_mode === 'bidirectional';
+            const rxCounted = q.count_mode === 'inbound' || q.count_mode === 'bidirectional';
+
+            return (
+              <button
+                key={n.id}
+                type="button"
+                onClick={() => onEditNode(n)}
+                style={{
+                  borderColor: borderTone,
+                  backgroundColor: 'var(--bg-canvas)',
+                }}
+                className="group w-full rounded-lg border p-3.5 text-left transition-colors hover:bg-[var(--bg-muted)]/55 cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: n.online ? 'var(--ok)' : 'var(--border-strong)',
+                      }}
+                    />
+                    <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                      {n.name}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Badge tone={roleBadgeTone(n.role)}>{roleLabel(n.role)}</Badge>
+                    <Badge tone="neutral">
+                      {isUnlimited
+                        ? '无限'
+                        : `${trafficCycleLabel(q.cycle)}·${trafficCountModeShort(q.count_mode)}`}
+                    </Badge>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3.5">
+                  <TrafficQuotaRing
+                    pct={pct}
+                    unlimited={isUnlimited}
+                    size={90}
+                    strokeWidth={8}
+                  />
+
+                  <div className="min-w-0 flex-1 space-y-1.5 font-mono tabular">
+                    {isUnlimited ? (
+                      <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        累计 {formatBytes(q.used_bytes)}
+                      </div>
+                    ) : (
+                      <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        <span
+                          style={{
+                            color:
+                              pct !== null && pct >= 75
+                                ? quotaToneColor(pct)
+                                : 'var(--text-primary)',
+                          }}
+                        >
+                          {formatBytes(q.used_bytes)}
+                        </span>{' '}
+                        <span className="font-normal text-[11.5px] text-[var(--text-muted)]">
+                          / {formatBytes(q.limit_bytes ?? 0)}
+                        </span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
+                      <span
+                        style={{
+                          color: txCounted ? 'var(--accent)' : 'var(--text-muted)',
+                          opacity: txCounted ? 1 : 0.75,
+                        }}
+                      >
+                        ↑出 {formatBytes(q.tx_bytes)}
+                      </span>
+                      <span
+                        style={{
+                          color: rxCounted ? 'var(--ok)' : 'var(--text-muted)',
+                          opacity: rxCounted ? 1 : 0.75,
+                        }}
+                      >
+                        ↓入 {formatBytes(q.rx_bytes)}
+                      </span>
+                    </div>
+
+                    <div className="truncate text-[11px] text-[var(--text-muted)]">
+                      {!isUnlimited && q.cycle_start && q.cycle_end ? (
+                        <>
+                          {q.cycle_start.slice(5)} ~ {q.cycle_end.slice(5)} ·{' '}
+                          {q.days_until_reset === 0
+                            ? '今日重置'
+                            : `${q.days_until_reset ?? '—'}天后重置`}
+                        </>
+                      ) : (
+                        formatQuotaSchedule(q)
+                      )}
+                    </div>
+
+                    {q.source === 'forward_fallback' && (
+                      <div className="truncate text-[10.5px] text-[var(--warn)]">
+                        转发回退估算 · 升级节点获真实网卡统计
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </section>
   );
 }
@@ -1111,6 +1385,10 @@ export function TrafficFlowPage({
             </button>
           }
         />
+
+        {nodes.length > 0 && (
+          <NodeQuotaDialsSection nodes={nodes} onEditNode={onEditNode} />
+        )}
       </div>
     );
   }
@@ -1238,6 +1516,9 @@ export function TrafficFlowPage({
 
       {/* Live 10-minute Throughput Chart */}
       <ThroughputHistoryChart history={live?.history ?? []} />
+
+      {/* Per-Node Traffic Quota Dials */}
+      <NodeQuotaDialsSection nodes={nodes} onEditNode={onEditNode} />
 
       {/* Hero Live SVG Topology Canvas */}
       <section className="rd-surface overflow-hidden">
@@ -1683,6 +1964,22 @@ export function TrafficFlowPage({
               <span className="font-mono tabular" style={{ color: 'var(--accent)' }}>
                 ↑ {formatRate(hoveredNodeRate?.upload_bps ?? 0)}
               </span>
+              {hoveredNode.traffic_quota &&
+                hoveredNode.traffic_quota.cycle !== 'unlimited' && (
+                  <span
+                    className="font-mono tabular"
+                    style={{
+                      color: quotaToneColor(hoveredNode.traffic_quota.usage_pct),
+                    }}
+                  >
+                    额度 {formatBytes(hoveredNode.traffic_quota.used_bytes)} /{' '}
+                    {formatBytes(hoveredNode.traffic_quota.limit_bytes ?? 0)} (
+                    {hoveredNode.traffic_quota.usage_pct !== null
+                      ? formatQuotaPct(hoveredNode.traffic_quota.usage_pct)
+                      : '—'}
+                    )
+                  </span>
+                )}
             </div>
           ) : (
             <span className="text-[var(--text-muted)]">

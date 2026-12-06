@@ -351,7 +351,8 @@ fn redact_node_view(v: &conduit_deck_shared::protocol::NodeView) -> Value {
         "interfaces": v.runtime.interfaces,
         "listener_errors": v.runtime.listener_errors,
         "security_health": v.runtime.security_health,
-        "rule_count": v.rule_count
+        "rule_count": v.rule_count,
+        "traffic_quota": v.traffic_quota
     })
 }
 
@@ -646,6 +647,12 @@ mod tests {
                     proxy_username: String::new(),
                     proxy_password: "secret-proxy-password".into(),
                     disable_terminal: false,
+                    traffic_quota_cycle: Default::default(),
+                    traffic_limit_bytes: None,
+                    traffic_count_mode: Default::default(),
+                    traffic_reset_day: 1,
+                    traffic_reset_month: 1,
+                    initial_used_bytes: None,
                 },
                 "node-secret-token",
             )

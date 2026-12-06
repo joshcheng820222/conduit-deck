@@ -3,8 +3,11 @@ import type {
   LoadBalanceStrategy,
   NodeRole,
   NodeSecurityHealth,
+  NodeTrafficQuotaUsage,
   Protocol,
   RuleGroup,
+  TrafficCountMode,
+  TrafficQuotaCycle,
 } from '../api/types';
 
 export function formatBytes(bytes: number): string {
@@ -126,4 +129,61 @@ export function formatNodeHealthMetrics(h: NodeSecurityHealth, nodeLabel?: strin
     `${prefix}SYN_RECV: ${h.syn_recv} · SYN Cookie: ${h.syncookies_per_sec}/s`,
     `${prefix}UDP 异常: ${h.udp_no_ports_per_sec}/s · TCP 失败: ${h.tcp_attempt_fails_per_sec}/s · SSH 扫段: ${h.ssh_scan_per_min}次/分`,
   ];
+}
+
+export function trafficCycleLabel(cycle: TrafficQuotaCycle): string {
+  switch (cycle) {
+    case 'monthly':
+      return '月度';
+    case 'yearly':
+      return '年度';
+    case 'unlimited':
+    default:
+      return '无限';
+  }
+}
+
+export function trafficCountModeLabel(mode: TrafficCountMode): string {
+  switch (mode) {
+    case 'outbound':
+      return '单向 · 出站';
+    case 'inbound':
+      return '单向 · 入站';
+    case 'bidirectional':
+    default:
+      return '双向 (出+入)';
+  }
+}
+
+export function trafficCountModeShort(mode: TrafficCountMode): string {
+  switch (mode) {
+    case 'outbound':
+      return '出站';
+    case 'inbound':
+      return '入站';
+    case 'bidirectional':
+    default:
+      return '双向';
+  }
+}
+
+export function quotaToneColor(pct: number | null): string {
+  if (pct === null) return 'var(--border-strong)';
+  if (pct >= 90) return 'var(--err)';
+  if (pct >= 75) return 'var(--warn)';
+  return 'var(--ok)';
+}
+
+export function formatQuotaPct(pct: number): string {
+  if (!Number.isFinite(pct) || pct <= 0) return '0.0%';
+  if (pct >= 100) return `${pct.toFixed(0)}%`;
+  return `${pct.toFixed(1)}%`;
+}
+
+export function formatQuotaSchedule(q: NodeTrafficQuotaUsage): string {
+  if (q.cycle === 'unlimited') return '不限额 · 持续累计';
+  if (q.cycle === 'yearly') {
+    return `每年 ${q.reset_month}月${q.reset_day}日重置`;
+  }
+  return `每月 ${q.reset_day}日重置`;
 }
