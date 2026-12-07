@@ -103,6 +103,19 @@ export interface RuleTarget {
   enabled: boolean;
 }
 
+export interface RuleHopEndpoint {
+  node_id: number;
+  port: number;
+  outbound_ip: string | null;
+  enabled: boolean;
+}
+
+export interface RuleHopStage {
+  nodes: RuleHopEndpoint[];
+  load_balance_strategy: LoadBalanceStrategy;
+  proxy_protocol: boolean;
+}
+
 export interface ForwardRule {
   id: number;
   name: string;
@@ -119,6 +132,10 @@ export interface ForwardRule {
   egress_port: number | null;
   egress_outbound_ip: string | null;
   egress_proxy_protocol: boolean;
+  entry_hops?: RuleHopEndpoint[];
+  exit_hops?: RuleHopEndpoint[];
+  ix_load_balance_strategy?: LoadBalanceStrategy;
+  egress_stages?: RuleHopStage[];
   targets: RuleTarget[];
   load_balance_strategy: LoadBalanceStrategy;
   proxy_protocol_send: ProxyProtocolVersion;
@@ -256,6 +273,10 @@ export interface CreateRulePayload {
   egress_port: number | null;
   egress_outbound_ip: string | null;
   egress_proxy_protocol: boolean;
+  entry_hops?: RuleHopEndpoint[];
+  exit_hops?: RuleHopEndpoint[];
+  ix_load_balance_strategy?: LoadBalanceStrategy;
+  egress_stages?: RuleHopStage[];
   targets: RuleTarget[];
   load_balance_strategy: LoadBalanceStrategy;
   proxy_protocol_send: ProxyProtocolVersion;

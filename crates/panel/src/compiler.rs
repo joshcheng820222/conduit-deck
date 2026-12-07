@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 use conduit_deck_shared::models::{
-    ForwardRule, LoadBalanceStrategy, Node, Protocol, ProxyProtocolVersion, RuleMode,
+    ForwardRule, LoadBalanceStrategy, Node, Protocol, ProxyProtocolVersion, RuleHopEndpoint,
+    RuleMode,
 };
 use conduit_deck_shared::protocol::{ListenerConfig, ProxyProtocolConfig};
 
@@ -49,19 +50,12 @@ pub fn check_port_available(
         if Some(r.id) == exclude_rule_id {
             continue;
         }
-        if r.entry_node_id == node_id && r.listen_port == port && protocols_conflict(r.protocol, protocol) {
-            return false;
+        if !protocols_conflict(r.protocol, protocol) {
+            continue;
         }
-        if r.mode == RuleMode::IxChain
-            && r.exit_node_id == Some(node_id)
-            && r.ix_port == Some(port)
-            && protocols_conflict(r.protocol, protocol)
-        {
-            return false;
-        }
-        if r.egress_node_id == Some(node_id)
-            && r.egress_port == Some(port)
-            && protocols_conflict(r.protocol, protocol)
+        if r.port_bindings()
+            .into_iter()
+            .any(|(nid, p)| nid == node_id && p == port)
         {
             return false;
         }
@@ -84,21 +78,12 @@ pub fn auto_assign_port(
         if Some(r.id) == exclude_rule_id {
             continue;
         }
-        if r.entry_node_id == node.id && protocols_conflict(r.protocol, protocol) {
-            unavailable.insert(r.listen_port);
+        if !protocols_conflict(r.protocol, protocol) {
+            continue;
         }
-        if r.mode == RuleMode::IxChain && r.exit_node_id == Some(node.id) {
-            if let Some(p) = r.ix_port {
-                if protocols_conflict(r.protocol, protocol) {
-                    unavailable.insert(p);
-                }
-            }
-        }
-        if r.egress_node_id == Some(node.id) {
-            if let Some(p) = r.egress_port {
-                if protocols_conflict(r.protocol, protocol) {
-                    unavailable.insert(p);
-                }
+        for (nid, p) in r.port_bindings() {
+            if nid == node.id {
+                unavailable.insert(p);
             }
         }
     }
@@ -202,6 +187,27 @@ fn push_hop_listeners(
     }
 }
 
+struct CompiledStage {
+    endpoints: Vec<RuleHopEndpoint>,
+    lb_strategy: LoadBalanceStrategy,
+    proxy_protocol: bool,
+    use_ix_host: bool,
+}
+
+fn collect_trusted_ips_from_stage(
+    endpoints: &[RuleHopEndpoint],
+    node_map: &HashMap<i64, &Node>,
+) -> Vec<String> {
+    let mut items: Vec<Option<&str>> = Vec::with_capacity(endpoints.len() * 3);
+    for ep in endpoints {
+        let node = node_map.get(&ep.node_id).copied();
+        items.push(ep.outbound_ip.as_deref());
+        items.push(node.map(|n| n.private_ip.as_str()));
+        items.push(node.map(|n| n.public_ip.as_str()));
+    }
+    dedup_non_empty(&items)
+}
+
 /// Compile all active listener configs that `node_id` must serve.
 pub fn compile_node_listeners(
     node_id: i64,
@@ -211,7 +217,7 @@ pub fn compile_node_listeners(
     let node_map: HashMap<i64, &Node> = nodes.iter().map(|n| (n.id, n)).collect();
     let mut listeners = Vec::new();
 
-    for rule in rules {
+    'rule_loop: for rule in rules {
         if !rule.enabled {
             continue;
         }
@@ -227,186 +233,137 @@ pub fn compile_node_listeners(
             continue;
         }
 
-        let resolved_egress = if let Some(eg_id) = rule.egress_node_id {
-            let Some(eg_port) = rule.egress_port else {
-                continue;
-            };
-            let Some(eg_node) = node_map.get(&eg_id) else {
-                continue;
-            };
-            let eg_host = egress_hop_host(eg_node);
-            if eg_host.is_empty() {
-                tracing::warn!(
-                    "rule {} skipped: egress node {} has neither public_ip nor private_ip",
-                    rule.id,
-                    eg_id
-                );
-                continue;
-            }
-            Some((eg_id, eg_port, format_host_port(eg_host, eg_port)))
-        } else {
-            None
-        };
+        let entry_eps: Vec<RuleHopEndpoint> = rule
+            .effective_entry_hops()
+            .into_iter()
+            .filter(|ep| ep.enabled && ep.port > 0)
+            .collect();
+        if entry_eps.is_empty() {
+            continue;
+        }
 
-        let entry_node = node_map.get(&rule.entry_node_id).copied();
+        let mut stages = vec![CompiledStage {
+            endpoints: entry_eps,
+            lb_strategy: LoadBalanceStrategy::First,
+            proxy_protocol: false,
+            use_ix_host: false,
+        }];
 
-        match rule.mode {
-            RuleMode::Direct => match resolved_egress {
-                None => {
-                    if rule.entry_node_id == node_id {
-                        push_hop_listeners(
-                            &mut listeners,
-                            rule,
-                            rule.listen_port,
-                            enabled_targets,
-                            rule.load_balance_strategy,
-                            rule.entry_outbound_ip.clone(),
-                            rule.proxy_protocol_send,
-                            false,
-                            Vec::new(),
-                        );
-                    }
+        if rule.mode == RuleMode::IxChain {
+            let mut exit_eps = Vec::new();
+            for ep in rule.effective_exit_hops() {
+                if !ep.enabled || ep.port == 0 {
+                    continue;
                 }
-                Some((eg_id, eg_port, eg_target)) => {
-                    if rule.entry_node_id == node_id {
-                        let send = if rule.egress_proxy_protocol {
-                            ProxyProtocolVersion::V2
-                        } else {
-                            ProxyProtocolVersion::Off
-                        };
-                        push_hop_listeners(
-                            &mut listeners,
-                            rule,
-                            rule.listen_port,
-                            vec![eg_target],
-                            LoadBalanceStrategy::First,
-                            rule.entry_outbound_ip.clone(),
-                            send,
-                            false,
-                            Vec::new(),
-                        );
-                    }
-                    if eg_id == node_id {
-                        let trusted = dedup_non_empty(&[
-                            rule.entry_outbound_ip.as_deref(),
-                            entry_node.map(|n| n.private_ip.as_str()),
-                            entry_node.map(|n| n.public_ip.as_str()),
-                        ]);
-                        push_hop_listeners(
-                            &mut listeners,
-                            rule,
-                            eg_port,
-                            enabled_targets,
-                            rule.load_balance_strategy,
-                            rule.egress_outbound_ip.clone(),
-                            rule.proxy_protocol_send,
-                            rule.egress_proxy_protocol,
-                            trusted,
-                        );
-                    }
-                }
-            },
-            RuleMode::IxChain => {
-                let Some(exit_id) = rule.exit_node_id else {
+                let Some(&exit_node) = node_map.get(&ep.node_id) else {
                     continue;
                 };
-                let Some(ix_port) = rule.ix_port else {
-                    continue;
-                };
-                let Some(&exit_node) = node_map.get(&exit_id) else {
-                    continue;
-                };
-                let ix_host = ix_hop_host(exit_node);
-                if ix_host.is_empty() {
+                if ix_hop_host(exit_node).is_empty() {
                     tracing::warn!(
-                        "rule {} skipped on entry node {}: exit node {} has neither private_ip nor public_ip",
+                        "rule {} exit node {} skipped: neither private_ip nor public_ip configured",
                         rule.id,
-                        node_id,
-                        exit_id
+                        ep.node_id
                     );
                     continue;
                 }
-                let ix_target = format_host_port(ix_host, ix_port);
+                exit_eps.push(ep);
+            }
+            if exit_eps.is_empty() {
+                continue 'rule_loop;
+            }
+            stages.push(CompiledStage {
+                endpoints: exit_eps,
+                lb_strategy: rule.ix_load_balance_strategy,
+                proxy_protocol: rule.ix_proxy_protocol,
+                use_ix_host: true,
+            });
+        }
 
-                if rule.entry_node_id == node_id {
-                    let send = if rule.ix_proxy_protocol {
-                        ProxyProtocolVersion::V2
-                    } else {
-                        ProxyProtocolVersion::Off
-                    };
+        for eg_stage in rule.effective_egress_stages() {
+            let mut eg_eps = Vec::new();
+            for ep in eg_stage.nodes {
+                if !ep.enabled || ep.port == 0 {
+                    continue;
+                }
+                let Some(&eg_node) = node_map.get(&ep.node_id) else {
+                    continue;
+                };
+                if egress_hop_host(eg_node).is_empty() {
+                    tracing::warn!(
+                        "rule {} egress node {} skipped: neither public_ip nor private_ip configured",
+                        rule.id,
+                        ep.node_id
+                    );
+                    continue;
+                }
+                eg_eps.push(ep);
+            }
+            if eg_eps.is_empty() {
+                continue 'rule_loop;
+            }
+            stages.push(CompiledStage {
+                endpoints: eg_eps,
+                lb_strategy: eg_stage.load_balance_strategy,
+                proxy_protocol: eg_stage.proxy_protocol,
+                use_ix_host: false,
+            });
+        }
+
+        for (stage_idx, stage) in stages.iter().enumerate() {
+            let (next_targets, next_lb, tcp_send) = if let Some(next_stage) = stages.get(stage_idx + 1) {
+                let mut targets = Vec::with_capacity(next_stage.endpoints.len());
+                for nep in &next_stage.endpoints {
+                    if let Some(&next_node) = node_map.get(&nep.node_id) {
+                        let host = if next_stage.use_ix_host {
+                            ix_hop_host(next_node)
+                        } else {
+                            egress_hop_host(next_node)
+                        };
+                        if !host.is_empty() {
+                            targets.push(format_host_port(host, nep.port));
+                        }
+                    }
+                }
+                let send = if next_stage.proxy_protocol {
+                    ProxyProtocolVersion::V2
+                } else {
+                    ProxyProtocolVersion::Off
+                };
+                (targets, next_stage.lb_strategy, send)
+            } else {
+                (
+                    enabled_targets.clone(),
+                    rule.load_balance_strategy,
+                    rule.proxy_protocol_send,
+                )
+            };
+
+            if next_targets.is_empty() {
+                continue;
+            }
+
+            let (tcp_accept, trusted) = if stage_idx == 0 || !stage.proxy_protocol {
+                (false, Vec::new())
+            } else {
+                (
+                    true,
+                    collect_trusted_ips_from_stage(&stages[stage_idx - 1].endpoints, &node_map),
+                )
+            };
+
+            for ep in &stage.endpoints {
+                if ep.node_id == node_id {
                     push_hop_listeners(
                         &mut listeners,
                         rule,
-                        rule.listen_port,
-                        vec![ix_target],
-                        LoadBalanceStrategy::First,
-                        rule.entry_outbound_ip.clone(),
-                        send,
-                        false,
-                        Vec::new(),
+                        ep.port,
+                        next_targets.clone(),
+                        next_lb,
+                        ep.outbound_ip.clone(),
+                        tcp_send,
+                        tcp_accept,
+                        trusted.clone(),
                     );
-                }
-
-                let entry_trusted = dedup_non_empty(&[
-                    rule.entry_outbound_ip.as_deref(),
-                    entry_node.map(|n| n.private_ip.as_str()),
-                    entry_node.map(|n| n.public_ip.as_str()),
-                ]);
-
-                match resolved_egress {
-                    None => {
-                        if exit_id == node_id {
-                            push_hop_listeners(
-                                &mut listeners,
-                                rule,
-                                ix_port,
-                                enabled_targets,
-                                rule.load_balance_strategy,
-                                rule.exit_outbound_ip.clone(),
-                                rule.proxy_protocol_send,
-                                rule.ix_proxy_protocol,
-                                entry_trusted,
-                            );
-                        }
-                    }
-                    Some((eg_id, eg_port, eg_target)) => {
-                        if exit_id == node_id {
-                            let send = if rule.egress_proxy_protocol {
-                                ProxyProtocolVersion::V2
-                            } else {
-                                ProxyProtocolVersion::Off
-                            };
-                            push_hop_listeners(
-                                &mut listeners,
-                                rule,
-                                ix_port,
-                                vec![eg_target],
-                                LoadBalanceStrategy::First,
-                                rule.exit_outbound_ip.clone(),
-                                send,
-                                rule.ix_proxy_protocol,
-                                entry_trusted,
-                            );
-                        }
-                        if eg_id == node_id {
-                            let exit_trusted = dedup_non_empty(&[
-                                rule.exit_outbound_ip.as_deref(),
-                                Some(exit_node.private_ip.as_str()),
-                                Some(exit_node.public_ip.as_str()),
-                            ]);
-                            push_hop_listeners(
-                                &mut listeners,
-                                rule,
-                                eg_port,
-                                enabled_targets,
-                                rule.load_balance_strategy,
-                                rule.egress_outbound_ip.clone(),
-                                rule.proxy_protocol_send,
-                                rule.egress_proxy_protocol,
-                                exit_trusted,
-                            );
-                        }
-                    }
                 }
             }
         }
@@ -418,7 +375,7 @@ pub fn compile_node_listeners(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use conduit_deck_shared::models::{IpStack, NodeRole, RuleGroup, RuleTarget};
+    use conduit_deck_shared::models::{IpStack, NodeRole, RuleGroup, RuleHopStage, RuleTarget};
 
     fn sample_node(id: i64, role: NodeRole, pub_ip: &str, priv_ip: &str) -> Node {
         Node {
@@ -466,6 +423,10 @@ mod tests {
             egress_port: None,
             egress_outbound_ip: None,
             egress_proxy_protocol: false,
+            entry_hops: Vec::new(),
+            exit_hops: Vec::new(),
+            ix_load_balance_strategy: LoadBalanceStrategy::First,
+            egress_stages: Vec::new(),
             targets: vec![
                 RuleTarget {
                     host: "198.51.100.10".into(),
@@ -647,5 +608,229 @@ mod tests {
         assert_eq!(n3_r2[0].port, 20006);
         assert_eq!(n3_r2[0].targets, vec!["127.0.0.1:62525"]);
         assert!(!n3_r2[0].proxy_protocol.accept);
+    }
+
+    #[test]
+    fn compiles_multi_entry_multi_ix_and_two_egress_stages_with_per_stage_lb_and_pp_trust() {
+        let nodes = vec![
+            sample_node(1, NodeRole::Entry, "1.1.1.1", "10.10.0.1"),
+            sample_node(2, NodeRole::Entry, "1.1.1.2", "10.10.0.2"),
+            sample_node(3, NodeRole::Exit, "2.2.2.1", "10.20.0.1"),
+            sample_node(4, NodeRole::Exit, "2.2.2.2", "10.20.0.2"),
+            sample_node(5, NodeRole::Egress, "3.3.3.1", ""),
+            sample_node(6, NodeRole::Egress, "3.3.3.2", ""),
+            sample_node(7, NodeRole::Egress, "4.4.4.1", ""),
+        ];
+
+        // 1) Multi-entry Direct sharing final targets
+        let mut r_direct_multi_entry = sample_rule(200, RuleMode::Direct);
+        r_direct_multi_entry.protocol = Protocol::Tcp;
+        r_direct_multi_entry.exit_node_id = None;
+        r_direct_multi_entry.ix_port = None;
+        r_direct_multi_entry.ix_proxy_protocol = false;
+        r_direct_multi_entry.entry_hops = vec![
+            RuleHopEndpoint {
+                node_id: 1,
+                port: 20001,
+                outbound_ip: Some("10.10.0.1".into()),
+                enabled: true,
+            },
+            RuleHopEndpoint {
+                node_id: 2,
+                port: 20002,
+                outbound_ip: None,
+                enabled: true,
+            },
+        ];
+        let e1 = compile_node_listeners(1, &nodes, &[r_direct_multi_entry.clone()]);
+        let e2 = compile_node_listeners(2, &nodes, &[r_direct_multi_entry.clone()]);
+        assert_eq!(e1.len(), 1);
+        assert_eq!(e1[0].port, 20001);
+        assert_eq!(e1[0].targets, vec!["198.51.100.10:443", "198.51.100.11:443"]);
+        assert_eq!(e1[0].load_balance_strategy, LoadBalanceStrategy::Failover);
+        assert_eq!(e2.len(), 1);
+        assert_eq!(e2[0].port, 20002);
+        assert_eq!(e2[0].targets, vec!["198.51.100.10:443", "198.51.100.11:443"]);
+        assert_eq!(e2[0].load_balance_strategy, LoadBalanceStrategy::Failover);
+
+        // 2) 4-hop IX Chain:
+        // 2 Entries (1, 2) -> [RoundRobin, PPv2] 2 IX (3, 4) -> [Failover, PPv2] 2 Egress1 (5, 6)
+        // -> [First, PPv1] 1 Egress2 (7) -> [Failover, PPv1] Targets
+        let mut r4 = sample_rule(201, RuleMode::IxChain);
+        r4.protocol = Protocol::Tcp;
+        r4.entry_hops = vec![
+            RuleHopEndpoint {
+                node_id: 1,
+                port: 20001,
+                outbound_ip: Some("10.10.0.99".into()),
+                enabled: true,
+            },
+            RuleHopEndpoint {
+                node_id: 2,
+                port: 20002,
+                outbound_ip: None,
+                enabled: true,
+            },
+        ];
+        r4.exit_hops = vec![
+            RuleHopEndpoint {
+                node_id: 3,
+                port: 20003,
+                outbound_ip: Some("2.2.2.1".into()),
+                enabled: true,
+            },
+            RuleHopEndpoint {
+                node_id: 4,
+                port: 20004,
+                outbound_ip: Some("2.2.2.2".into()),
+                enabled: true,
+            },
+        ];
+        r4.ix_load_balance_strategy = LoadBalanceStrategy::RoundRobin;
+        r4.ix_proxy_protocol = true;
+        r4.egress_stages = vec![
+            RuleHopStage {
+                nodes: vec![
+                    RuleHopEndpoint {
+                        node_id: 5,
+                        port: 20005,
+                        outbound_ip: Some("3.3.3.1".into()),
+                        enabled: true,
+                    },
+                    RuleHopEndpoint {
+                        node_id: 6,
+                        port: 20006,
+                        outbound_ip: None,
+                        enabled: true,
+                    },
+                ],
+                load_balance_strategy: LoadBalanceStrategy::Failover,
+                proxy_protocol: true,
+            },
+            RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: 7,
+                    port: 20007,
+                    outbound_ip: Some("4.4.4.1".into()),
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol: false,
+            },
+        ];
+
+        // Entry 1 & 2 target both IX nodes with RoundRobin + PPv2
+        let l1 = compile_node_listeners(1, &nodes, &[r4.clone()]);
+        assert_eq!(l1[0].targets, vec!["10.20.0.1:20003", "10.20.0.2:20004"]);
+        assert_eq!(l1[0].load_balance_strategy, LoadBalanceStrategy::RoundRobin);
+        assert_eq!(l1[0].proxy_protocol.send, ProxyProtocolVersion::V2);
+        assert!(!l1[0].proxy_protocol.accept);
+
+        let l2 = compile_node_listeners(2, &nodes, &[r4.clone()]);
+        assert_eq!(l2[0].targets, vec!["10.20.0.1:20003", "10.20.0.2:20004"]);
+        assert_eq!(l2[0].load_balance_strategy, LoadBalanceStrategy::RoundRobin);
+
+        // IX node 3 trusts ALL Entry nodes (1 & 2 outbound/private/public IPs) and targets Egress1 (5 & 6) with Failover + PPv2
+        let l3 = compile_node_listeners(3, &nodes, &[r4.clone()]);
+        assert_eq!(l3[0].port, 20003);
+        assert!(l3[0].proxy_protocol.accept);
+        assert_eq!(
+            l3[0].proxy_protocol.trusted,
+            vec![
+                "10.10.0.99",
+                "10.10.0.1",
+                "1.1.1.1",
+                "10.10.0.2",
+                "1.1.1.2"
+            ]
+        );
+        assert_eq!(l3[0].targets, vec!["3.3.3.1:20005", "3.3.3.2:20006"]);
+        assert_eq!(l3[0].load_balance_strategy, LoadBalanceStrategy::Failover);
+        assert_eq!(l3[0].proxy_protocol.send, ProxyProtocolVersion::V2);
+
+        // Egress1 node 5 trusts both IX nodes (3 & 4) and targets Egress2 (7) with First + PP Off
+        let l5 = compile_node_listeners(5, &nodes, &[r4.clone()]);
+        assert_eq!(l5[0].port, 20005);
+        assert!(l5[0].proxy_protocol.accept);
+        assert_eq!(
+            l5[0].proxy_protocol.trusted,
+            vec!["2.2.2.1", "10.20.0.1", "2.2.2.2", "10.20.0.2"]
+        );
+        assert_eq!(l5[0].targets, vec!["4.4.4.1:20007"]);
+        assert_eq!(l5[0].load_balance_strategy, LoadBalanceStrategy::First);
+        assert_eq!(l5[0].proxy_protocol.send, ProxyProtocolVersion::Off);
+
+        // Egress2 node 7 does not accept PP (egress2.proxy_protocol = false), forwards to targets with Failover + PPv1
+        let l7 = compile_node_listeners(7, &nodes, &[r4.clone()]);
+        assert_eq!(l7[0].port, 20007);
+        assert!(!l7[0].proxy_protocol.accept);
+        assert!(l7[0].proxy_protocol.trusted.is_empty());
+        assert_eq!(l7[0].targets, vec!["198.51.100.10:443", "198.51.100.11:443"]);
+        assert_eq!(l7[0].load_balance_strategy, LoadBalanceStrategy::Failover);
+        assert_eq!(l7[0].proxy_protocol.send, ProxyProtocolVersion::V1);
+
+        // Port checks detect secondary and stage-2 ports
+        assert!(!check_port_available(2, 20002, Protocol::Tcp, &[r4.clone()], None));
+        assert!(!check_port_available(4, 20004, Protocol::Tcp, &[r4.clone()], None));
+        assert!(!check_port_available(6, 20006, Protocol::Tcp, &[r4.clone()], None));
+        assert!(!check_port_available(7, 20007, Protocol::Tcp, &[r4], None));
+    }
+
+    #[test]
+    fn compiles_direct_three_hop_entry_egress1_egress2() {
+        let nodes = vec![
+            sample_node(1, NodeRole::Relay, "1.1.1.1", ""),
+            sample_node(2, NodeRole::Egress, "2.2.2.2", ""),
+            sample_node(3, NodeRole::Egress, "3.3.3.3", ""),
+        ];
+        let mut r = sample_rule(202, RuleMode::Direct);
+        r.protocol = Protocol::Tcp;
+        r.exit_node_id = None;
+        r.ix_port = None;
+        r.ix_proxy_protocol = false;
+        r.entry_hops = vec![RuleHopEndpoint {
+            node_id: 1,
+            port: 20001,
+            outbound_ip: None,
+            enabled: true,
+        }];
+        r.egress_stages = vec![
+            RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: 2,
+                    port: 20002,
+                    outbound_ip: None,
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol: true,
+            },
+            RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: 3,
+                    port: 20003,
+                    outbound_ip: None,
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol: true,
+            },
+        ];
+
+        let n1 = compile_node_listeners(1, &nodes, &[r.clone()]);
+        assert_eq!(n1[0].targets, vec!["2.2.2.2:20002"]);
+        assert_eq!(n1[0].proxy_protocol.send, ProxyProtocolVersion::V2);
+
+        let n2 = compile_node_listeners(2, &nodes, &[r.clone()]);
+        assert_eq!(n2[0].targets, vec!["3.3.3.3:20003"]);
+        assert!(n2[0].proxy_protocol.accept);
+        assert_eq!(n2[0].proxy_protocol.trusted, vec!["1.1.1.1"]);
+        assert_eq!(n2[0].proxy_protocol.send, ProxyProtocolVersion::V2);
+
+        let n3 = compile_node_listeners(3, &nodes, &[r]);
+        assert_eq!(n3[0].targets, vec!["198.51.100.10:443", "198.51.100.11:443"]);
+        assert!(n3[0].proxy_protocol.accept);
+        assert_eq!(n3[0].proxy_protocol.trusted, vec!["2.2.2.2"]);
+        assert_eq!(n3[0].proxy_protocol.send, ProxyProtocolVersion::V1);
     }
 }

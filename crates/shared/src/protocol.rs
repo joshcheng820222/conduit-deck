@@ -1,7 +1,7 @@
 use crate::models::{
     ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
-    Protocol, ProxyProtocolVersion, RuleGroup, RuleMode, RuleTarget, TrafficCountMode,
-    TrafficQuotaCycle,
+    Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
+    TrafficCountMode, TrafficQuotaCycle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -405,7 +405,9 @@ pub struct CreateRuleRequest {
     pub enabled: bool,
     pub mode: RuleMode,
     pub protocol: Protocol,
+    #[serde(default)]
     pub entry_node_id: i64,
+    #[serde(default)]
     pub listen_port: Option<u16>,
     #[serde(default)]
     pub entry_outbound_ip: Option<String>,
@@ -423,6 +425,14 @@ pub struct CreateRuleRequest {
     pub egress_outbound_ip: Option<String>,
     #[serde(default)]
     pub egress_proxy_protocol: bool,
+    #[serde(default)]
+    pub entry_hops: Vec<RuleHopEndpoint>,
+    #[serde(default)]
+    pub exit_hops: Vec<RuleHopEndpoint>,
+    #[serde(default)]
+    pub ix_load_balance_strategy: LoadBalanceStrategy,
+    #[serde(default)]
+    pub egress_stages: Vec<RuleHopStage>,
     pub targets: Vec<RuleTarget>,
     #[serde(default)]
     pub load_balance_strategy: LoadBalanceStrategy,
@@ -471,6 +481,14 @@ pub struct UpdateRuleRequest {
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub egress_outbound_ip: Option<Option<String>>,
     pub egress_proxy_protocol: Option<bool>,
+    #[serde(default)]
+    pub entry_hops: Option<Vec<RuleHopEndpoint>>,
+    #[serde(default)]
+    pub exit_hops: Option<Vec<RuleHopEndpoint>>,
+    #[serde(default)]
+    pub ix_load_balance_strategy: Option<LoadBalanceStrategy>,
+    #[serde(default)]
+    pub egress_stages: Option<Vec<RuleHopStage>>,
     pub targets: Option<Vec<RuleTarget>>,
     pub load_balance_strategy: Option<LoadBalanceStrategy>,
     pub proxy_protocol_send: Option<ProxyProtocolVersion>,
@@ -865,5 +883,69 @@ mod tests {
         let hop_decoded: HopLatencyReport =
             serde_json::from_str(&hop_json).expect("deserialize HopLatencyReport");
         assert_eq!(hop_decoded, hop);
+    }
+
+    #[test]
+    fn rule_requests_support_both_legacy_and_structured_multihop_payloads() {
+        let legacy_create: CreateRuleRequest = serde_json::from_str(
+            r#"{
+                "name": "legacy-create",
+                "mode": "direct",
+                "protocol": "tcp",
+                "entry_node_id": 1,
+                "listen_port": 10001,
+                "targets": [{"host": "1.1.1.1", "port": 443}]
+            }"#,
+        )
+        .expect("legacy CreateRuleRequest JSON");
+        assert!(legacy_create.entry_hops.is_empty());
+        assert!(legacy_create.exit_hops.is_empty());
+        assert_eq!(
+            legacy_create.ix_load_balance_strategy,
+            LoadBalanceStrategy::First
+        );
+        assert!(legacy_create.egress_stages.is_empty());
+
+        let structured_create: CreateRuleRequest = serde_json::from_str(
+            r#"{
+                "name": "multi-hop-create",
+                "mode": "ix_chain",
+                "protocol": "tcp_udp",
+                "entry_hops": [{"node_id": 1, "port": 10001}, {"node_id": 2}],
+                "exit_hops": [{"node_id": 3}, {"node_id": 4, "enabled": false}],
+                "ix_load_balance_strategy": "round_robin",
+                "egress_stages": [{
+                    "nodes": [{"node_id": 5}],
+                    "load_balance_strategy": "failover",
+                    "proxy_protocol": true
+                }],
+                "targets": [{"host": "8.8.8.8", "port": 443}]
+            }"#,
+        )
+        .expect("structured CreateRuleRequest JSON");
+        assert_eq!(structured_create.entry_hops.len(), 2);
+        assert_eq!(structured_create.entry_hops[1].port, 0);
+        assert!(structured_create.entry_hops[1].enabled);
+        assert_eq!(structured_create.exit_hops.len(), 2);
+        assert!(!structured_create.exit_hops[1].enabled);
+        assert_eq!(
+            structured_create.ix_load_balance_strategy,
+            LoadBalanceStrategy::RoundRobin
+        );
+        assert_eq!(structured_create.egress_stages.len(), 1);
+        assert!(structured_create.egress_stages[0].proxy_protocol);
+
+        let structured_update: UpdateRuleRequest = serde_json::from_str(
+            r#"{
+                "ix_load_balance_strategy": "failover",
+                "egress_stages": []
+            }"#,
+        )
+        .expect("structured UpdateRuleRequest JSON");
+        assert_eq!(
+            structured_update.ix_load_balance_strategy,
+            Some(LoadBalanceStrategy::Failover)
+        );
+        assert_eq!(structured_update.egress_stages, Some(Vec::new()));
     }
 }

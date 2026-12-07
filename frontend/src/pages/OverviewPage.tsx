@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import { ArrowRight, Plus, RefreshCw, Route, Server } from 'lucide-react';
 import type {
   ForwardRule,
@@ -12,6 +13,12 @@ import {
   roleBadgeTone,
   roleLabel,
 } from '../utils/format';
+import {
+  getEnabledStageNodes,
+  getRuleStages,
+  lbStrategyLabel,
+  ruleTopologyBadgeLabel,
+} from '../utils/ruleHops';
 import { GlobalTrafficMapCard } from '../components/overview/GlobalTrafficMapCard';
 import { Badge, EmptyState, TableSkeleton } from '../components/ui';
 
@@ -41,16 +48,11 @@ export function OverviewPage({
   const totalCumulativeBytes =
     (data?.total_upload_bytes ?? 0) + (data?.total_download_bytes ?? 0);
 
-  const isRuleNodeOffline = (r: {
-    enabled: boolean;
-    entry_node_id: number;
-    exit_node_id: number | null;
-    egress_node_id: number | null;
-  }) =>
+  const isRuleNodeOffline = (r: ForwardRule) =>
     r.enabled &&
-    (!nodeById.get(r.entry_node_id)?.online ||
-      (r.exit_node_id ? !nodeById.get(r.exit_node_id)?.online : false) ||
-      (r.egress_node_id ? !nodeById.get(r.egress_node_id)?.online : false));
+    getRuleStages(r).some((st) =>
+      getEnabledStageNodes(st).some((ep) => !nodeById.get(ep.node_id)?.online),
+    );
 
   const sortedRules = [...rules].sort((a, b) => {
     const aOffline = isRuleNodeOffline(a);
@@ -202,11 +204,7 @@ export function OverviewPage({
               </thead>
               <tbody className="divide-y divide-[var(--border)] text-[13px]">
                 {sortedRules.slice(0, 8).map((r) => {
-                  const entry = nodeById.get(r.entry_node_id);
-                  const exit = r.exit_node_id ? nodeById.get(r.exit_node_id) : undefined;
-                  const egress = r.egress_node_id
-                    ? nodeById.get(r.egress_node_id)
-                    : undefined;
+                  const stages = getRuleStages(r);
                   const hasOfflineNode = isRuleNodeOffline(r);
                   const firstTarget = r.targets.find((t) => t.enabled);
                   return (
@@ -237,42 +235,82 @@ export function OverviewPage({
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-1.5">
                           <Badge tone={r.mode === 'ix_chain' ? 'accent' : 'neutral'}>
-                            {r.mode === 'ix_chain' ? 'IX 专线' : '直连'}
+                            {ruleTopologyBadgeLabel(r)}
                           </Badge>
                           <Badge tone="neutral">{protocolLabel(r.protocol)}</Badge>
                         </div>
                       </td>
                       <td className="px-4 py-3 font-mono text-[12px]">
                         <div className="flex flex-wrap items-center gap-2 text-[var(--text-primary)]">
-                          <span>
-                            {entry?.name ?? `#${r.entry_node_id}`}:{r.listen_port}
-                          </span>
-                          {r.mode === 'ix_chain' && exit ? (
-                            <>
-                              <span className="relative inline-block h-[2px] w-14 overflow-hidden bg-[var(--border-strong)] align-middle">
-                                {r.enabled && !hasOfflineNode && (
-                                  <span
-                                    style={{ backgroundColor: 'var(--accent)' }}
-                                    className="rd-packet-dot absolute top-[-1px] left-0 h-1 w-2.5 rounded-full"
-                                  />
-                                )}
-                              </span>
-                              <span className="text-[var(--accent-soft-fg)] font-medium">
-                                {exit.name}:{r.ix_port}
-                              </span>
-                            </>
-                          ) : null}
-                          {egress && (
-                            <>
-                              <ArrowRight
-                                className="h-3.5 w-3.5 text-[var(--text-muted)]"
-                                strokeWidth={1.75}
-                              />
-                              <span style={{ color: 'var(--ok)' }} className="font-medium">
-                                {egress.name}:{r.egress_port}
-                              </span>
-                            </>
-                          )}
+                          {stages.map((stage, stageIdx) => {
+                            const activeEps = getEnabledStageNodes(stage);
+                            const primaryEp = activeEps[0];
+                            if (!primaryEp) return null;
+                            const primaryNode = nodeById.get(primaryEp.node_id);
+                            const extraCount = stage.nodes.length - 1;
+                            const prevStage = stageIdx > 0 ? stages[stageIdx - 1] : null;
+                            const isIxHop =
+                              prevStage?.kind === 'entry' && stage.kind === 'exit';
+                            const colorStyle =
+                              stage.kind === 'exit'
+                                ? 'text-[var(--accent-soft-fg)] font-medium'
+                                : stage.kind === 'egress1' || stage.kind === 'egress2'
+                                  ? 'font-medium'
+                                  : '';
+                            return (
+                              <Fragment key={`${stage.kind}-${stageIdx}`}>
+                                {stageIdx > 0 &&
+                                  (isIxHop ? (
+                                    <span className="relative inline-block h-[2px] w-14 overflow-hidden bg-[var(--border-strong)] align-middle">
+                                      {r.enabled && !hasOfflineNode && (
+                                        <span
+                                          style={{ backgroundColor: 'var(--accent)' }}
+                                          className="rd-packet-dot absolute top-[-1px] left-0 h-1 w-2.5 rounded-full"
+                                        />
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <ArrowRight
+                                      className="h-3.5 w-3.5 text-[var(--text-muted)]"
+                                      strokeWidth={1.75}
+                                    />
+                                  ))}
+                                <span
+                                  style={
+                                    stage.kind === 'egress1' || stage.kind === 'egress2'
+                                      ? { color: 'var(--ok)' }
+                                      : undefined
+                                  }
+                                  className={`inline-flex items-center gap-1 ${colorStyle}`}
+                                >
+                                  <span>
+                                    {primaryNode?.name ?? `#${primaryEp.node_id}`}:
+                                    {primaryEp.port}
+                                  </span>
+                                  {extraCount > 0 && (
+                                    <span
+                                      title={stage.nodes
+                                        .map(
+                                          (ep) =>
+                                            `${nodeById.get(ep.node_id)?.name ?? `#${ep.node_id}`}:${ep.port}`,
+                                        )
+                                        .join(' / ')}
+                                      style={{
+                                        backgroundColor: 'var(--bg-muted)',
+                                        borderColor: 'var(--border)',
+                                      }}
+                                      className="rounded-[2px] border px-1 py-0 text-[10.5px] text-[var(--text-secondary)]"
+                                    >
+                                      +{extraCount}
+                                      {stage.kind !== 'entry'
+                                        ? ` · ${lbStrategyLabel(stage.strategy)}`
+                                        : ''}
+                                    </span>
+                                  )}
+                                </span>
+                              </Fragment>
+                            );
+                          })}
                           <ArrowRight
                             className="h-3.5 w-3.5 text-[var(--text-muted)]"
                             strokeWidth={1.75}

@@ -320,12 +320,35 @@ impl RuleGroup {
     }
 }
 
+pub const MAX_EXTRA_EGRESS_STAGES: usize = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleTarget {
     pub host: String,
     pub port: u16,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleHopEndpoint {
+    pub node_id: i64,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub outbound_ip: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleHopStage {
+    #[serde(default)]
+    pub nodes: Vec<RuleHopEndpoint>,
+    #[serde(default)]
+    pub load_balance_strategy: LoadBalanceStrategy,
+    #[serde(default)]
+    pub proxy_protocol: bool,
 }
 
 fn default_true() -> bool {
@@ -353,6 +376,14 @@ pub struct ForwardRule {
     pub egress_outbound_ip: Option<String>,
     #[serde(default)]
     pub egress_proxy_protocol: bool,
+    #[serde(default)]
+    pub entry_hops: Vec<RuleHopEndpoint>,
+    #[serde(default)]
+    pub exit_hops: Vec<RuleHopEndpoint>,
+    #[serde(default)]
+    pub ix_load_balance_strategy: LoadBalanceStrategy,
+    #[serde(default)]
+    pub egress_stages: Vec<RuleHopStage>,
     pub targets: Vec<RuleTarget>,
     pub load_balance_strategy: LoadBalanceStrategy,
     pub proxy_protocol_send: ProxyProtocolVersion,
@@ -363,4 +394,361 @@ pub struct ForwardRule {
     pub rule_group: RuleGroup,
     pub remark: String,
     pub created_at: String,
+}
+
+fn primary_hop_endpoint(eps: &[RuleHopEndpoint]) -> Option<&RuleHopEndpoint> {
+    eps.iter().find(|e| e.enabled).or_else(|| eps.first())
+}
+
+impl ForwardRule {
+    pub fn effective_entry_hops(&self) -> Vec<RuleHopEndpoint> {
+        if !self.entry_hops.is_empty() {
+            return self.entry_hops.clone();
+        }
+        vec![RuleHopEndpoint {
+            node_id: self.entry_node_id,
+            port: self.listen_port,
+            outbound_ip: self.entry_outbound_ip.clone(),
+            enabled: true,
+        }]
+    }
+
+    pub fn effective_exit_hops(&self) -> Vec<RuleHopEndpoint> {
+        if self.mode == RuleMode::Direct {
+            return Vec::new();
+        }
+        if !self.exit_hops.is_empty() {
+            return self.exit_hops.clone();
+        }
+        if let Some(exit_id) = self.exit_node_id {
+            vec![RuleHopEndpoint {
+                node_id: exit_id,
+                port: self.ix_port.unwrap_or(0),
+                outbound_ip: self.exit_outbound_ip.clone(),
+                enabled: true,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn effective_egress_stages(&self) -> Vec<RuleHopStage> {
+        if !self.egress_stages.is_empty() {
+            return self.egress_stages.clone();
+        }
+        if let Some(eg_id) = self.egress_node_id {
+            vec![RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: eg_id,
+                    port: self.egress_port.unwrap_or(0),
+                    outbound_ip: self.egress_outbound_ip.clone(),
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol: self.egress_proxy_protocol,
+            }]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn is_entry_node(&self, node_id: i64) -> bool {
+        self.effective_entry_hops()
+            .iter()
+            .any(|ep| ep.node_id == node_id)
+    }
+
+    pub fn all_node_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::new();
+        let mut push_unique = |nid: i64| {
+            if !ids.contains(&nid) {
+                ids.push(nid);
+            }
+        };
+        for ep in self.effective_entry_hops() {
+            push_unique(ep.node_id);
+        }
+        for ep in self.effective_exit_hops() {
+            push_unique(ep.node_id);
+        }
+        for stage in self.effective_egress_stages() {
+            for ep in stage.nodes {
+                push_unique(ep.node_id);
+            }
+        }
+        ids
+    }
+
+    pub fn port_bindings(&self) -> Vec<(i64, u16)> {
+        let mut out = Vec::new();
+        for ep in self.effective_entry_hops() {
+            if ep.port > 0 {
+                out.push((ep.node_id, ep.port));
+            }
+        }
+        for ep in self.effective_exit_hops() {
+            if ep.port > 0 {
+                out.push((ep.node_id, ep.port));
+            }
+        }
+        for stage in self.effective_egress_stages() {
+            for ep in stage.nodes {
+                if ep.port > 0 {
+                    out.push((ep.node_id, ep.port));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn sync_legacy_fields(&mut self) {
+        if let Some(ep) = primary_hop_endpoint(&self.entry_hops) {
+            self.entry_node_id = ep.node_id;
+            self.listen_port = ep.port;
+            self.entry_outbound_ip = ep.outbound_ip.clone();
+        }
+
+        if self.mode == RuleMode::Direct {
+            self.exit_hops.clear();
+            self.exit_node_id = None;
+            self.ix_port = None;
+            self.exit_outbound_ip = None;
+            self.ix_proxy_protocol = false;
+            self.ix_load_balance_strategy = LoadBalanceStrategy::First;
+        } else if let Some(ep) = primary_hop_endpoint(&self.exit_hops) {
+            self.exit_node_id = Some(ep.node_id);
+            self.ix_port = (ep.port > 0).then_some(ep.port);
+            self.exit_outbound_ip = ep.outbound_ip.clone();
+        } else {
+            self.exit_node_id = None;
+            self.ix_port = None;
+            self.exit_outbound_ip = None;
+        }
+
+        if let Some(stage0) = self.egress_stages.first() {
+            if let Some(ep) = primary_hop_endpoint(&stage0.nodes) {
+                self.egress_node_id = Some(ep.node_id);
+                self.egress_port = (ep.port > 0).then_some(ep.port);
+                self.egress_outbound_ip = ep.outbound_ip.clone();
+                self.egress_proxy_protocol = stage0.proxy_protocol;
+            } else {
+                self.egress_node_id = None;
+                self.egress_port = None;
+                self.egress_outbound_ip = None;
+                self.egress_proxy_protocol = false;
+            }
+        } else {
+            self.egress_node_id = None;
+            self.egress_port = None;
+            self.egress_outbound_ip = None;
+            self.egress_proxy_protocol = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn legacy_rule(mode: RuleMode) -> ForwardRule {
+        ForwardRule {
+            id: 1,
+            name: "legacy".into(),
+            enabled: true,
+            mode,
+            protocol: Protocol::Tcp,
+            entry_node_id: 10,
+            listen_port: 10001,
+            entry_outbound_ip: Some("1.1.1.1".into()),
+            exit_node_id: Some(20),
+            ix_port: Some(20001),
+            exit_outbound_ip: Some("2.2.2.2".into()),
+            egress_node_id: Some(30),
+            egress_port: Some(30001),
+            egress_outbound_ip: Some("3.3.3.3".into()),
+            egress_proxy_protocol: true,
+            entry_hops: Vec::new(),
+            exit_hops: Vec::new(),
+            ix_load_balance_strategy: LoadBalanceStrategy::First,
+            egress_stages: Vec::new(),
+            targets: vec![RuleTarget {
+                host: "9.9.9.9".into(),
+                port: 443,
+                enabled: true,
+            }],
+            load_balance_strategy: LoadBalanceStrategy::Failover,
+            proxy_protocol_send: ProxyProtocolVersion::Off,
+            ix_proxy_protocol: true,
+            upload_bytes: 0,
+            download_bytes: 0,
+            rule_group: RuleGroup::Other,
+            remark: String::new(),
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn effective_helpers_fall_back_to_legacy_scalars_and_respect_direct_mode() {
+        let ix = legacy_rule(RuleMode::IxChain);
+        assert_eq!(
+            ix.effective_entry_hops(),
+            vec![RuleHopEndpoint {
+                node_id: 10,
+                port: 10001,
+                outbound_ip: Some("1.1.1.1".into()),
+                enabled: true,
+            }]
+        );
+        assert_eq!(
+            ix.effective_exit_hops(),
+            vec![RuleHopEndpoint {
+                node_id: 20,
+                port: 20001,
+                outbound_ip: Some("2.2.2.2".into()),
+                enabled: true,
+            }]
+        );
+        assert_eq!(
+            ix.effective_egress_stages(),
+            vec![RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: 30,
+                    port: 30001,
+                    outbound_ip: Some("3.3.3.3".into()),
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol: true,
+            }]
+        );
+        assert!(ix.is_entry_node(10));
+        assert!(!ix.is_entry_node(20));
+        assert_eq!(ix.all_node_ids(), vec![10, 20, 30]);
+        assert_eq!(
+            ix.port_bindings(),
+            vec![(10, 10001), (20, 20001), (30, 30001)]
+        );
+
+        let direct = legacy_rule(RuleMode::Direct);
+        assert!(direct.effective_exit_hops().is_empty());
+        assert_eq!(direct.all_node_ids(), vec![10, 30]);
+    }
+
+    #[test]
+    fn sync_legacy_fields_mirrors_primary_enabled_and_clears_when_empty_or_direct() {
+        let mut r = legacy_rule(RuleMode::IxChain);
+        r.entry_hops = vec![
+            RuleHopEndpoint {
+                node_id: 11,
+                port: 11001,
+                outbound_ip: None,
+                enabled: false,
+            },
+            RuleHopEndpoint {
+                node_id: 12,
+                port: 12001,
+                outbound_ip: Some("10.0.0.12".into()),
+                enabled: true,
+            },
+        ];
+        r.exit_hops = vec![
+            RuleHopEndpoint {
+                node_id: 21,
+                port: 21001,
+                outbound_ip: None,
+                enabled: false,
+            },
+            RuleHopEndpoint {
+                node_id: 22,
+                port: 22001,
+                outbound_ip: Some("10.0.0.22".into()),
+                enabled: false,
+            },
+        ];
+        r.egress_stages = vec![
+            RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: 31,
+                    port: 31001,
+                    outbound_ip: Some("10.0.0.31".into()),
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::RoundRobin,
+                proxy_protocol: false,
+            },
+            RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: 32,
+                    port: 32001,
+                    outbound_ip: None,
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::Failover,
+                proxy_protocol: true,
+            },
+        ];
+
+        r.sync_legacy_fields();
+        assert_eq!(r.entry_node_id, 12);
+        assert_eq!(r.listen_port, 12001);
+        assert_eq!(r.entry_outbound_ip.as_deref(), Some("10.0.0.12"));
+        // All exit hops disabled -> falls back to index 0
+        assert_eq!(r.exit_node_id, Some(21));
+        assert_eq!(r.ix_port, Some(21001));
+        assert_eq!(r.exit_outbound_ip, None);
+        // Egress mirrors stage 0
+        assert_eq!(r.egress_node_id, Some(31));
+        assert_eq!(r.egress_port, Some(31001));
+        assert_eq!(r.egress_outbound_ip.as_deref(), Some("10.0.0.31"));
+        assert!(!r.egress_proxy_protocol);
+
+        assert!(r.is_entry_node(11));
+        assert!(r.is_entry_node(12));
+        assert_eq!(r.all_node_ids(), vec![11, 12, 21, 22, 31, 32]);
+
+        r.mode = RuleMode::Direct;
+        r.egress_stages.clear();
+        r.sync_legacy_fields();
+        assert!(r.exit_hops.is_empty());
+        assert_eq!(r.exit_node_id, None);
+        assert_eq!(r.ix_port, None);
+        assert_eq!(r.exit_outbound_ip, None);
+        assert!(!r.ix_proxy_protocol);
+        assert_eq!(r.ix_load_balance_strategy, LoadBalanceStrategy::First);
+        assert_eq!(r.egress_node_id, None);
+        assert_eq!(r.egress_port, None);
+        assert_eq!(r.egress_outbound_ip, None);
+        assert!(!r.egress_proxy_protocol);
+    }
+
+    #[test]
+    fn forward_rule_deserializes_legacy_json_without_structured_fields() {
+        let raw = r#"{
+            "id": 7,
+            "name": "legacy-json",
+            "enabled": true,
+            "mode": "direct",
+            "protocol": "tcp",
+            "entry_node_id": 1,
+            "listen_port": 10000,
+            "entry_outbound_ip": null,
+            "exit_node_id": null,
+            "ix_port": null,
+            "exit_outbound_ip": null,
+            "targets": [{"host": "1.1.1.1", "port": 443, "enabled": true}],
+            "load_balance_strategy": "first",
+            "proxy_protocol_send": "off",
+            "ix_proxy_protocol": false,
+            "upload_bytes": 0,
+            "download_bytes": 0,
+            "remark": "",
+            "created_at": ""
+        }"#;
+        let parsed: ForwardRule = serde_json::from_str(raw).expect("legacy ForwardRule JSON");
+        assert!(parsed.entry_hops.is_empty());
+        assert!(parsed.exit_hops.is_empty());
+        assert_eq!(parsed.ix_load_balance_strategy, LoadBalanceStrategy::First);
+        assert!(parsed.egress_stages.is_empty());
+        assert_eq!(parsed.effective_entry_hops().len(), 1);
+    }
 }

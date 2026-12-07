@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   CreateRulePayload,
@@ -9,11 +9,20 @@ import type {
   Protocol,
   ProxyProtocolVersion,
   RuleGroup,
+  RuleHopEndpoint,
+  RuleHopStage,
   RuleMode,
   RulePrefill,
   RuleTarget,
 } from '../api/types';
 import { RULE_GROUP_OPTIONS } from '../utils/format';
+import {
+  getEgressStages,
+  getEntryHops,
+  getExitHops,
+  lbStrategyLabel,
+  MAX_EXTRA_EGRESS_STAGES,
+} from '../utils/ruleHops';
 import { Drawer } from './ui';
 
 interface RuleDrawerProps {
@@ -24,6 +33,28 @@ interface RuleDrawerProps {
   onClose: () => void;
   onSaved: (rule: ForwardRule) => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
+}
+
+interface HopDraft {
+  node_id: number;
+  port: string;
+  outbound_ip: string;
+  enabled: boolean;
+}
+
+interface EgressStageDraft {
+  nodes: HopDraft[];
+  load_balance_strategy: LoadBalanceStrategy;
+  proxy_protocol: boolean;
+}
+
+function toHopDraft(ep: RuleHopEndpoint): HopDraft {
+  return {
+    node_id: ep.node_id,
+    port: ep.port > 0 ? String(ep.port) : '',
+    outbound_ip: ep.outbound_ip ?? '',
+    enabled: ep.enabled ?? true,
+  };
 }
 
 function OutboundIpPicker({
@@ -42,7 +73,7 @@ function OutboundIpPicker({
   const interfaces = node?.interfaces ?? [];
   return (
     <div>
-      <label className="block text-[12.5px] font-medium text-[var(--text-primary)] mb-1">
+      <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
         {label}
       </label>
       <input
@@ -61,7 +92,7 @@ function OutboundIpPicker({
               color: value === '' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
               borderColor: value === '' ? 'var(--accent)' : 'var(--border)',
             }}
-            className="rounded-[2px] border px-2 py-0.5 text-[11.5px] cursor-pointer"
+            className="rounded-[2px] border px-2 py-0.5 text-[11px] cursor-pointer"
           >
             默认路由
           </button>
@@ -77,7 +108,7 @@ function OutboundIpPicker({
                   color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                   borderColor: active ? 'var(--accent)' : 'var(--border)',
                 }}
-                className="rounded-[2px] border px-2 py-0.5 text-[11.5px] font-mono cursor-pointer"
+                className="rounded-[2px] border px-2 py-0.5 text-[11px] font-mono cursor-pointer"
               >
                 {iface.name}: {iface.ipv4}
               </button>
@@ -85,7 +116,189 @@ function OutboundIpPicker({
           })}
         </div>
       )}
-      <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">{hint}</p>
+      <p className="mt-1 text-[11px] text-[var(--text-muted)]">{hint}</p>
+    </div>
+  );
+}
+
+function HopEndpointList({
+  hops,
+  nodeMap,
+  getOptionsForSlot,
+  nodeLabel,
+  portLabel,
+  emptyOptionText,
+  selectPromptText,
+  outboundLabel,
+  outboundHint,
+  preferPrivateAddr,
+  addLabel,
+  onChange,
+  onAdd,
+  canAdd,
+}: {
+  hops: HopDraft[];
+  nodeMap: Map<number, NodeView>;
+  getOptionsForSlot: (slotIndex: number, currentNodeId: number) => NodeView[];
+  nodeLabel: string;
+  portLabel: string;
+  emptyOptionText: string;
+  selectPromptText: string;
+  outboundLabel: string;
+  outboundHint: string;
+  preferPrivateAddr?: boolean;
+  addLabel: string;
+  onChange: (next: HopDraft[]) => void;
+  onAdd: () => void;
+  canAdd: boolean;
+}) {
+  return (
+    <div className="space-y-2.5">
+      {hops.map((hop, idx) => {
+        const node = nodeMap.get(hop.node_id);
+        const options = getOptionsForSlot(idx, hop.node_id);
+        const addrHint = node
+          ? (preferPrivateAddr
+              ? node.private_ip || node.public_ip
+              : node.public_ip || node.private_ip) || '未配置地址'
+          : null;
+        return (
+          <div
+            key={idx}
+            style={{
+              backgroundColor: 'var(--bg-muted)',
+              borderColor: 'var(--border)',
+            }}
+            className={`space-y-2.5 rounded-[3px] border p-3 ${
+              hop.enabled ? '' : 'opacity-70'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[11.5px] font-mono text-[var(--text-secondary)]">
+                <span className="font-semibold text-[var(--text-primary)]">
+                  #{idx + 1}
+                </span>
+                {addrHint && <span>{addrHint}</span>}
+              </div>
+              <div className="flex items-center gap-3">
+                <label className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={hop.enabled}
+                    onChange={(e) =>
+                      onChange(
+                        hops.map((item, i) =>
+                          i === idx ? { ...item, enabled: e.target.checked } : item,
+                        ),
+                      )
+                    }
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                  启用
+                </label>
+                {hops.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => onChange(hops.filter((_, i) => i !== idx))}
+                    aria-label="移除该节点"
+                    className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--err)] cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    移除
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="col-span-2">
+                <label className="block text-[11.5px] font-medium text-[var(--text-secondary)] mb-1">
+                  {nodeLabel}
+                </label>
+                <select
+                  className="rd-input"
+                  value={hop.node_id}
+                  onChange={(e) => {
+                    const nextId = Number(e.target.value);
+                    onChange(
+                      hops.map((item, i) =>
+                        i === idx
+                          ? { ...item, node_id: nextId, outbound_ip: '' }
+                          : item,
+                      ),
+                    );
+                  }}
+                >
+                  {options.length === 0 ? (
+                    <option value={0}>{emptyOptionText}</option>
+                  ) : (
+                    <>
+                      {!hop.node_id && <option value={0}>{selectPromptText}</option>}
+                      {options.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.name} (
+                          {(preferPrivateAddr
+                            ? n.private_ip || n.public_ip
+                            : n.public_ip || n.private_ip) || '无地址'}{' '}
+                          · {n.online ? '在线' : '离线'})
+                        </option>
+                      ))}
+                    </>
+                  )}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11.5px] font-medium text-[var(--text-secondary)] mb-1">
+                  {portLabel}
+                </label>
+                <input
+                  className="rd-input font-mono"
+                  placeholder="自动分配"
+                  value={hop.port}
+                  onChange={(e) =>
+                    onChange(
+                      hops.map((item, i) =>
+                        i === idx ? { ...item, port: e.target.value } : item,
+                      ),
+                    )
+                  }
+                />
+              </div>
+            </div>
+
+            <OutboundIpPicker
+              label={outboundLabel}
+              hint={outboundHint}
+              node={node}
+              value={hop.outbound_ip}
+              onChange={(val) =>
+                onChange(
+                  hops.map((item, i) =>
+                    i === idx ? { ...item, outbound_ip: val } : item,
+                  ),
+                )
+              }
+            />
+          </div>
+        );
+      })}
+
+      <div className="flex items-center justify-between pt-0.5">
+        <button
+          type="button"
+          onClick={onAdd}
+          disabled={!canAdd}
+          className="inline-flex items-center gap-1 text-[12px] font-medium text-[var(--accent-text)] hover:underline disabled:opacity-45 disabled:no-underline cursor-pointer disabled:cursor-not-allowed"
+        >
+          <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+          {addLabel}
+        </button>
+        {!canAdd && (
+          <span className="text-[11px] text-[var(--text-muted)]">
+            无更多可用未占用节点
+          </span>
+        )}
+      </div>
     </div>
   );
 }
@@ -106,18 +319,13 @@ export function RuleDrawer({
   const [enabled, setEnabled] = useState(true);
   const [mode, setMode] = useState<RuleMode>('ix_chain');
   const [protocol, setProtocol] = useState<Protocol>('tcp');
-  const [entryNodeId, setEntryNodeId] = useState<number>(0);
-  const [listenPort, setListenPort] = useState('');
-  const [entryOutboundIp, setEntryOutboundIp] = useState('');
-  const [exitNodeId, setExitNodeId] = useState<number>(0);
-  const [ixPort, setIxPort] = useState('');
-  const [exitOutboundIp, setExitOutboundIp] = useState('');
+  const [entryHops, setEntryHops] = useState<HopDraft[]>([
+    { node_id: 0, port: '', outbound_ip: '', enabled: true },
+  ]);
+  const [exitHops, setExitHops] = useState<HopDraft[]>([]);
+  const [ixLbStrategy, setIxLbStrategy] = useState<LoadBalanceStrategy>('failover');
   const [ixProxyProtocol, setIxProxyProtocol] = useState(false);
-  const [useEgressHop, setUseEgressHop] = useState(false);
-  const [egressNodeId, setEgressNodeId] = useState<number>(0);
-  const [egressPort, setEgressPort] = useState('');
-  const [egressOutboundIp, setEgressOutboundIp] = useState('');
-  const [egressProxyProtocol, setEgressProxyProtocol] = useState(false);
+  const [egressStages, setEgressStages] = useState<EgressStageDraft[]>([]);
   const [targets, setTargets] = useState<RuleTarget[]>([
     { host: '', port: 443, enabled: true },
   ]);
@@ -127,6 +335,8 @@ export function RuleDrawer({
   const [remark, setRemark] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
   useEffect(() => {
     if (!open) return;
@@ -141,18 +351,36 @@ export function RuleDrawer({
       setEnabled(editing.enabled);
       setMode(editing.mode);
       setProtocol(editing.protocol);
-      setEntryNodeId(editing.entry_node_id);
-      setListenPort(String(editing.listen_port));
-      setEntryOutboundIp(editing.entry_outbound_ip ?? '');
-      setExitNodeId(editing.exit_node_id ?? (exitNodes[0]?.id || 0));
-      setIxPort(editing.ix_port ? String(editing.ix_port) : '');
-      setExitOutboundIp(editing.exit_outbound_ip ?? '');
-      setIxProxyProtocol(editing.ix_proxy_protocol);
-      setUseEgressHop(Boolean(editing.egress_node_id));
-      setEgressNodeId(editing.egress_node_id ?? (egressNodes[0]?.id || 0));
-      setEgressPort(editing.egress_port ? String(editing.egress_port) : '');
-      setEgressOutboundIp(editing.egress_outbound_ip ?? '');
-      setEgressProxyProtocol(Boolean(editing.egress_proxy_protocol));
+      const edEntry = getEntryHops(editing).map(toHopDraft);
+      setEntryHops(
+        edEntry.length > 0
+          ? edEntry
+          : [{ node_id: editing.entry_node_id, port: String(editing.listen_port), outbound_ip: editing.entry_outbound_ip ?? '', enabled: true }],
+      );
+      if (editing.mode === 'ix_chain') {
+        const edExit = getExitHops(editing).map(toHopDraft);
+        setExitHops(
+          edExit.length > 0
+            ? edExit
+            : [{ node_id: exitNodes[0]?.id ?? 0, port: '', outbound_ip: '', enabled: true }],
+        );
+      } else {
+        setExitHops([]);
+      }
+      setIxLbStrategy(editing.ix_load_balance_strategy ?? 'failover');
+      setIxProxyProtocol(Boolean(editing.ix_proxy_protocol));
+      setEgressStages(
+        getEgressStages(editing)
+          .slice(0, MAX_EXTRA_EGRESS_STAGES)
+          .map((st) => ({
+            nodes:
+              st.nodes.length > 0
+                ? st.nodes.map(toHopDraft)
+                : [{ node_id: 0, port: '', outbound_ip: '', enabled: true }],
+            load_balance_strategy: st.load_balance_strategy ?? 'failover',
+            proxy_protocol: Boolean(st.proxy_protocol),
+          })),
+      );
       setTargets(
         editing.targets.length > 0
           ? editing.targets
@@ -180,18 +408,46 @@ export function RuleDrawer({
       setEnabled(true);
       setMode(defaultMode);
       setProtocol(prefill?.protocol ?? 'tcp');
-      setEntryNodeId(defaultEntry);
-      setListenPort('');
-      setEntryOutboundIp(prefill?.entry_outbound_ip ?? '');
-      setExitNodeId(defaultExit);
-      setIxPort('');
-      setExitOutboundIp(prefill?.exit_outbound_ip ?? '');
+      setEntryHops([
+        {
+          node_id: defaultEntry,
+          port: '',
+          outbound_ip: prefill?.entry_outbound_ip ?? '',
+          enabled: true,
+        },
+      ]);
+      setExitHops(
+        defaultMode === 'ix_chain'
+          ? [
+              {
+                node_id: defaultExit,
+                port: '',
+                outbound_ip: prefill?.exit_outbound_ip ?? '',
+                enabled: true,
+              },
+            ]
+          : [],
+      );
+      setIxLbStrategy('failover');
       setIxProxyProtocol(false);
-      setUseEgressHop(Boolean(prefill?.use_egress_hop));
-      setEgressNodeId(defaultEgress);
-      setEgressPort('');
-      setEgressOutboundIp(prefill?.egress_outbound_ip ?? '');
-      setEgressProxyProtocol(false);
+      setEgressStages(
+        prefill?.use_egress_hop
+          ? [
+              {
+                nodes: [
+                  {
+                    node_id: defaultEgress,
+                    port: '',
+                    outbound_ip: prefill?.egress_outbound_ip ?? '',
+                    enabled: true,
+                  },
+                ],
+                load_balance_strategy: 'failover',
+                proxy_protocol: false,
+              },
+            ]
+          : [],
+      );
       setTargets(
         prefill?.targets && prefill.targets.length > 0
           ? prefill.targets
@@ -207,76 +463,243 @@ export function RuleDrawer({
     }
   }, [open, editing, prefill]);
 
+  const editingEntryIds = useMemo(
+    () => new Set(editing ? getEntryHops(editing).map((h) => h.node_id) : []),
+    [editing],
+  );
+  const editingExitIds = useMemo(
+    () => new Set(editing ? getExitHops(editing).map((h) => h.node_id) : []),
+    [editing],
+  );
+  const editingEgressIds = useMemo(
+    () =>
+      new Set(
+        editing
+          ? getEgressStages(editing).flatMap((st) => st.nodes.map((n) => n.node_id))
+          : [],
+      ),
+    [editing],
+  );
+
+  // Collect all node_ids currently chosen in any stage except the specified slot
+  const getOtherSelectedNodeIds = (
+    stageKey: string,
+    slotIndex: number,
+  ): Set<number> => {
+    const used = new Set<number>();
+    entryHops.forEach((h, i) => {
+      if ((stageKey !== 'entry' || i !== slotIndex) && h.node_id > 0) {
+        used.add(h.node_id);
+      }
+    });
+    if (mode === 'ix_chain') {
+      exitHops.forEach((h, i) => {
+        if ((stageKey !== 'exit' || i !== slotIndex) && h.node_id > 0) {
+          used.add(h.node_id);
+        }
+      });
+    }
+    egressStages.forEach((st, sIdx) => {
+      st.nodes.forEach((h, i) => {
+        if ((stageKey !== `egress-${sIdx}` || i !== slotIndex) && h.node_id > 0) {
+          used.add(h.node_id);
+        }
+      });
+    });
+    return used;
+  };
+
   const entryRoleForMode = mode === 'ix_chain' ? 'entry' : 'relay';
-  const entryOptions = nodes.filter(
-    (n) =>
-      n.role === entryRoleForMode ||
-      (editing !== null && editing.mode === mode && n.id === editing.entry_node_id),
-  );
-  const exitOptions = nodes.filter(
-    (n) =>
-      n.id !== entryNodeId &&
-      (n.role === 'exit' ||
-        (editing !== null && editing.mode === 'ix_chain' && n.id === editing.exit_node_id)),
-  );
-  const egressOptions = nodes.filter(
-    (n) =>
-      n.id !== entryNodeId &&
-      (mode !== 'ix_chain' || n.id !== exitNodeId) &&
-      (n.role === 'egress' ||
-        (editing !== null && n.id === editing.egress_node_id)),
-  );
+
+  const getEntryOptions = (slotIndex: number, currentNodeId: number): NodeView[] => {
+    const used = getOtherSelectedNodeIds('entry', slotIndex);
+    return nodes.filter(
+      (n) =>
+        (!used.has(n.id) || n.id === currentNodeId) &&
+        (n.role === entryRoleForMode ||
+          (editing !== null && editing.mode === mode && editingEntryIds.has(n.id))),
+    );
+  };
+
+  const getExitOptions = (slotIndex: number, currentNodeId: number): NodeView[] => {
+    const used = getOtherSelectedNodeIds('exit', slotIndex);
+    return nodes.filter(
+      (n) =>
+        (!used.has(n.id) || n.id === currentNodeId) &&
+        (n.role === 'exit' ||
+          (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
+    );
+  };
+
+  const getEgressOptions = (
+    stageIdx: number,
+    slotIndex: number,
+    currentNodeId: number,
+  ): NodeView[] => {
+    const used = getOtherSelectedNodeIds(`egress-${stageIdx}`, slotIndex);
+    return nodes.filter(
+      (n) =>
+        (!used.has(n.id) || n.id === currentNodeId) &&
+        (n.role === 'egress' || (editing !== null && editingEgressIds.has(n.id))),
+    );
+  };
+
+  const nextAvailableEntryNodeId = useMemo(() => {
+    const used = getOtherSelectedNodeIds('entry', -1);
+    return (
+      nodes.find(
+        (n) =>
+          !used.has(n.id) &&
+          (n.role === entryRoleForMode ||
+            (editing !== null && editing.mode === mode && editingEntryIds.has(n.id))),
+      )?.id ?? 0
+    );
+  }, [nodes, entryRoleForMode, editing, mode, editingEntryIds, entryHops, exitHops, egressStages]);
+
+  const nextAvailableExitNodeId = useMemo(() => {
+    const used = getOtherSelectedNodeIds('exit', -1);
+    return (
+      nodes.find(
+        (n) =>
+          !used.has(n.id) &&
+          (n.role === 'exit' ||
+            (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
+      )?.id ?? 0
+    );
+  }, [nodes, editing, editingExitIds, entryHops, exitHops, egressStages]);
+
+  const nextAvailableEgressNodeId = useMemo(() => {
+    const used = getOtherSelectedNodeIds('egress-new', -1);
+    return (
+      nodes.find(
+        (n) =>
+          !used.has(n.id) &&
+          (n.role === 'egress' || (editing !== null && editingEgressIds.has(n.id))),
+      )?.id ?? 0
+    );
+  }, [nodes, editing, editingEgressIds, entryHops, exitHops, egressStages]);
 
   const handleModeChange = (nextMode: RuleMode) => {
     setMode(nextMode);
     const nextEntryRole = nextMode === 'ix_chain' ? 'entry' : 'relay';
-    const nextEntryOptions = nodes.filter(
-      (n) =>
-        n.role === nextEntryRole ||
-        (editing !== null && editing.mode === nextMode && n.id === editing.entry_node_id),
+    const downstreamIds = new Set<number>(
+      egressStages.flatMap((st) => st.nodes.map((h) => h.node_id)).filter((id) => id > 0),
     );
-    const entryStillValid = nextEntryOptions.some((n) => n.id === entryNodeId);
-    const effectiveEntryId = entryStillValid
-      ? entryNodeId
-      : (nextEntryOptions[0]?.id ?? 0);
-    if (!entryStillValid) {
-      setEntryNodeId(effectiveEntryId);
-      setEntryOutboundIp('');
-    }
+    const validEntryPool = nodes.filter(
+      (n) =>
+        !downstreamIds.has(n.id) &&
+        (n.role === nextEntryRole ||
+          (editing !== null && editing.mode === nextMode && editingEntryIds.has(n.id))),
+    );
+    const validEntrySet = new Set(validEntryPool.map((n) => n.id));
+    const filteredEntries = entryHops.filter((h) => validEntrySet.has(h.node_id));
+    const nextEntries: HopDraft[] =
+      filteredEntries.length > 0
+        ? filteredEntries
+        : [
+            {
+              node_id: validEntryPool[0]?.id ?? 0,
+              port: '',
+              outbound_ip: '',
+              enabled: true,
+            },
+          ];
+    setEntryHops(nextEntries);
 
     if (nextMode === 'ix_chain') {
-      const nextExitOptions = nodes.filter(
+      const usedNow = new Set([
+        ...nextEntries.map((h) => h.node_id),
+        ...downstreamIds,
+      ]);
+      const validExitPool = nodes.filter(
         (n) =>
-          n.id !== effectiveEntryId &&
+          !usedNow.has(n.id) &&
           (n.role === 'exit' ||
-            (editing !== null && editing.mode === 'ix_chain' && n.id === editing.exit_node_id)),
+            (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
       );
-      if (!nextExitOptions.some((n) => n.id === exitNodeId)) {
-        setExitNodeId(nextExitOptions[0]?.id ?? 0);
-        setExitOutboundIp('');
-      }
+      const validExitSet = new Set(validExitPool.map((n) => n.id));
+      const keptExits = exitHops.filter((h) => validExitSet.has(h.node_id));
+      setExitHops(
+        keptExits.length > 0
+          ? keptExits
+          : [
+              {
+                node_id: validExitPool[0]?.id ?? 0,
+                port: '',
+                outbound_ip: '',
+                enabled: true,
+              },
+            ],
+      );
     } else {
-      setExitOutboundIp('');
+      setExitHops([]);
     }
   };
 
-  const entryNode = nodes.find((n) => n.id === entryNodeId);
-  const exitNode = nodes.find((n) => n.id === exitNodeId);
-  const egressNode = nodes.find((n) => n.id === egressNodeId);
-
-  const handleToggleEgressHop = (checked: boolean) => {
-    setUseEgressHop(checked);
-    if (checked) {
-      if (!egressOptions.some((n) => n.id === egressNodeId)) {
-        setEgressNodeId(egressOptions[0]?.id ?? 0);
-      }
-      if (!editing && targets.length === 1 && !targets[0].host.trim()) {
+  const handleAddEgressStage = () => {
+    if (egressStages.length >= MAX_EXTRA_EGRESS_STAGES) return;
+    const nodeId = nextAvailableEgressNodeId;
+    setEgressStages((prev) => [
+      ...prev,
+      {
+        nodes: [
+          {
+            node_id: nodeId,
+            port: '',
+            outbound_ip: '',
+            enabled: true,
+          },
+        ],
+        load_balance_strategy: 'failover',
+        proxy_protocol: false,
+      },
+    ]);
+    if (!editing && egressStages.length === 0) {
+      if (targets.length === 1 && !targets[0].host.trim()) {
         setTargets([{ host: '127.0.0.1', port: 62525, enabled: true }]);
       }
-      if (!editing && ruleGroup === 'dedicated_only') {
+      if (ruleGroup === 'dedicated_only') {
         setRuleGroup('with_landing');
       }
     }
+  };
+
+  const parseHopList = (
+    drafts: HopDraft[],
+    stageLabel: string,
+  ): { ok: true; hops: RuleHopEndpoint[] } | { ok: false; err: string } => {
+    if (drafts.length === 0) {
+      return { ok: false, err: `${stageLabel}至少需要配置一个节点` };
+    }
+    const hops: RuleHopEndpoint[] = [];
+    for (let i = 0; i < drafts.length; i++) {
+      const d = drafts[i];
+      if (!d.node_id) {
+        return { ok: false, err: `请选择${stageLabel}节点 #${i + 1}` };
+      }
+      const trimmedPort = d.port.trim();
+      let portNum = 0;
+      if (trimmedPort !== '') {
+        const parsed = Number(trimmedPort);
+        if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+          return {
+            ok: false,
+            err: `${stageLabel}节点 #${i + 1} 的端口必须留空（自动分配）或填写 1–65535`,
+          };
+        }
+        portNum = parsed;
+      }
+      hops.push({
+        node_id: d.node_id,
+        port: portNum,
+        outbound_ip: d.outbound_ip.trim() || null,
+        enabled: d.enabled,
+      });
+    }
+    if (!hops.some((h) => h.enabled)) {
+      return { ok: false, err: `${stageLabel}至少需要启用一个节点` };
+    }
+    return { ok: true, hops };
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -287,46 +710,57 @@ export function RuleDrawer({
       setError('请填写规则名称');
       return;
     }
-    if (!entryNodeId) {
-      setError('请选择入口节点');
-      return;
-    }
-    if (mode === 'ix_chain' && !exitNodeId) {
-      setError('IX 专线模式必须选择 IX 出口节点');
-      return;
-    }
-    if (useEgressHop && !egressNodeId) {
-      setError('启用追加出口跳时必须选择一台「出口」节点');
+
+    const parsedEntry = parseHopList(entryHops, '入口段');
+    if (!parsedEntry.ok) {
+      setError(parsedEntry.err);
       return;
     }
 
-    const parsedListenPort = listenPort.trim() ? Number(listenPort.trim()) : null;
-    if (
-      parsedListenPort !== null &&
-      (!Number.isInteger(parsedListenPort) || parsedListenPort < 1 || parsedListenPort > 65535)
-    ) {
-      setError('入口监听端口必须为 1–65535 的整数');
+    let cleanExitHops: RuleHopEndpoint[] = [];
+    if (mode === 'ix_chain') {
+      const parsedExit = parseHopList(exitHops, 'IX 出口段');
+      if (!parsedExit.ok) {
+        setError(parsedExit.err);
+        return;
+      }
+      cleanExitHops = parsedExit.hops;
+    }
+
+    if (egressStages.length > MAX_EXTRA_EGRESS_STAGES) {
+      setError(`追加出口阶段最多支持 ${MAX_EXTRA_EGRESS_STAGES} 级`);
       return;
     }
 
-    const parsedIxPort = ixPort.trim() ? Number(ixPort.trim()) : null;
-    if (
-      mode === 'ix_chain' &&
-      parsedIxPort !== null &&
-      (!Number.isInteger(parsedIxPort) || parsedIxPort < 1 || parsedIxPort > 65535)
-    ) {
-      setError('IX 中继端口必须为 1–65535 的整数');
-      return;
+    const cleanEgressStages: RuleHopStage[] = [];
+    for (let i = 0; i < egressStages.length; i++) {
+      const st = egressStages[i];
+      const parsedStage = parseHopList(st.nodes, `出口阶段 ${i + 1}`);
+      if (!parsedStage.ok) {
+        setError(parsedStage.err);
+        return;
+      }
+      cleanEgressStages.push({
+        nodes: parsedStage.hops,
+        load_balance_strategy: st.load_balance_strategy,
+        proxy_protocol: protocol !== 'udp' ? st.proxy_protocol : false,
+      });
     }
 
-    const parsedEgressPort = egressPort.trim() ? Number(egressPort.trim()) : null;
-    if (
-      useEgressHop &&
-      parsedEgressPort !== null &&
-      (!Number.isInteger(parsedEgressPort) || parsedEgressPort < 1 || parsedEgressPort > 65535)
-    ) {
-      setError('出口节点中继端口必须为 1–65535 的整数');
-      return;
+    // Check cross-rule duplicate node_id
+    const seenNodeIds = new Set<number>();
+    const allDraftHops = [
+      ...parsedEntry.hops,
+      ...cleanExitHops,
+      ...cleanEgressStages.flatMap((st) => st.nodes),
+    ];
+    for (const h of allDraftHops) {
+      if (seenNodeIds.has(h.node_id)) {
+        const dupName = nodeMap.get(h.node_id)?.name ?? `#${h.node_id}`;
+        setError(`同一条规则内不允许重复使用相同节点：${dupName}`);
+        return;
+      }
+      seenNodeIds.add(h.node_id);
     }
 
     const cleanTargets = targets.map((t) => ({
@@ -343,22 +777,40 @@ export function RuleDrawer({
       return;
     }
 
+    const primaryEntry =
+      parsedEntry.hops.find((h) => h.enabled) ?? parsedEntry.hops[0];
+    const primaryExit =
+      cleanExitHops.find((h) => h.enabled) ?? cleanExitHops[0] ?? null;
+    const firstEgressStage = cleanEgressStages[0] ?? null;
+    const primaryEgress =
+      firstEgressStage?.nodes.find((h) => h.enabled) ??
+      firstEgressStage?.nodes[0] ??
+      null;
+
     const payload: CreateRulePayload = {
       name: name.trim(),
       enabled,
       mode,
       protocol,
-      entry_node_id: entryNodeId,
-      listen_port: parsedListenPort,
-      entry_outbound_ip: entryOutboundIp.trim() || null,
-      exit_node_id: mode === 'ix_chain' ? exitNodeId : null,
-      ix_port: mode === 'ix_chain' ? parsedIxPort : null,
-      exit_outbound_ip: mode === 'ix_chain' ? exitOutboundIp.trim() || null : null,
-      egress_node_id: useEgressHop ? egressNodeId : null,
-      egress_port: useEgressHop ? parsedEgressPort : null,
-      egress_outbound_ip: useEgressHop ? egressOutboundIp.trim() || null : null,
+      entry_node_id: primaryEntry.node_id,
+      listen_port: primaryEntry.port > 0 ? primaryEntry.port : null,
+      entry_outbound_ip: primaryEntry.outbound_ip ?? null,
+      exit_node_id: mode === 'ix_chain' && primaryExit ? primaryExit.node_id : null,
+      ix_port:
+        mode === 'ix_chain' && primaryExit && primaryExit.port > 0
+          ? primaryExit.port
+          : null,
+      exit_outbound_ip:
+        mode === 'ix_chain' && primaryExit ? primaryExit.outbound_ip ?? null : null,
+      egress_node_id: primaryEgress ? primaryEgress.node_id : null,
+      egress_port: primaryEgress && primaryEgress.port > 0 ? primaryEgress.port : null,
+      egress_outbound_ip: primaryEgress ? primaryEgress.outbound_ip ?? null : null,
       egress_proxy_protocol:
-        useEgressHop && protocol !== 'udp' ? egressProxyProtocol : false,
+        firstEgressStage && protocol !== 'udp' ? firstEgressStage.proxy_protocol : false,
+      entry_hops: parsedEntry.hops,
+      exit_hops: mode === 'ix_chain' ? cleanExitHops : [],
+      ix_load_balance_strategy: mode === 'ix_chain' ? ixLbStrategy : 'first',
+      egress_stages: cleanEgressStages,
       targets: cleanTargets,
       load_balance_strategy: lbStrategy,
       proxy_protocol_send: protocol === 'udp' ? 'off' : ppSend,
@@ -382,12 +834,50 @@ export function RuleDrawer({
     }
   };
 
+  // Live chain preview items
+  const chainPreviewSegments = useMemo(() => {
+    const segs: { label: string; detail: string }[] = [];
+    const eNames = entryHops
+      .map((h) => nodeMap.get(h.node_id)?.name || '未选择')
+      .join(' / ');
+    segs.push({
+      label: mode === 'ix_chain' ? `前置入口 ×${entryHops.length}` : `入口 ×${entryHops.length}`,
+      detail: entryHops.length > 1 ? `${eNames} · 并行监听` : eNames,
+    });
+    if (mode === 'ix_chain') {
+      const xNames = exitHops
+        .map((h) => nodeMap.get(h.node_id)?.name || '未选择')
+        .join(' / ');
+      const pp = protocol !== 'udp' && ixProxyProtocol ? ' · PPv2' : '';
+      segs.push({
+        label: `IX 中继 ×${exitHops.length}`,
+        detail: `${xNames}${exitHops.length > 1 ? ` · ${lbStrategyLabel(ixLbStrategy)}` : ''}${pp}`,
+      });
+    }
+    egressStages.forEach((st, idx) => {
+      const gNames = st.nodes
+        .map((h) => nodeMap.get(h.node_id)?.name || '未选择')
+        .join(' / ');
+      const pp = protocol !== 'udp' && st.proxy_protocol ? ' · PPv2' : '';
+      segs.push({
+        label: `出口 ${idx + 1} ×${st.nodes.length}`,
+        detail: `${gNames}${st.nodes.length > 1 ? ` · ${lbStrategyLabel(st.load_balance_strategy)}` : ''}${pp}`,
+      });
+    });
+    const enabledTargetsCount = targets.filter((t) => t.enabled).length;
+    segs.push({
+      label: `最终目标 ×${enabledTargetsCount}`,
+      detail: `${lbStrategyLabel(lbStrategy)}${protocol !== 'udp' && ppSend !== 'off' ? ` · PP ${ppSend}` : ''}`,
+    });
+    return segs;
+  }, [entryHops, exitHops, ixLbStrategy, ixProxyProtocol, egressStages, targets, lbStrategy, ppSend, protocol, mode, nodeMap]);
+
   return (
     <Drawer
       open={open}
       onClose={onClose}
       title={editing ? `编辑规则 · ${editing.name}` : '新建转发规则'}
-      subtitle="支持入口前置 → IX 出口双跳联动与按规则指定出站源 IP"
+      subtitle="支持多入口并行、多节点负载均衡与自动熔断切换（最多追加 2 级出口）"
       footer={
         <>
           <button type="button" className="rd-btn-secondary" onClick={onClose}>
@@ -428,12 +918,12 @@ export function RuleDrawer({
                 {
                   val: 'ix_chain',
                   title: 'IX 专线双跳',
-                  desc: '前置入口经内网专线到 IX 节点，由 IX 出站到目标',
+                  desc: '前置入口经内网专线到 IX 节点，再直连或套多级出口',
                 },
                 {
                   val: 'direct',
-                  title: '单跳直连',
-                  desc: '入口节点直接转发到最终目标地址',
+                  title: '直连 / 通用起跳',
+                  desc: '通用节点直连最终目标，或经多级出口负载均衡转发',
                 },
               ] as const
             ).map((opt) => {
@@ -455,6 +945,49 @@ export function RuleDrawer({
                 </button>
               );
             })}
+          </div>
+        </div>
+
+        {/* Live Carbon Chain Summary */}
+        <div
+          style={{
+            backgroundColor: 'var(--bg-muted)',
+            borderColor: 'var(--border)',
+            borderLeftColor: 'var(--accent)',
+          }}
+          className="rounded-[2px] border border-l-[3px] px-3 py-2.5"
+        >
+          <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+            <span>转发链路预览</span>
+            <span className="font-mono text-[10.5px] text-[var(--accent-text)]">
+              {chainPreviewSegments.length - 1} 跳节点 → 落地目标
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+            {chainPreviewSegments.map((seg, i) => (
+              <React.Fragment key={seg.label + i}>
+                {i > 0 && (
+                  <ArrowRight
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                    strokeWidth={1.75}
+                  />
+                )}
+                <div
+                  style={{
+                    backgroundColor: 'var(--bg-surface)',
+                    borderColor: 'var(--border)',
+                  }}
+                  className="rounded-[2px] border px-2 py-1"
+                >
+                  <div className="font-medium text-[var(--text-primary)]">
+                    {seg.label}
+                  </div>
+                  <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
+                    {seg.detail}
+                  </div>
+                </div>
+              </React.Fragment>
+            ))}
           </div>
         </div>
 
@@ -486,125 +1019,127 @@ export function RuleDrawer({
           </div>
         </div>
 
-        {/* Entry Hop */}
+        {/* Stage 1: Entry Hops (Parallel Listeners) */}
         <div
-          style={{ borderColor: 'var(--border)' }}
-          className="space-y-3.5 rounded-[4px] border p-4"
+          style={{ borderColor: 'var(--border)', borderLeftColor: 'var(--accent)' }}
+          className="space-y-3 rounded-[3px] border border-l-[3px] p-4"
         >
-          <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-            {mode === 'ix_chain' ? '入口段（前置节点）' : '入口段（通用节点）'}
-          </div>
-          <div className="grid grid-cols-3 gap-3">
-            <div className="col-span-2">
-              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                入口节点
-              </label>
-              <select
-                className="rd-input"
-                value={entryNodeId}
-                onChange={(e) => setEntryNodeId(Number(e.target.value))}
-              >
-                {entryOptions.length === 0 ? (
-                  <option value={0}>
-                    {mode === 'ix_chain' ? '暂无「前置入口」节点' : '暂无「通用节点」'}
-                  </option>
-                ) : (
-                  <>
-                    {!entryNodeId && <option value={0}>请选择入口节点</option>}
-                    {entryOptions.map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.name} ({n.online ? '在线' : '离线'}
-                        {n.public_ip ? ` · ${n.public_ip}` : ''})
-                      </option>
-                    ))}
-                  </>
-                )}
-              </select>
-            </div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                入口端口
-              </label>
-              <input
-                className="rd-input font-mono"
-                placeholder="自动分配"
-                value={listenPort}
-                onChange={(e) => setListenPort(e.target.value)}
-              />
+              <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                {mode === 'ix_chain' ? '入口段（前置节点 · 支持多入口并行）' : '入口段（通用节点 · 支持多入口并行）'}
+              </div>
+              <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                所有已启用的入口节点将同时监听，规则流量按入口聚合计量（下游节点不重复计算）。
+              </div>
             </div>
+            {entryHops.length > 1 && (
+              <span
+                style={{
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent-soft-fg)',
+                }}
+                className="rounded-[2px] px-2 py-0.5 text-[11px] font-mono font-medium"
+              >
+                {entryHops.length} 节点并行
+              </span>
+            )}
           </div>
 
-          <OutboundIpPicker
-            label="入口出站绑定 IP（可选）"
-            hint={
+          <HopEndpointList
+            hops={entryHops}
+            nodeMap={nodeMap}
+            getOptionsForSlot={getEntryOptions}
+            nodeLabel="入口节点"
+            portLabel="入口监听端口"
+            emptyOptionText={mode === 'ix_chain' ? '暂无可用「前置入口」节点' : '暂无可用「通用节点」'}
+            selectPromptText="请选择入口节点"
+            outboundLabel="入口出站绑定 IP（可选）"
+            outboundHint={
               mode === 'ix_chain'
-                ? '前置机有多网卡时，可指定拨号 IX 专线使用的源 IPv4；需在宿主机配置对应路由表。'
-                : '单跳模式下从指定网卡 IP 发起目标连接。'
+                ? '前置机有多网卡时可指定拨号 IX 专线使用的源 IPv4。'
+                : '从指定网卡 IP 发起对下一跳的连接。'
             }
-            node={entryNode}
-            value={entryOutboundIp}
-            onChange={setEntryOutboundIp}
+            addLabel="添加并行入口节点"
+            onChange={setEntryHops}
+            onAdd={() => {
+              if (!nextAvailableEntryNodeId) return;
+              setEntryHops((prev) => [
+                ...prev,
+                { node_id: nextAvailableEntryNodeId, port: '', outbound_ip: '', enabled: true },
+              ]);
+            }}
+            canAdd={nextAvailableEntryNodeId > 0}
           />
         </div>
 
-        {/* IX Exit Hop */}
+        {/* Stage 2: IX Exit Hops */}
         {mode === 'ix_chain' && (
           <div
-            style={{ borderColor: 'var(--border)' }}
-            className="space-y-3.5 rounded-[4px] border p-4"
+            style={{ borderColor: 'var(--border)', borderLeftColor: 'var(--accent)' }}
+            className="space-y-3 rounded-[3px] border border-l-[3px] p-4"
           >
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-                出口段（IX / IXP 节点）
-              </span>
-              {exitNode && (
-                <span className="text-[12px] font-mono text-[var(--text-secondary)]">
-                  内网跳地址: {exitNode.private_ip || exitNode.public_ip || '未配置'}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                  IX 出口段（支持多节点负载均衡 / 熔断切换）
+                </div>
+                <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
+                  入口节点将按所选策略把流量分发到以下 IX 节点的内网/公网中继端口。
+                </div>
+              </div>
+              {exitHops.length > 1 && (
+                <span
+                  style={{
+                    backgroundColor: 'var(--accent-soft)',
+                    color: 'var(--accent-soft-fg)',
+                  }}
+                  className="rounded-[2px] px-2 py-0.5 text-[11px] font-mono font-medium"
+                >
+                  {exitHops.length} 节点 · {lbStrategyLabel(ixLbStrategy)}
                 </span>
               )}
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
-              <div className="col-span-2">
+            <HopEndpointList
+              hops={exitHops}
+              nodeMap={nodeMap}
+              getOptionsForSlot={getExitOptions}
+              nodeLabel="IX 出口节点"
+              portLabel="IX 中继端口"
+              emptyOptionText="暂无可用「IX 出口」节点"
+              selectPromptText="请选择 IX 出口节点"
+              outboundLabel="IX 出口绑定源 IP（可选）"
+              outboundHint="选择该规则在 IX 节点走哪个网卡/公网 IPv4 出站，适合多线 BGP 分流。"
+              preferPrivateAddr
+              addLabel="添加备选 IX 节点"
+              onChange={setExitHops}
+              onAdd={() => {
+                if (!nextAvailableExitNodeId) return;
+                setExitHops((prev) => [
+                  ...prev,
+                  { node_id: nextAvailableExitNodeId, port: '', outbound_ip: '', enabled: true },
+                ]);
+              }}
+              canAdd={nextAvailableExitNodeId > 0}
+            />
+
+            <div className="grid grid-cols-1 gap-3 pt-1">
+              <div>
                 <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                  IX 出口节点
+                  入口 → IX 多节点调度策略
                 </label>
                 <select
                   className="rd-input"
-                  value={exitNodeId}
-                  onChange={(e) => setExitNodeId(Number(e.target.value))}
+                  value={ixLbStrategy}
+                  onChange={(e) => setIxLbStrategy(e.target.value as LoadBalanceStrategy)}
                 >
-                  <option value={0}>
-                    {exitOptions.length === 0 ? '暂无「IX 出口」节点' : '请选择出口节点'}
-                  </option>
-                  {exitOptions.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.name} ({n.private_ip || n.public_ip || '无地址'} ·{' '}
-                      {n.online ? '在线' : '离线'})
-                    </option>
-                  ))}
+                  <option value="first">仅主节点（仅使用第 1 个已启用节点）</option>
+                  <option value="failover">故障转移（连续 3 次失败自动熔断 30s 切换）</option>
+                  <option value="round_robin">轮询均衡（Round-Robin）</option>
                 </select>
               </div>
-              <div>
-                <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                  IX 中继端口
-                </label>
-                <input
-                  className="rd-input font-mono"
-                  placeholder="自动分配"
-                  value={ixPort}
-                  onChange={(e) => setIxPort(e.target.value)}
-                />
-              </div>
             </div>
-
-            <OutboundIpPicker
-              label="IX 出口绑定源 IP（每条规则独立选择）"
-              hint="选择该规则在 IX 节点上走哪个网卡/公网 IPv4 出站，适合多线 BGP / IXP 分流。"
-              node={exitNode}
-              value={exitOutboundIp}
-              onChange={setExitOutboundIp}
-            />
 
             {protocol !== 'udp' && (
               <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
@@ -619,7 +1154,7 @@ export function RuleDrawer({
                     前置 → IX 内网自动启用 PROXY protocol v2
                   </span>
                   <span className="block text-[11.5px] text-[var(--text-muted)]">
-                    仅当最终落地端需要获取用户真实 IP 且入口出站 IP 固定时开启（IX 节点将校验信任源 IP；NAT 入口机请保持关闭）。
+                    IX 节点将自动把全部已启用入口节点的出站 IP/内网 IP/公网 IP 加入信任白名单。
                   </span>
                 </span>
               </label>
@@ -627,103 +1162,184 @@ export function RuleDrawer({
           </div>
         )}
 
-        {/* Optional Extra Egress Hop */}
+        {/* Stage 3..4: Optional Extra Egress Stages (0..=2) */}
         <div
-          style={{ borderColor: useEgressHop ? 'var(--ok)' : 'var(--border)' }}
-          className="space-y-3.5 rounded-[4px] border p-4 transition-colors"
+          style={{ borderColor: egressStages.length > 0 ? 'var(--ok)' : 'var(--border)' }}
+          className="space-y-3 rounded-[3px] border p-4 transition-colors"
         >
-          <label className="flex items-start justify-between gap-3 cursor-pointer">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                追加出口跳（套「出口」落地节点 · 可选）
+                追加出口阶段（0–{MAX_EXTRA_EGRESS_STAGES} 级落地中转 · 可选）
               </div>
               <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
-                {mode === 'ix_chain'
-                  ? '开启后组成「前置入口 → IX 出口 → 出口节点 → 最终目标」三跳链路'
-                  : '开启后组成「通用节点 → 出口节点 → 最终目标」双跳链路'}
+                {egressStages.length === 0
+                  ? '可按顺序追加 1–2 级「出口」落地阶段，每级独立配置多节点负载均衡与 PP v2。'
+                  : `当前已串联 ${egressStages.length} 级出口阶段（最多 ${MAX_EXTRA_EGRESS_STAGES} 级）。`}
               </div>
             </div>
-            <input
-              type="checkbox"
-              checked={useEgressHop}
-              onChange={(e) => handleToggleEgressHop(e.target.checked)}
-              className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]"
-            />
-          </label>
+            <button
+              type="button"
+              onClick={handleAddEgressStage}
+              disabled={egressStages.length >= MAX_EXTRA_EGRESS_STAGES}
+              className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-text)] hover:border-[var(--accent)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+              {egressStages.length === 0
+                ? '添加出口阶段 1'
+                : egressStages.length === 1
+                  ? '追加出口阶段 2'
+                  : '已达 2 级上限'}
+            </button>
+          </div>
 
-          {useEgressHop && (
-            <div className="space-y-3.5 pt-1">
-              <div className="grid grid-cols-3 gap-3">
-                <div className="col-span-2">
+          {egressStages.map((stage, stageIdx) => {
+            const canAddToStage = nextAvailableEgressNodeId > 0;
+            const prevStageLabel =
+              stageIdx === 0
+                ? mode === 'ix_chain'
+                  ? 'IX 出口段'
+                  : '入口段'
+                : `出口阶段 ${stageIdx}`;
+            return (
+              <div
+                key={stageIdx}
+                style={{
+                  borderColor: 'var(--border)',
+                  borderLeftColor: 'var(--ok)',
+                  backgroundColor: 'var(--bg-surface)',
+                }}
+                className="space-y-3 rounded-[3px] border border-l-[3px] p-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      出口阶段 {stageIdx + 1}
+                    </span>
+                    {stage.nodes.length > 1 && (
+                      <span
+                        style={{
+                          backgroundColor: 'var(--ok-soft)',
+                          color: 'var(--ok-soft-fg)',
+                        }}
+                        className="rounded-[2px] px-1.5 py-0.5 text-[10.5px] font-mono font-medium"
+                      >
+                        {stage.nodes.length} 节点 · {lbStrategyLabel(stage.load_balance_strategy)}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEgressStages((prev) => prev.filter((_, i) => i !== stageIdx))
+                    }
+                    className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--err)] cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    移除本阶段
+                  </button>
+                </div>
+
+                <HopEndpointList
+                  hops={stage.nodes}
+                  nodeMap={nodeMap}
+                  getOptionsForSlot={(slotIdx, curId) =>
+                    getEgressOptions(stageIdx, slotIdx, curId)
+                  }
+                  nodeLabel="出口节点"
+                  portLabel="出口中继端口"
+                  emptyOptionText="暂无可用「出口」角色节点"
+                  selectPromptText="请选择出口节点"
+                  outboundLabel="出口节点绑定源 IP（可选）"
+                  outboundHint="向外连接下一跳或落地目标时使用的源 IPv4；连 127.0.0.1 时自动跳过。"
+                  addLabel="添加同级负载出口节点"
+                  onChange={(nextNodes) =>
+                    setEgressStages((prev) =>
+                      prev.map((st, i) =>
+                        i === stageIdx ? { ...st, nodes: nextNodes } : st,
+                      ),
+                    )
+                  }
+                  onAdd={() => {
+                    if (!nextAvailableEgressNodeId) return;
+                    setEgressStages((prev) =>
+                      prev.map((st, i) =>
+                        i === stageIdx
+                          ? {
+                              ...st,
+                              nodes: [
+                                ...st.nodes,
+                                {
+                                  node_id: nextAvailableEgressNodeId,
+                                  port: '',
+                                  outbound_ip: '',
+                                  enabled: true,
+                                },
+                              ],
+                            }
+                          : st,
+                      ),
+                    );
+                  }}
+                  canAdd={canAddToStage}
+                />
+
+                <div>
                   <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                    出口节点（节点管理中类型为「出口」的机器）
+                    {prevStageLabel} → 出口阶段 {stageIdx + 1} 调度策略
                   </label>
                   <select
                     className="rd-input"
-                    value={egressNodeId}
-                    onChange={(e) => setEgressNodeId(Number(e.target.value))}
+                    value={stage.load_balance_strategy}
+                    onChange={(e) => {
+                      const val = e.target.value as LoadBalanceStrategy;
+                      setEgressStages((prev) =>
+                        prev.map((st, i) =>
+                          i === stageIdx ? { ...st, load_balance_strategy: val } : st,
+                        ),
+                      );
+                    }}
                   >
-                    <option value={0}>
-                      {egressOptions.length === 0
-                        ? '暂无「出口」角色节点（请先在节点管理添加）'
-                        : '请选择出口节点'}
-                    </option>
-                    {egressOptions.map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.name} ({n.public_ip || n.private_ip || '无地址'} ·{' '}
-                        {n.online ? '在线' : '离线'})
-                      </option>
-                    ))}
+                    <option value="first">仅主节点（仅第 1 个已启用节点）</option>
+                    <option value="failover">故障转移（连续 3 次失败自动熔断 30s 切换）</option>
+                    <option value="round_robin">轮询均衡（Round-Robin）</option>
                   </select>
                 </div>
-                <div>
-                  <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                    出口中继端口
+
+                {protocol !== 'udp' && (
+                  <label className="flex items-start gap-2.5 pt-0.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={stage.proxy_protocol}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setEgressStages((prev) =>
+                          prev.map((st, i) =>
+                            i === stageIdx ? { ...st, proxy_protocol: checked } : st,
+                          ),
+                        );
+                      }}
+                      className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+                    />
+                    <span>
+                      <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                        {prevStageLabel} → 出口阶段 {stageIdx + 1} 启用 PROXY protocol v2
+                      </span>
+                      <span className="block text-[11.5px] text-[var(--text-muted)]">
+                        开启后本阶段全部节点自动将上一跳所有节点的出站/公私网 IP 加入信任白名单。
+                      </span>
+                    </span>
                   </label>
-                  <input
-                    className="rd-input font-mono"
-                    placeholder="自动分配"
-                    value={egressPort}
-                    onChange={(e) => setEgressPort(e.target.value)}
-                  />
-                </div>
+                )}
               </div>
-
-              <OutboundIpPicker
-                label="出口节点绑定源 IP（可选）"
-                hint="出口节点向外访问最终落地目标时使用的源 IPv4；连本机 127.0.0.1 时会自动跳过绑定。"
-                node={egressNode}
-                value={egressOutboundIp}
-                onChange={setEgressOutboundIp}
-              />
-
-              {protocol !== 'udp' && (
-                <label className="flex items-start gap-2.5 pt-1 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={egressProxyProtocol}
-                    onChange={(e) => setEgressProxyProtocol(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
-                  />
-                  <span>
-                    <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
-                      {mode === 'ix_chain' ? 'IX 出口 → 出口节点' : '通用节点 → 出口节点'}{' '}
-                      启用 PROXY protocol v2
-                    </span>
-                    <span className="block text-[11.5px] text-[var(--text-muted)]">
-                      开启后向出口节点透传客户端源 IP（出口节点自动校验上一跳信任源 IP）。
-                    </span>
-                  </span>
-                </label>
-              )}
-            </div>
-          )}
+            );
+          })}
         </div>
 
         {/* Final Targets */}
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="space-y-3 rounded-[4px] border p-4"
+          className="space-y-3 rounded-[3px] border p-4"
         >
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">

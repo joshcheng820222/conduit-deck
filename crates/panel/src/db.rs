@@ -4,8 +4,8 @@ use std::str::FromStr;
 use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
     ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
-    Protocol, ProxyProtocolVersion, RuleGroup, RuleMode, RuleTarget, TrafficCountMode,
-    TrafficQuotaCycle,
+    Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
+    TrafficCountMode, TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
     CreateNodeRequest, CreateRuleRequest, McpSettingsView, NodeRuntimeView, NodeStatusReport,
@@ -76,6 +76,12 @@ const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, priv
     port_range, remark, is_po_intranet, proxy_protocol, proxy_host, proxy_port, \
     proxy_username, proxy_password, disable_terminal, traffic_quota_cycle, traffic_limit_bytes, \
     traffic_count_mode, traffic_reset_day, traffic_reset_month, created_at";
+
+const RULE_SELECT_COLS: &str = "id, name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
+    exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
+    egress_proxy_protocol, entry_hops_json, exit_hops_json, ix_load_balance_strategy, egress_stages_json, \
+    targets_json, load_balance_strategy, proxy_protocol_send, ix_proxy_protocol, \
+    upload_bytes, download_bytes, rule_group, remark, created_at";
 
 #[derive(Clone)]
 pub struct Db {
@@ -207,6 +213,10 @@ impl Db {
                 egress_port INTEGER,
                 egress_outbound_ip TEXT,
                 egress_proxy_protocol INTEGER NOT NULL DEFAULT 0,
+                entry_hops_json TEXT NOT NULL DEFAULT '',
+                exit_hops_json TEXT NOT NULL DEFAULT '',
+                ix_load_balance_strategy TEXT NOT NULL DEFAULT 'first',
+                egress_stages_json TEXT NOT NULL DEFAULT '',
                 targets_json TEXT NOT NULL,
                 load_balance_strategy TEXT NOT NULL DEFAULT 'first',
                 proxy_protocol_send TEXT NOT NULL DEFAULT 'off',
@@ -374,6 +384,22 @@ impl Db {
             (
                 "egress_proxy_protocol",
                 "ALTER TABLE rules ADD COLUMN egress_proxy_protocol INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "entry_hops_json",
+                "ALTER TABLE rules ADD COLUMN entry_hops_json TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "exit_hops_json",
+                "ALTER TABLE rules ADD COLUMN exit_hops_json TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "ix_load_balance_strategy",
+                "ALTER TABLE rules ADD COLUMN ix_load_balance_strategy TEXT NOT NULL DEFAULT 'first'",
+            ),
+            (
+                "egress_stages_json",
+                "ALTER TABLE rules ADD COLUMN egress_stages_json TEXT NOT NULL DEFAULT ''",
             ),
         ] {
             if !rule_col_names.contains(col) {
@@ -609,15 +635,12 @@ impl Db {
     }
 
     pub async fn count_rules_referencing_node(&self, node_id: i64) -> Result<i64, sqlx::Error> {
-        let row = sqlx::query(
-            "SELECT COUNT(*) AS cnt FROM rules WHERE entry_node_id = ? OR exit_node_id = ? OR egress_node_id = ?",
-        )
-        .bind(node_id)
-        .bind(node_id)
-        .bind(node_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(row.get("cnt"))
+        let rules = self.list_rules().await?;
+        let cnt = rules
+            .iter()
+            .filter(|r| r.all_node_ids().contains(&node_id))
+            .count();
+        Ok(cnt as i64)
     }
 
     pub async fn delete_node(&self, id: i64) -> Result<bool, sqlx::Error> {
@@ -629,29 +652,17 @@ impl Db {
     }
 
     pub async fn list_rules(&self) -> Result<Vec<ForwardRule>, sqlx::Error> {
-        let rows = sqlx::query(
-            "SELECT id, name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
-             exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
-             egress_proxy_protocol, targets_json, load_balance_strategy, \
-             proxy_protocol_send, ix_proxy_protocol, upload_bytes, download_bytes, rule_group, remark, created_at \
-             FROM rules ORDER BY id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let sql = format!("SELECT {RULE_SELECT_COLS} FROM rules ORDER BY id ASC");
+        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         Ok(rows.into_iter().map(row_to_rule).collect())
     }
 
     pub async fn get_rule(&self, id: i64) -> Result<Option<ForwardRule>, sqlx::Error> {
-        let row = sqlx::query(
-            "SELECT id, name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
-             exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
-             egress_proxy_protocol, targets_json, load_balance_strategy, \
-             proxy_protocol_send, ix_proxy_protocol, upload_bytes, download_bytes, rule_group, remark, created_at \
-             FROM rules WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let sql = format!("SELECT {RULE_SELECT_COLS} FROM rules WHERE id = ?");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(row_to_rule))
     }
 
@@ -662,13 +673,15 @@ impl Db {
         ix_port: Option<u16>,
         egress_port: Option<u16>,
     ) -> Result<ForwardRule, sqlx::Error> {
+        let (entry_hops_json, exit_hops_json, egress_stages_json) =
+            serialize_rule_hops_for_create(req, listen_port, ix_port, egress_port);
         let targets_json = serde_json::to_string(&req.targets).unwrap_or_else(|_| "[]".into());
         let res = sqlx::query(
             "INSERT INTO rules (name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
              exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
-             egress_proxy_protocol, targets_json, load_balance_strategy, \
-             proxy_protocol_send, ix_proxy_protocol, rule_group, remark) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             egress_proxy_protocol, entry_hops_json, exit_hops_json, ix_load_balance_strategy, egress_stages_json, \
+             targets_json, load_balance_strategy, proxy_protocol_send, ix_proxy_protocol, rule_group, remark) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.name.trim())
         .bind(if req.enabled { 1i64 } else { 0i64 })
@@ -684,6 +697,10 @@ impl Db {
         .bind(egress_port.map(|p| p as i64))
         .bind(normalize_opt_ip(&req.egress_outbound_ip))
         .bind(if req.egress_proxy_protocol { 1i64 } else { 0i64 })
+        .bind(&entry_hops_json)
+        .bind(&exit_hops_json)
+        .bind(req.ix_load_balance_strategy.as_str())
+        .bind(&egress_stages_json)
         .bind(&targets_json)
         .bind(req.load_balance_strategy.as_str())
         .bind(req.proxy_protocol_send.as_str())
@@ -706,13 +723,15 @@ impl Db {
         let mut tx = self.pool.begin().await?;
         let mut ids = Vec::with_capacity(items.len());
         for (req, listen_port, ix_port, egress_port) in items {
+            let (entry_hops_json, exit_hops_json, egress_stages_json) =
+                serialize_rule_hops_for_create(req, *listen_port, *ix_port, *egress_port);
             let targets_json = serde_json::to_string(&req.targets).unwrap_or_else(|_| "[]".into());
             let res = sqlx::query(
                 "INSERT INTO rules (name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
                  exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
-                 egress_proxy_protocol, targets_json, load_balance_strategy, \
-                 proxy_protocol_send, ix_proxy_protocol, rule_group, remark) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 egress_proxy_protocol, entry_hops_json, exit_hops_json, ix_load_balance_strategy, egress_stages_json, \
+                 targets_json, load_balance_strategy, proxy_protocol_send, ix_proxy_protocol, rule_group, remark) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(req.name.trim())
             .bind(if req.enabled { 1i64 } else { 0i64 })
@@ -728,6 +747,10 @@ impl Db {
             .bind(egress_port.map(|p| p as i64))
             .bind(normalize_opt_ip(&req.egress_outbound_ip))
             .bind(if req.egress_proxy_protocol { 1i64 } else { 0i64 })
+            .bind(&entry_hops_json)
+            .bind(&exit_hops_json)
+            .bind(req.ix_load_balance_strategy.as_str())
+            .bind(&egress_stages_json)
             .bind(&targets_json)
             .bind(req.load_balance_strategy.as_str())
             .bind(req.proxy_protocol_send.as_str())
@@ -746,11 +769,14 @@ impl Db {
     }
 
     pub async fn update_rule_record(&self, rule: &ForwardRule) -> Result<(), sqlx::Error> {
+        let (entry_hops_json, exit_hops_json, egress_stages_json) =
+            serialize_rule_hops_for_rule(rule);
         let targets_json = serde_json::to_string(&rule.targets).unwrap_or_else(|_| "[]".into());
         sqlx::query(
             "UPDATE rules SET name = ?, enabled = ?, mode = ?, protocol = ?, entry_node_id = ?, listen_port = ?, \
              entry_outbound_ip = ?, exit_node_id = ?, ix_port = ?, exit_outbound_ip = ?, \
              egress_node_id = ?, egress_port = ?, egress_outbound_ip = ?, egress_proxy_protocol = ?, \
+             entry_hops_json = ?, exit_hops_json = ?, ix_load_balance_strategy = ?, egress_stages_json = ?, \
              targets_json = ?, load_balance_strategy = ?, proxy_protocol_send = ?, ix_proxy_protocol = ?, \
              rule_group = ?, remark = ? WHERE id = ?",
         )
@@ -768,6 +794,10 @@ impl Db {
         .bind(rule.egress_port.map(|p| p as i64))
         .bind(&rule.egress_outbound_ip)
         .bind(if rule.egress_proxy_protocol { 1i64 } else { 0i64 })
+        .bind(&entry_hops_json)
+        .bind(&exit_hops_json)
+        .bind(rule.ix_load_balance_strategy.as_str())
+        .bind(&egress_stages_json)
         .bind(&targets_json)
         .bind(rule.load_balance_strategy.as_str())
         .bind(rule.proxy_protocol_send.as_str())
@@ -786,11 +816,14 @@ impl Db {
         }
         let mut tx = self.pool.begin().await?;
         for rule in rules {
+            let (entry_hops_json, exit_hops_json, egress_stages_json) =
+                serialize_rule_hops_for_rule(rule);
             let targets_json = serde_json::to_string(&rule.targets).unwrap_or_else(|_| "[]".into());
             sqlx::query(
                 "UPDATE rules SET name = ?, enabled = ?, mode = ?, protocol = ?, entry_node_id = ?, listen_port = ?, \
                  entry_outbound_ip = ?, exit_node_id = ?, ix_port = ?, exit_outbound_ip = ?, \
                  egress_node_id = ?, egress_port = ?, egress_outbound_ip = ?, egress_proxy_protocol = ?, \
+                 entry_hops_json = ?, exit_hops_json = ?, ix_load_balance_strategy = ?, egress_stages_json = ?, \
                  targets_json = ?, load_balance_strategy = ?, proxy_protocol_send = ?, ix_proxy_protocol = ?, \
                  rule_group = ?, remark = ? WHERE id = ?",
             )
@@ -808,6 +841,10 @@ impl Db {
             .bind(rule.egress_port.map(|p| p as i64))
             .bind(&rule.egress_outbound_ip)
             .bind(if rule.egress_proxy_protocol { 1i64 } else { 0i64 })
+            .bind(&entry_hops_json)
+            .bind(&exit_hops_json)
+            .bind(rule.ix_load_balance_strategy.as_str())
+            .bind(&egress_stages_json)
             .bind(&targets_json)
             .bind(rule.load_balance_strategy.as_str())
             .bind(rule.proxy_protocol_send.as_str())
@@ -949,8 +986,9 @@ impl Db {
     }
 
     /// Record traffic reported by `reporting_node_id`.
-    /// Only attributes traffic when `reporting_node_id == rule.entry_node_id`
-    /// so `ix_chain` rules do not double-count bytes across both Entry and Exit hops.
+    /// Only attributes traffic when `reporting_node_id` belongs to `rule.effective_entry_hops()`
+    /// so multi-hop rules do not double-count bytes across IX or Egress hops, while parallel
+    /// entry listeners accurately accumulate all real ingress traffic.
     /// Returns only the deltas accepted for an entry rule so live telemetry tracks
     /// single-counted rule rates and aggregate history.
     pub async fn apply_traffic(
@@ -962,18 +1000,32 @@ impl Db {
         if deltas.is_empty() {
             return Ok(applied);
         }
+        let mut entry_cache: std::collections::HashMap<i64, bool> =
+            std::collections::HashMap::new();
         for d in deltas {
             if d.upload == 0 && d.download == 0 {
                 continue;
             }
+            let is_entry = if let Some(&cached) = entry_cache.get(&d.rule_id) {
+                cached
+            } else {
+                let flag = self
+                    .get_rule(d.rule_id)
+                    .await?
+                    .is_some_and(|r| r.is_entry_node(reporting_node_id));
+                entry_cache.insert(d.rule_id, flag);
+                flag
+            };
+            if !is_entry {
+                continue;
+            }
             let res = sqlx::query(
                 "UPDATE rules SET upload_bytes = upload_bytes + ?, download_bytes = download_bytes + ? \
-                 WHERE id = ? AND entry_node_id = ?",
+                 WHERE id = ?",
             )
             .bind(d.upload as i64)
             .bind(d.download as i64)
             .bind(d.rule_id)
-            .bind(reporting_node_id)
             .execute(&self.pool)
             .await?;
             if res.rows_affected() > 0 {
@@ -1227,11 +1279,7 @@ impl Db {
             .map(|node| {
                 let rule_count = rules
                     .iter()
-                    .filter(|r| {
-                        r.entry_node_id == node.id
-                            || r.exit_node_id == Some(node.id)
-                            || r.egress_node_id == Some(node.id)
-                    })
+                    .filter(|r| r.all_node_ids().contains(&node.id))
                     .count();
                 let window = compute_active_cycle(
                     today,
@@ -1604,25 +1652,165 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
     }
 }
 
+fn serialize_rule_hops_for_create(
+    req: &CreateRuleRequest,
+    listen_port: u16,
+    ix_port: Option<u16>,
+    egress_port: Option<u16>,
+) -> (String, String, String) {
+    let entry_hops = if !req.entry_hops.is_empty() {
+        req.entry_hops.clone()
+    } else {
+        vec![RuleHopEndpoint {
+            node_id: req.entry_node_id,
+            port: listen_port,
+            outbound_ip: normalize_opt_ip(&req.entry_outbound_ip),
+            enabled: true,
+        }]
+    };
+
+    let exit_hops = if req.mode == RuleMode::Direct {
+        Vec::new()
+    } else if !req.exit_hops.is_empty() {
+        req.exit_hops.clone()
+    } else if let Some(exit_id) = req.exit_node_id {
+        vec![RuleHopEndpoint {
+            node_id: exit_id,
+            port: ix_port.unwrap_or(0),
+            outbound_ip: normalize_opt_ip(&req.exit_outbound_ip),
+            enabled: true,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let egress_stages = if !req.egress_stages.is_empty() {
+        req.egress_stages.clone()
+    } else if let Some(eg_id) = req.egress_node_id {
+        vec![RuleHopStage {
+            nodes: vec![RuleHopEndpoint {
+                node_id: eg_id,
+                port: egress_port.unwrap_or(0),
+                outbound_ip: normalize_opt_ip(&req.egress_outbound_ip),
+                enabled: true,
+            }],
+            load_balance_strategy: LoadBalanceStrategy::First,
+            proxy_protocol: req.egress_proxy_protocol,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    (
+        serde_json::to_string(&entry_hops).unwrap_or_else(|_| "[]".into()),
+        serde_json::to_string(&exit_hops).unwrap_or_else(|_| "[]".into()),
+        serde_json::to_string(&egress_stages).unwrap_or_else(|_| "[]".into()),
+    )
+}
+
+fn serialize_rule_hops_for_rule(rule: &ForwardRule) -> (String, String, String) {
+    let entry_hops = rule.effective_entry_hops();
+    let exit_hops = rule.effective_exit_hops();
+    let egress_stages = rule.effective_egress_stages();
+    (
+        serde_json::to_string(&entry_hops).unwrap_or_else(|_| "[]".into()),
+        serde_json::to_string(&exit_hops).unwrap_or_else(|_| "[]".into()),
+        serde_json::to_string(&egress_stages).unwrap_or_else(|_| "[]".into()),
+    )
+}
+
 fn row_to_rule(row: sqlx::sqlite::SqliteRow) -> ForwardRule {
+    let mode = RuleMode::from_db_str(row.get::<String, _>("mode").as_str());
+    let entry_node_id: i64 = row.get("entry_node_id");
+    let listen_port = row.get::<i64, _>("listen_port") as u16;
+    let entry_outbound_ip: Option<String> = row.get("entry_outbound_ip");
+    let exit_node_id: Option<i64> = row.get("exit_node_id");
+    let ix_port: Option<u16> = row.get::<Option<i64>, _>("ix_port").map(|p| p as u16);
+    let exit_outbound_ip: Option<String> = row.get("exit_outbound_ip");
+    let egress_node_id: Option<i64> = row.get("egress_node_id");
+    let egress_port: Option<u16> = row.get::<Option<i64>, _>("egress_port").map(|p| p as u16);
+    let egress_outbound_ip: Option<String> = row.get("egress_outbound_ip");
+    let egress_proxy_protocol = row.get::<i64, _>("egress_proxy_protocol") != 0;
+
+    let entry_hops_raw: String = row.get("entry_hops_json");
+    let mut entry_hops: Vec<RuleHopEndpoint> = if entry_hops_raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&entry_hops_raw).unwrap_or_default()
+    };
+    if entry_hops.is_empty() {
+        entry_hops.push(RuleHopEndpoint {
+            node_id: entry_node_id,
+            port: listen_port,
+            outbound_ip: entry_outbound_ip.clone(),
+            enabled: true,
+        });
+    }
+
+    let exit_hops_raw: String = row.get("exit_hops_json");
+    let mut exit_hops: Vec<RuleHopEndpoint> = if mode == RuleMode::Direct || exit_hops_raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&exit_hops_raw).unwrap_or_default()
+    };
+    if mode == RuleMode::IxChain && exit_hops.is_empty() {
+        if let Some(eid) = exit_node_id {
+            exit_hops.push(RuleHopEndpoint {
+                node_id: eid,
+                port: ix_port.unwrap_or(0),
+                outbound_ip: exit_outbound_ip.clone(),
+                enabled: true,
+            });
+        }
+    }
+
+    let ix_load_balance_strategy = LoadBalanceStrategy::from_db_str(
+        row.get::<String, _>("ix_load_balance_strategy").as_str(),
+    );
+
+    let egress_stages_raw: String = row.get("egress_stages_json");
+    let mut egress_stages: Vec<RuleHopStage> = if egress_stages_raw.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&egress_stages_raw).unwrap_or_default()
+    };
+    if egress_stages.is_empty() {
+        if let Some(eg_id) = egress_node_id {
+            egress_stages.push(RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: eg_id,
+                    port: egress_port.unwrap_or(0),
+                    outbound_ip: egress_outbound_ip.clone(),
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol: egress_proxy_protocol,
+            });
+        }
+    }
+
     let targets_json: String = row.get("targets_json");
     let targets: Vec<RuleTarget> = serde_json::from_str(&targets_json).unwrap_or_default();
     ForwardRule {
         id: row.get("id"),
         name: row.get("name"),
         enabled: row.get::<i64, _>("enabled") != 0,
-        mode: RuleMode::from_db_str(row.get::<String, _>("mode").as_str()),
+        mode,
         protocol: Protocol::from_db_str(row.get::<String, _>("protocol").as_str()),
-        entry_node_id: row.get("entry_node_id"),
-        listen_port: row.get::<i64, _>("listen_port") as u16,
-        entry_outbound_ip: row.get("entry_outbound_ip"),
-        exit_node_id: row.get("exit_node_id"),
-        ix_port: row.get::<Option<i64>, _>("ix_port").map(|p| p as u16),
-        exit_outbound_ip: row.get("exit_outbound_ip"),
-        egress_node_id: row.get("egress_node_id"),
-        egress_port: row.get::<Option<i64>, _>("egress_port").map(|p| p as u16),
-        egress_outbound_ip: row.get("egress_outbound_ip"),
-        egress_proxy_protocol: row.get::<i64, _>("egress_proxy_protocol") != 0,
+        entry_node_id,
+        listen_port,
+        entry_outbound_ip,
+        exit_node_id,
+        ix_port,
+        exit_outbound_ip,
+        egress_node_id,
+        egress_port,
+        egress_outbound_ip,
+        egress_proxy_protocol,
+        entry_hops,
+        exit_hops,
+        ix_load_balance_strategy,
+        egress_stages,
         targets,
         load_balance_strategy: LoadBalanceStrategy::from_db_str(
             row.get::<String, _>("load_balance_strategy").as_str(),
@@ -1636,5 +1824,532 @@ fn row_to_rule(row: sqlx::sqlite::SqliteRow) -> ForwardRule {
         rule_group: RuleGroup::from_db_str(row.get::<String, _>("rule_group").as_str()),
         remark: row.get("remark"),
         created_at: row.get("created_at"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use conduit_deck_shared::{
+        models::{
+            IpStack, LoadBalanceStrategy, NodeRole, Protocol, ProxyProtocolVersion, RuleGroup,
+            RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
+        },
+        protocol::{CreateNodeRequest, CreateRuleRequest, TrafficDelta},
+    };
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    fn sample_node_req(name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str) -> CreateNodeRequest {
+        CreateNodeRequest {
+            name: name.to_string(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: pub_ip.to_string(),
+            private_ip: priv_ip.to_string(),
+            region: "HK".to_string(),
+            line_tag: "IX".to_string(),
+            port_range: "10000-60000".to_string(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_sqlite_migration_hydrates_direct_ix_and_egress_rules_without_dropping_data() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "conduit_deck_legacy_mig_{}_{}.db",
+            std::process::id(),
+            nanos
+        ));
+        let path_str = db_path.to_str().unwrap();
+        let _ = std::fs::remove_file(&db_path);
+
+        // Initialize baseline schema and create participating nodes, then downgrade `rules`
+        // to the pre-multi-hop schema (without the 4 structured hop columns).
+        let entry_id;
+        let exit_id;
+        let egress_id;
+        {
+            let db = Db::connect(path_str).await.expect("initial sqlite open");
+            entry_id = db
+                .create_node(
+                    &sample_node_req("Legacy-Entry", NodeRole::Entry, "1.1.1.1", "10.0.0.1"),
+                    "tok-e",
+                )
+                .await
+                .unwrap()
+                .id;
+            exit_id = db
+                .create_node(
+                    &sample_node_req("Legacy-Exit", NodeRole::Exit, "2.2.2.2", "10.0.1.2"),
+                    "tok-x",
+                )
+                .await
+                .unwrap()
+                .id;
+            egress_id = db
+                .create_node(
+                    &sample_node_req("Legacy-Egress", NodeRole::Egress, "3.3.3.3", ""),
+                    "tok-g",
+                )
+                .await
+                .unwrap()
+                .id;
+            db.pool().close().await;
+        }
+
+        {
+            let opts = SqliteConnectOptions::new().filename(&db_path);
+            let raw = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .expect("raw sqlite open");
+
+            for col in [
+                "entry_hops_json",
+                "exit_hops_json",
+                "ix_load_balance_strategy",
+                "egress_stages_json",
+            ] {
+                sqlx::query(&format!("ALTER TABLE rules DROP COLUMN {col}"))
+                    .execute(&raw)
+                    .await
+                    .expect("drop migrated column");
+            }
+
+            let pre_cols: Vec<String> = sqlx::query("PRAGMA table_info(rules)")
+                .fetch_all(&raw)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get::<String, _>("name"))
+                .collect();
+            assert!(!pre_cols.iter().any(|c| c == "entry_hops_json"));
+            assert!(!pre_cols.iter().any(|c| c == "exit_hops_json"));
+            assert!(!pre_cols.iter().any(|c| c == "ix_load_balance_strategy"));
+            assert!(!pre_cols.iter().any(|c| c == "egress_stages_json"));
+
+            let targets_json = r#"[{"host":"9.9.9.9","port":443}]"#;
+            // 1) Legacy Direct rule
+            sqlx::query(
+                "INSERT INTO rules (name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
+                 targets_json, load_balance_strategy, proxy_protocol_send, upload_bytes, download_bytes, rule_group, remark) \
+                 VALUES (?, 1, 'direct', 'tcp', ?, 10001, '10.0.0.1', ?, 'round_robin', 'v2', 111, 222, 'default', 'legacy-direct')",
+            )
+            .bind("Legacy-Direct")
+            .bind(entry_id)
+            .bind(targets_json)
+            .execute(&raw)
+            .await
+            .unwrap();
+
+            // 2) Legacy 2-hop IX Chain rule
+            sqlx::query(
+                "INSERT INTO rules (name, enabled, mode, protocol, entry_node_id, listen_port, exit_node_id, ix_port, \
+                 exit_outbound_ip, ix_proxy_protocol, targets_json, load_balance_strategy, proxy_protocol_send) \
+                 VALUES (?, 1, 'ix_chain', 'tcp+udp', ?, 10002, ?, 20002, '10.0.1.2', 1, ?, 'failover', 'off')",
+            )
+            .bind("Legacy-IX")
+            .bind(entry_id)
+            .bind(exit_id)
+            .bind(targets_json)
+            .execute(&raw)
+            .await
+            .unwrap();
+
+            // 3) Legacy 3-hop IX + Egress rule
+            sqlx::query(
+                "INSERT INTO rules (name, enabled, mode, protocol, entry_node_id, listen_port, exit_node_id, ix_port, \
+                 egress_node_id, egress_port, egress_outbound_ip, egress_proxy_protocol, ix_proxy_protocol, \
+                 targets_json, load_balance_strategy, proxy_protocol_send) \
+                 VALUES (?, 1, 'ix_chain', 'tcp', ?, 10003, ?, 20003, ?, 30003, '3.3.3.3', 1, 1, ?, 'first', 'v1')",
+            )
+            .bind("Legacy-3Hop")
+            .bind(entry_id)
+            .bind(exit_id)
+            .bind(egress_id)
+            .bind(targets_json)
+            .execute(&raw)
+            .await
+            .unwrap();
+
+            raw.close().await;
+        }
+
+        // Reconnect via Db::connect -> must apply ALTER TABLE migrations cleanly and hydrate rows
+        let migrated = Db::connect(path_str).await.expect("migrate legacy db");
+        let cols: Vec<String> = sqlx::query("PRAGMA table_info(rules)")
+            .fetch_all(migrated.pool())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+        for expected in [
+            "entry_hops_json",
+            "exit_hops_json",
+            "ix_load_balance_strategy",
+            "egress_stages_json",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "missing migrated column {expected}"
+            );
+        }
+
+        let rules = migrated.list_rules().await.unwrap();
+        assert_eq!(rules.len(), 3);
+
+        let r_direct = rules.iter().find(|r| r.name == "Legacy-Direct").unwrap();
+        assert_eq!(
+            r_direct.effective_entry_hops(),
+            vec![RuleHopEndpoint {
+                node_id: entry_id,
+                port: 10001,
+                outbound_ip: Some("10.0.0.1".into()),
+                enabled: true,
+            }]
+        );
+        assert!(r_direct.effective_exit_hops().is_empty());
+        assert!(r_direct.effective_egress_stages().is_empty());
+        assert_eq!(r_direct.upload_bytes, 111);
+        assert_eq!(r_direct.download_bytes, 222);
+
+        let r_ix = rules.iter().find(|r| r.name == "Legacy-IX").unwrap();
+        assert_eq!(
+            r_ix.effective_exit_hops(),
+            vec![RuleHopEndpoint {
+                node_id: exit_id,
+                port: 20002,
+                outbound_ip: Some("10.0.1.2".into()),
+                enabled: true,
+            }]
+        );
+        assert!(r_ix.ix_proxy_protocol);
+        assert!(r_ix.effective_egress_stages().is_empty());
+
+        let r_3hop = rules.iter().find(|r| r.name == "Legacy-3Hop").unwrap();
+        assert_eq!(r_3hop.proxy_protocol_send, ProxyProtocolVersion::V1);
+        assert_eq!(
+            r_3hop.effective_egress_stages(),
+            vec![RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: egress_id,
+                    port: 30003,
+                    outbound_ip: Some("3.3.3.3".into()),
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol: true,
+            }]
+        );
+
+        migrated.pool().close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_entry_apply_traffic_sums_all_entry_hops_and_ignores_downstream_hops() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let entry1 = db
+            .create_node(&sample_node_req("E1", NodeRole::Entry, "1.1.1.1", ""), "t1")
+            .await
+            .unwrap();
+        let entry2 = db
+            .create_node(&sample_node_req("E2", NodeRole::Entry, "1.1.1.2", ""), "t2")
+            .await
+            .unwrap();
+        let exit1 = db
+            .create_node(
+                &sample_node_req("X1", NodeRole::Exit, "2.2.2.1", "10.0.1.1"),
+                "t3",
+            )
+            .await
+            .unwrap();
+        let egress1 = db
+            .create_node(&sample_node_req("G1", NodeRole::Egress, "3.3.3.1", ""), "t4")
+            .await
+            .unwrap();
+
+        let rule = db
+            .create_rule(
+                &CreateRuleRequest {
+                    name: "Parallel-Entry".into(),
+                    enabled: true,
+                    mode: RuleMode::IxChain,
+                    protocol: Protocol::Tcp,
+                    entry_node_id: entry1.id,
+                    listen_port: Some(10001),
+                    entry_outbound_ip: None,
+                    exit_node_id: Some(exit1.id),
+                    ix_port: Some(20001),
+                    exit_outbound_ip: None,
+                    egress_node_id: Some(egress1.id),
+                    egress_port: Some(30001),
+                    egress_outbound_ip: None,
+                    egress_proxy_protocol: true,
+                    entry_hops: vec![
+                        RuleHopEndpoint {
+                            node_id: entry1.id,
+                            port: 10001,
+                            outbound_ip: None,
+                            enabled: true,
+                        },
+                        RuleHopEndpoint {
+                            node_id: entry2.id,
+                            port: 10002,
+                            outbound_ip: None,
+                            enabled: true,
+                        },
+                    ],
+                    exit_hops: vec![RuleHopEndpoint {
+                        node_id: exit1.id,
+                        port: 20001,
+                        outbound_ip: None,
+                        enabled: true,
+                    }],
+                    ix_load_balance_strategy: LoadBalanceStrategy::Failover,
+                    egress_stages: vec![RuleHopStage {
+                        nodes: vec![RuleHopEndpoint {
+                            node_id: egress1.id,
+                            port: 30001,
+                            outbound_ip: None,
+                            enabled: true,
+                        }],
+                        load_balance_strategy: LoadBalanceStrategy::First,
+                        proxy_protocol: true,
+                    }],
+                    targets: vec![RuleTarget {
+                        host: "8.8.8.8".into(),
+                        port: 443,
+                        enabled: true,
+                    }],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    proxy_protocol_send: ProxyProtocolVersion::Off,
+                    ix_proxy_protocol: true,
+                    rule_group: RuleGroup::default(),
+                    remark: String::new(),
+                },
+                10001,
+                Some(20001),
+                Some(30001),
+            )
+            .await
+            .unwrap();
+
+        let d1 = db
+            .apply_traffic(
+                entry1.id,
+                &[TrafficDelta {
+                    rule_id: rule.id,
+                    upload: 100,
+                    download: 200,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(d1.len(), 1);
+
+        let d2 = db
+            .apply_traffic(
+                entry2.id,
+                &[TrafficDelta {
+                    rule_id: rule.id,
+                    upload: 300,
+                    download: 400,
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(d2.len(), 1);
+
+        // Downstream IX and Egress hops must NOT add to rule bytes
+        let dx = db
+            .apply_traffic(
+                exit1.id,
+                &[TrafficDelta {
+                    rule_id: rule.id,
+                    upload: 9_999,
+                    download: 9_999,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(dx.is_empty());
+
+        let dg = db
+            .apply_traffic(
+                egress1.id,
+                &[TrafficDelta {
+                    rule_id: rule.id,
+                    upload: 8_888,
+                    download: 8_888,
+                }],
+            )
+            .await
+            .unwrap();
+        assert!(dg.is_empty());
+
+        let updated = db.get_rule(rule.id).await.unwrap().unwrap();
+        assert_eq!(updated.upload_bytes, 400);
+        assert_eq!(updated.download_bytes, 600);
+    }
+
+    #[tokio::test]
+    async fn count_rules_referencing_node_and_node_views_include_secondary_and_stage2_nodes() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let e1 = db
+            .create_node(&sample_node_req("E1", NodeRole::Entry, "1.1.1.1", ""), "t1")
+            .await
+            .unwrap();
+        let e2 = db
+            .create_node(&sample_node_req("E2", NodeRole::Entry, "1.1.1.2", ""), "t2")
+            .await
+            .unwrap();
+        let x1 = db
+            .create_node(
+                &sample_node_req("X1", NodeRole::Exit, "2.2.2.1", "10.0.1.1"),
+                "t3",
+            )
+            .await
+            .unwrap();
+        let x2 = db
+            .create_node(
+                &sample_node_req("X2", NodeRole::Exit, "2.2.2.2", "10.0.1.2"),
+                "t4",
+            )
+            .await
+            .unwrap();
+        let g1 = db
+            .create_node(&sample_node_req("G1", NodeRole::Egress, "3.3.3.1", ""), "t5")
+            .await
+            .unwrap();
+        let g2 = db
+            .create_node(&sample_node_req("G2", NodeRole::Egress, "3.3.3.2", ""), "t6")
+            .await
+            .unwrap();
+        let unused = db
+            .create_node(&sample_node_req("Spare", NodeRole::Relay, "4.4.4.4", ""), "t7")
+            .await
+            .unwrap();
+
+        db.create_rule(
+            &CreateRuleRequest {
+                name: "Four-Stage".into(),
+                enabled: true,
+                mode: RuleMode::IxChain,
+                protocol: Protocol::Tcp,
+                entry_node_id: e1.id,
+                listen_port: Some(10001),
+                entry_outbound_ip: None,
+                exit_node_id: Some(x1.id),
+                ix_port: Some(20001),
+                exit_outbound_ip: None,
+                egress_node_id: Some(g1.id),
+                egress_port: Some(30001),
+                egress_outbound_ip: None,
+                egress_proxy_protocol: false,
+                entry_hops: vec![
+                    RuleHopEndpoint {
+                        node_id: e1.id,
+                        port: 10001,
+                        outbound_ip: None,
+                        enabled: true,
+                    },
+                    RuleHopEndpoint {
+                        node_id: e2.id,
+                        port: 10002,
+                        outbound_ip: None,
+                        enabled: true,
+                    },
+                ],
+                exit_hops: vec![
+                    RuleHopEndpoint {
+                        node_id: x1.id,
+                        port: 20001,
+                        outbound_ip: None,
+                        enabled: true,
+                    },
+                    RuleHopEndpoint {
+                        node_id: x2.id,
+                        port: 20002,
+                        outbound_ip: None,
+                        enabled: true,
+                    },
+                ],
+                ix_load_balance_strategy: LoadBalanceStrategy::RoundRobin,
+                egress_stages: vec![
+                    RuleHopStage {
+                        nodes: vec![RuleHopEndpoint {
+                            node_id: g1.id,
+                            port: 30001,
+                            outbound_ip: None,
+                            enabled: true,
+                        }],
+                        load_balance_strategy: LoadBalanceStrategy::First,
+                        proxy_protocol: false,
+                    },
+                    RuleHopStage {
+                        nodes: vec![RuleHopEndpoint {
+                            node_id: g2.id,
+                            port: 30002,
+                            outbound_ip: None,
+                            enabled: true,
+                        }],
+                        load_balance_strategy: LoadBalanceStrategy::First,
+                        proxy_protocol: false,
+                    },
+                ],
+                targets: vec![RuleTarget {
+                    host: "9.9.9.9".into(),
+                    port: 443,
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol_send: ProxyProtocolVersion::Off,
+                ix_proxy_protocol: false,
+                rule_group: RuleGroup::default(),
+                remark: String::new(),
+            },
+            10001,
+            Some(20001),
+            Some(30001),
+        )
+        .await
+        .unwrap();
+
+        for nid in [e1.id, e2.id, x1.id, x2.id, g1.id, g2.id] {
+            assert_eq!(db.count_rules_referencing_node(nid).await.unwrap(), 1);
+        }
+        assert_eq!(db.count_rules_referencing_node(unused.id).await.unwrap(), 0);
+
+        let views = db.list_node_views().await.unwrap();
+        for nid in [e1.id, e2.id, x1.id, x2.id, g1.id, g2.id] {
+            let v = views.iter().find(|v| v.node.id == nid).unwrap();
+            assert_eq!(v.rule_count, 1, "node {nid} view rule_count");
+        }
+        assert_eq!(
+            views.iter().find(|v| v.node.id == unused.id).unwrap().rule_count,
+            0
+        );
     }
 }

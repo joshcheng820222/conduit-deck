@@ -2,8 +2,11 @@ import type {
   ForwardRule,
   HopLatencyReport,
   LiveTrafficResponse,
+  LoadBalanceStrategy,
   NodeView,
+  RuleHopEndpoint,
   RuleLiveRate,
+  RuleTarget,
 } from '../../api/types';
 import {
   buildHopLatencyIndex,
@@ -14,6 +17,13 @@ import {
   type LatencyStatus,
   type ResolvedHopLatency,
 } from '../../utils/latency';
+import {
+  getEgressStages,
+  getEnabledStageNodes,
+  getEntryHops,
+  getRuleStages,
+  lbStrategyLabel,
+} from '../../utils/ruleHops';
 import type {
   ComputedTopologyLayout,
   PlacedTopoEdge,
@@ -53,14 +63,20 @@ export function isLoopbackHost(host: string): boolean {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
 
-export function getTargetKey(rule: ForwardRule, host: string, port: number): string {
-  const leafNodeId =
-    rule.egress_node_id ??
-    (rule.mode === 'ix_chain' && rule.exit_node_id ? rule.exit_node_id : rule.entry_node_id);
+export function getTargetKeyForNode(leafNodeId: number, host: string, port: number): string {
   if (isLoopbackHost(host)) {
     return `local:${leafNodeId}:${host}:${port}`;
   }
   return `ext:${host}:${port}`;
+}
+
+export function getTargetKey(rule: ForwardRule, host: string, port: number): string {
+  const stages = getRuleStages(rule);
+  const lastStage = stages[stages.length - 1];
+  const primaryLeaf = lastStage
+    ? (getEnabledStageNodes(lastStage)[0]?.node_id ?? rule.entry_node_id)
+    : rule.entry_node_id;
+  return getTargetKeyForNode(primaryLeaf, host, port);
 }
 
 function summarizePorts(ports: Set<number>): string {
@@ -123,13 +139,19 @@ export function buildTopologyModel(
 
   const filteredRules = rules.filter((r) => {
     if (!r.enabled) return false;
-    if (filters.entryNodeId !== null && r.entry_node_id !== filters.entryNodeId) {
+    if (
+      filters.entryNodeId !== null &&
+      !getEntryHops(r).some((ep) => ep.node_id === filters.entryNodeId)
+    ) {
       return false;
     }
     if (filters.egressOrTargetKey) {
       if (filters.egressOrTargetKey.startsWith('egress:')) {
         const wantId = Number(filters.egressOrTargetKey.slice('egress:'.length));
-        if (r.egress_node_id !== wantId) return false;
+        const hasEgress = getEgressStages(r).some((st) =>
+          st.nodes.some((ep) => ep.node_id === wantId),
+        );
+        if (!hasEgress) return false;
       } else if (filters.egressOrTargetKey.startsWith('target:')) {
         const wantHost = filters.egressOrTargetKey.slice('target:'.length);
         const matchesHost = r.targets.some((t) => t.enabled && t.host === wantHost);
@@ -139,10 +161,11 @@ export function buildTopologyModel(
     return true;
   });
 
-  // Track which roles nodes play in filtered rules to assign clear DAG columns.
+  // Track which stages nodes play in filtered rules to assign clear DAG columns.
   const entryUsed = new Set<number>();
   const exitUsed = new Set<number>();
-  const egressUsed = new Set<number>();
+  const egress1Used = new Set<number>();
+  const egress2Used = new Set<number>();
   const nodePorts = new Map<number, Set<number>>();
 
   const addNodePort = (nid: number, port: number | null | undefined) => {
@@ -156,15 +179,14 @@ export function buildTopologyModel(
   };
 
   for (const r of filteredRules) {
-    entryUsed.add(r.entry_node_id);
-    addNodePort(r.entry_node_id, r.listen_port);
-    if (r.mode === 'ix_chain' && r.exit_node_id) {
-      exitUsed.add(r.exit_node_id);
-      addNodePort(r.exit_node_id, r.ix_port);
-    }
-    if (r.egress_node_id) {
-      egressUsed.add(r.egress_node_id);
-      addNodePort(r.egress_node_id, r.egress_port);
+    for (const st of getRuleStages(r)) {
+      for (const ep of getEnabledStageNodes(st)) {
+        addNodePort(ep.node_id, ep.port);
+        if (st.kind === 'entry') entryUsed.add(ep.node_id);
+        else if (st.kind === 'exit') exitUsed.add(ep.node_id);
+        else if (st.kind === 'egress1') egress1Used.add(ep.node_id);
+        else egress2Used.add(ep.node_id);
+      }
     }
   }
 
@@ -176,13 +198,18 @@ export function buildTopologyModel(
 
     const nv = nodeMap.get(nodeId);
     let column: TopoColumnKey = 'entry';
-    if (exitUsed.has(nodeId) && !entryUsed.has(nodeId)) {
+    if (entryUsed.has(nodeId)) {
+      column = 'entry';
+    } else if (exitUsed.has(nodeId)) {
       column = 'exit';
-    } else if (egressUsed.has(nodeId) && !entryUsed.has(nodeId) && !exitUsed.has(nodeId)) {
-      column = 'egress';
-    } else if (!entryUsed.has(nodeId)) {
-      if (nv?.role === 'exit') column = 'exit';
-      else if (nv?.role === 'egress') column = 'egress';
+    } else if (egress1Used.has(nodeId)) {
+      column = 'egress1';
+    } else if (egress2Used.has(nodeId)) {
+      column = 'egress2';
+    } else if (nv?.role === 'exit') {
+      column = 'exit';
+    } else if (nv?.role === 'egress') {
+      column = 'egress1';
     }
 
     const rate = nodeRateMap.get(nodeId) ?? { upload_bps: 0, download_bps: 0 };
@@ -219,6 +246,7 @@ export function buildTopologyModel(
     perRuleLatencies: Map<number, TopoEdgeRuleLatency>;
     portLabels: string[];
     tone: 'accent' | 'ok';
+    strategies: LoadBalanceStrategy[];
   }
 
   const edgeAccumMap = new Map<string, EdgeAccum>();
@@ -233,6 +261,7 @@ export function buildTopologyModel(
     portLabel,
     latency,
     tone,
+    stageStrategy,
   }: {
     sourceId: string;
     targetId: string;
@@ -243,6 +272,7 @@ export function buildTopologyModel(
     portLabel: string;
     latency: ResolvedHopLatency;
     tone: 'accent' | 'ok';
+    stageStrategy?: LoadBalanceStrategy;
   }) => {
     const id = `${sourceId}->${targetId}`;
     let acc = edgeAccumMap.get(id);
@@ -258,6 +288,7 @@ export function buildTopologyModel(
         perRuleLatencies: new Map(),
         portLabels: [],
         tone,
+        strategies: [],
       };
       edgeAccumMap.set(id, acc);
     }
@@ -268,6 +299,9 @@ export function buildTopologyModel(
     };
     acc.rulesById.set(rule.id, rule);
     acc.portLabels.push(portLabel);
+    if (stageStrategy) {
+      acc.strategies.push(stageStrategy);
+    }
     if (!acc.perRuleLatencies.has(rule.id)) {
       acc.perRuleLatencies.set(rule.id, {
         rule,
@@ -291,171 +325,127 @@ export function buildTopologyModel(
       download_bps: 0,
     };
 
-    const entryNode = ensureMachineNode(rule.entry_node_id);
-    const exitNode =
-      rule.mode === 'ix_chain' && rule.exit_node_id
-        ? ensureMachineNode(rule.exit_node_id)
-        : undefined;
-    const egressNode = rule.egress_node_id
-      ? ensureMachineNode(rule.egress_node_id)
-      : undefined;
+    const resolvedStages = getRuleStages(rule);
+    const activeByStage = resolvedStages
+      .map((stage) => ({
+        stage,
+        eps: getEnabledStageNodes(stage),
+      }))
+      .filter((s) => s.eps.length > 0);
+    if (activeByStage.length === 0) continue;
 
-    const baseHops: TopoRouteHop[] = [];
+    // Ensure all participating machine nodes exist.
+    for (const s of activeByStage) {
+      for (const ep of s.eps) {
+        ensureMachineNode(ep.node_id);
+      }
+    }
 
-    if (exitNode && rule.exit_node_id) {
-      const lat1 = resolveHopLatency({
-        hopLatencies,
-        hopIndex,
-        rules,
-        rule,
-        fromNodeId: rule.entry_node_id,
-        toNodeId: rule.exit_node_id,
-      });
-      const portLabel1 = `:${rule.listen_port} → :${rule.ix_port ?? '—'}`;
-      const edgeId1 = `${entryNode.id}->${exitNode.id}`;
-      pushEdgeSegment({
-        sourceId: entryNode.id,
-        targetId: exitNode.id,
-        fromNodeId: rule.entry_node_id,
-        toNodeId: rule.exit_node_id,
-        rule,
-        portLabel: portLabel1,
-        latency: lat1,
-        tone: 'accent',
-      });
-      baseHops.push({
-        edgeId: edgeId1,
-        fromId: entryNode.id,
-        toId: exitNode.id,
-        fromTitle: entryNode.title,
-        toTitle: exitNode.title,
-        portLabel: portLabel1,
-        latency: lat1,
-      });
+    // Build stage-to-stage hops and record adjacency per (stage, fromNodeId -> toNodeId).
+    const hopCache = new Map<string, TopoRouteHop>();
+    for (let sIdx = 0; sIdx < activeByStage.length - 1; sIdx += 1) {
+      const fromStage = activeByStage[sIdx];
+      const toStage = activeByStage[sIdx + 1];
+      const multiTarget = toStage.eps.length > 1;
+      for (const fromEp of fromStage.eps) {
+        const fromNode = ensureMachineNode(fromEp.node_id);
+        for (const toEp of toStage.eps) {
+          const toNode = ensureMachineNode(toEp.node_id);
+          const lat = resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule,
+            fromNodeId: fromEp.node_id,
+            toNodeId: toEp.node_id,
+          });
+          const portLabel = `:${fromEp.port} → :${toEp.port || '—'}`;
+          const edgeId = `${fromNode.id}->${toNode.id}`;
+          const stageStrategy = multiTarget ? toStage.stage.strategy : undefined;
+          pushEdgeSegment({
+            sourceId: fromNode.id,
+            targetId: toNode.id,
+            fromNodeId: fromEp.node_id,
+            toNodeId: toEp.node_id,
+            rule,
+            portLabel,
+            latency: lat,
+            tone: sIdx === 0 ? 'accent' : 'ok',
+            stageStrategy,
+          });
+          hopCache.set(edgeId, {
+            edgeId,
+            fromId: fromNode.id,
+            toId: toNode.id,
+            fromTitle: fromNode.title,
+            toTitle: toNode.title,
+            portLabel,
+            latency: lat,
+            stageStrategy,
+          });
+        }
+      }
+    }
 
-      if (egressNode && rule.egress_node_id) {
-        const lat2 = resolveHopLatency({
+    // Build leaf -> target edges & target nodes
+    const lastStage = activeByStage[activeByStage.length - 1];
+    for (const leafEp of lastStage.eps) {
+      const leafNode = ensureMachineNode(leafEp.node_id);
+      for (const target of enabledTargets) {
+        const tKey = getTargetKeyForNode(leafEp.node_id, target.host, target.port);
+        const tId = `target:${tKey}`;
+        const endpoint = `${target.host}:${target.port}`;
+        let targetTopo = topoNodesMap.get(tId);
+        if (!targetTopo) {
+          targetTopo = {
+            id: tId,
+            kind: 'target',
+            column: 'target',
+            title: endpoint,
+            subtitle: isLoopbackHost(target.host)
+              ? `${leafNode.title} · 本机服务`
+              : '落地目标',
+            portSummary: `:${target.port}`,
+            targetHost: target.host,
+            targetPort: target.port,
+            targetRuleIds: [rule.id],
+            online: true,
+            worstStatus: 'unknown',
+            uploadBps: rate.upload_bps,
+            downloadBps: rate.download_bps,
+          };
+          topoNodesMap.set(tId, targetTopo);
+        } else if (targetTopo.targetRuleIds && !targetTopo.targetRuleIds.includes(rule.id)) {
+          targetTopo.targetRuleIds.push(rule.id);
+          targetTopo.uploadBps += rate.upload_bps;
+          targetTopo.downloadBps += rate.download_bps;
+        }
+
+        const leafLat = resolveHopLatency({
           hopLatencies,
           hopIndex,
           rules,
           rule,
-          fromNodeId: rule.exit_node_id,
-          toNodeId: rule.egress_node_id,
+          fromNodeId: leafEp.node_id,
+          target: endpoint,
         });
-        const portLabel2 = `:${rule.ix_port ?? '—'} → :${rule.egress_port ?? '—'}`;
-        const edgeId2 = `${exitNode.id}->${egressNode.id}`;
+        const leafPortLabel =
+          activeByStage.length === 1 ? `:${leafEp.port} → :${target.port}` : `:${target.port}`;
+        const leafEdgeId = `${leafNode.id}->${tId}`;
+        const leafStrategy =
+          enabledTargets.length > 1 ? rule.load_balance_strategy : undefined;
         pushEdgeSegment({
-          sourceId: exitNode.id,
-          targetId: egressNode.id,
-          fromNodeId: rule.exit_node_id,
-          toNodeId: rule.egress_node_id,
+          sourceId: leafNode.id,
+          targetId: tId,
+          fromNodeId: leafEp.node_id,
+          toTargetKey: tKey,
           rule,
-          portLabel: portLabel2,
-          latency: lat2,
-          tone: 'ok',
+          portLabel: leafPortLabel,
+          latency: leafLat,
+          tone: activeByStage.length === 1 ? 'accent' : 'ok',
+          stageStrategy: leafStrategy,
         });
-        baseHops.push({
-          edgeId: edgeId2,
-          fromId: exitNode.id,
-          toId: egressNode.id,
-          fromTitle: exitNode.title,
-          toTitle: egressNode.title,
-          portLabel: portLabel2,
-          latency: lat2,
-        });
-      }
-    } else if (egressNode && rule.egress_node_id) {
-      const lat1 = resolveHopLatency({
-        hopLatencies,
-        hopIndex,
-        rules,
-        rule,
-        fromNodeId: rule.entry_node_id,
-        toNodeId: rule.egress_node_id,
-      });
-      const portLabel1 = `:${rule.listen_port} → :${rule.egress_port ?? '—'}`;
-      const edgeId1 = `${entryNode.id}->${egressNode.id}`;
-      pushEdgeSegment({
-        sourceId: entryNode.id,
-        targetId: egressNode.id,
-        fromNodeId: rule.entry_node_id,
-        toNodeId: rule.egress_node_id,
-        rule,
-        portLabel: portLabel1,
-        latency: lat1,
-        tone: 'accent',
-      });
-      baseHops.push({
-        edgeId: edgeId1,
-        fromId: entryNode.id,
-        toId: egressNode.id,
-        fromTitle: entryNode.title,
-        toTitle: egressNode.title,
-        portLabel: portLabel1,
-        latency: lat1,
-      });
-    }
-
-    const leafNode = egressNode ?? exitNode ?? entryNode;
-    const leafNodeId = rule.egress_node_id ?? (exitNode ? rule.exit_node_id! : rule.entry_node_id);
-
-    for (const target of enabledTargets) {
-      const tKey = getTargetKey(rule, target.host, target.port);
-      const tId = `target:${tKey}`;
-      const endpoint = `${target.host}:${target.port}`;
-      let targetTopo = topoNodesMap.get(tId);
-      if (!targetTopo) {
-        targetTopo = {
-          id: tId,
-          kind: 'target',
-          column: 'target',
-          title: endpoint,
-          subtitle: isLoopbackHost(target.host)
-            ? `${leafNode.title} · 本机服务`
-            : '落地目标',
-          portSummary: `:${target.port}`,
-          targetHost: target.host,
-          targetPort: target.port,
-          targetRuleIds: [rule.id],
-          online: true,
-          worstStatus: 'unknown',
-          uploadBps: rate.upload_bps,
-          downloadBps: rate.download_bps,
-        };
-        topoNodesMap.set(tId, targetTopo);
-      } else {
-        targetTopo.uploadBps += rate.upload_bps;
-        targetTopo.downloadBps += rate.download_bps;
-        if (targetTopo.targetRuleIds && !targetTopo.targetRuleIds.includes(rule.id)) {
-          targetTopo.targetRuleIds.push(rule.id);
-        }
-      }
-
-      const leafLat = resolveHopLatency({
-        hopLatencies,
-        hopIndex,
-        rules,
-        rule,
-        fromNodeId: leafNodeId,
-        target: endpoint,
-      });
-      const leafPortLabel =
-        baseHops.length === 0 ? `:${rule.listen_port} → :${target.port}` : `:${target.port}`;
-      const leafEdgeId = `${leafNode.id}->${tId}`;
-      pushEdgeSegment({
-        sourceId: leafNode.id,
-        targetId: tId,
-        fromNodeId: leafNodeId,
-        toTargetKey: tKey,
-        rule,
-        portLabel: leafPortLabel,
-        latency: leafLat,
-        tone: baseHops.length === 0 ? 'accent' : 'ok',
-      });
-
-      const fullHops: TopoRouteHop[] = [
-        ...baseHops,
-        {
+        hopCache.set(leafEdgeId, {
           edgeId: leafEdgeId,
           fromId: leafNode.id,
           toId: tId,
@@ -463,8 +453,28 @@ export function buildTopologyModel(
           toTitle: endpoint,
           portLabel: leafPortLabel,
           latency: leafLat,
-        },
-      ];
+          stageStrategy: leafStrategy,
+        });
+      }
+    }
+
+    // Build end-to-end routes (up to 24 enumerated combinations per rule)
+    const MAX_ROUTES_PER_RULE = 24;
+    type StageSelection = { eps: RuleHopEndpoint[]; target: RuleTarget };
+    const appendRoute = (chosenEps: RuleHopEndpoint[], target: RuleTarget) => {
+      const lastEp = chosenEps[chosenEps.length - 1];
+      const tKey = getTargetKeyForNode(lastEp.node_id, target.host, target.port);
+      const tId = `target:${tKey}`;
+      const endpoint = `${target.host}:${target.port}`;
+      const fullHops: TopoRouteHop[] = [];
+      for (let i = 0; i < chosenEps.length - 1; i += 1) {
+        const edgeId = `node:${chosenEps[i].node_id}->node:${chosenEps[i + 1].node_id}`;
+        const cached = hopCache.get(edgeId);
+        if (cached) fullHops.push(cached);
+      }
+      const leafCached = hopCache.get(`node:${lastEp.node_id}->${tId}`);
+      if (leafCached) fullHops.push(leafCached);
+      if (fullHops.length === 0) return;
 
       let totalSum = 0;
       let knownHops = 0;
@@ -479,10 +489,10 @@ export function buildTopologyModel(
           missingHops += 1;
         }
       }
-
       const routeNodeIds = [fullHops[0].fromId, ...fullHops.map((h) => h.toId)];
+      const pathSig = chosenEps.map((e) => e.node_id).join('-');
       routes.push({
-        key: `${rule.id}:${tKey}`,
+        key: `${rule.id}:${pathSig}:${tKey}`,
         rule,
         targetKey: tKey,
         targetLabel: endpoint,
@@ -498,6 +508,25 @@ export function buildTopologyModel(
         uploadBps: rate.upload_bps,
         downloadBps: rate.download_bps,
       });
+    };
+
+    const combos: StageSelection[] = [];
+    const enumerate = (idx: number, acc: RuleHopEndpoint[]) => {
+      if (combos.length >= MAX_ROUTES_PER_RULE) return;
+      if (idx >= activeByStage.length) {
+        for (const t of enabledTargets) {
+          if (combos.length >= MAX_ROUTES_PER_RULE) break;
+          combos.push({ eps: acc, target: t });
+        }
+        return;
+      }
+      for (const ep of activeByStage[idx].eps) {
+        enumerate(idx + 1, [...acc, ep]);
+      }
+    };
+    enumerate(0, []);
+    for (const c of combos) {
+      appendRoute(c.eps, c.target);
     }
   }
 
@@ -508,6 +537,9 @@ export function buildTopologyModel(
     );
     const uploadBps = perRuleLatencies.reduce((s, item) => s + item.uploadBps, 0);
     const downloadBps = perRuleLatencies.reduce((s, item) => s + item.downloadBps, 0);
+    const nonFirstStrategy = acc.strategies.find((s) => s !== 'first');
+    const stageStrategy =
+      nonFirstStrategy ?? (acc.strategies.length > 0 ? acc.strategies[0] : undefined);
     return {
       id: acc.id,
       sourceId: acc.sourceId,
@@ -523,6 +555,7 @@ export function buildTopologyModel(
       downloadBps,
       portSummary: summarizePortLabels(acc.portLabels),
       tone: acc.tone,
+      stageStrategy,
     };
   });
 
@@ -601,7 +634,8 @@ export function computeReachableChain(
 const COLUMN_ORDER: { key: TopoColumnKey; label: string }[] = [
   { key: 'entry', label: '入口 Entry' },
   { key: 'exit', label: 'IX 中继 Exit' },
-  { key: 'egress', label: '出口 Egress' },
+  { key: 'egress1', label: '出口 1 Egress' },
+  { key: 'egress2', label: '出口 2 Egress' },
   { key: 'target', label: '落地目标 Target' },
 ];
 
@@ -901,7 +935,11 @@ export function computeTopologyLayout(
       const cy2 = forward ? y2 - dy : y2 + dy;
       const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${cy1.toFixed(1)} ${x2.toFixed(1)} ${cy2.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
       const pillText = formatHopPillText(edge.hopLatency);
-      const subText = opts.showLabels && edge.portSummary ? edge.portSummary : undefined;
+      const strategyBadge = edge.stageStrategy ? lbStrategyLabel(edge.stageStrategy) : '';
+      const subText =
+        [strategyBadge, opts.showLabels ? edge.portSummary : '']
+          .filter(Boolean)
+          .join(' · ') || undefined;
       const pillW = Math.max(
         78,
         Math.min(188, Math.ceil(Math.max(estimateTextWidth(pillText), subText ? estimateTextWidth(subText) : 0) + 20)),
@@ -958,15 +996,15 @@ export function computeTopologyLayout(
 
   // Horizontal multi-column DAG layout
   const colCount = Math.max(2, activeColumns.length);
-  const nodeW = colCount >= 4 ? 226 : colCount === 3 ? 242 : 262;
-  const targetW = colCount >= 4 ? 204 : colCount === 3 ? 220 : 240;
+  const nodeW = colCount >= 5 ? 212 : colCount >= 4 ? 226 : colCount === 3 ? 242 : 262;
+  const targetW = colCount >= 5 ? 194 : colCount >= 4 ? 204 : colCount === 3 ? 220 : 240;
   const nodeH = 98;
   const targetH = 78;
   const rowGap = 28;
   const topPad = 56;
   const sidePad = 34;
 
-  const minWidth = colCount >= 4 ? 1240 : colCount === 3 ? 980 : 760;
+  const minWidth = colCount >= 5 ? 1480 : colCount >= 4 ? 1240 : colCount === 3 ? 980 : 760;
   const targetCanvasW = Math.max(minWidth, Math.round(opts.containerWidth || minWidth));
   const totalCardsW = activeColumns.reduce(
     (sum, c) => sum + (c.key === 'target' ? targetW : nodeW),
@@ -1191,7 +1229,11 @@ export function computeTopologyLayout(
     }
 
     const pillText = formatHopPillText(edge.hopLatency);
-    const subText = opts.showLabels && edge.portSummary ? edge.portSummary : undefined;
+    const strategyBadge = edge.stageStrategy ? lbStrategyLabel(edge.stageStrategy) : '';
+    const subText =
+      [strategyBadge, opts.showLabels ? edge.portSummary : '']
+        .filter(Boolean)
+        .join(' · ') || undefined;
     const pillW = Math.max(
       76,
       Math.min(

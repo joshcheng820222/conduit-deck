@@ -12,6 +12,7 @@ import { TopologyInspectorDrawer } from '../components/topology/TopologyInspecto
 import { buildTopologyModel } from '../components/topology/layout';
 import type { TopoSelection } from '../components/topology/types';
 import { EmptyState } from '../components/ui';
+import { getEgressStages, getEntryHops } from '../utils/ruleHops';
 
 type TopologyViewMode = 'canvas' | 'list';
 
@@ -42,7 +43,13 @@ export function TopologyPage({
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
 
   const entryChipOptions = useMemo(() => {
-    const ids = Array.from(new Set(rules.map((r) => r.entry_node_id))).sort((a, b) => a - b);
+    const idSet = new Set<number>();
+    for (const r of rules) {
+      for (const h of getEntryHops(r)) {
+        idSet.add(h.node_id);
+      }
+    }
+    const ids = Array.from(idSet).sort((a, b) => a - b);
     return ids.map((id) => ({
       id,
       label: nodeMap.get(id)?.name ?? `节点 #${id}`,
@@ -52,14 +59,16 @@ export function TopologyPage({
   const egressTargetChipOptions = useMemo(() => {
     const map = new Map<string, { key: string; label: string; kind: 'egress' | 'target' }>();
     for (const r of rules) {
-      if (r.egress_node_id) {
-        const key = `egress:${r.egress_node_id}`;
-        if (!map.has(key)) {
-          map.set(key, {
-            key,
-            label: `出口 · ${nodeMap.get(r.egress_node_id)?.name ?? `#${r.egress_node_id}`}`,
-            kind: 'egress',
-          });
+      for (const st of getEgressStages(r)) {
+        for (const ep of st.nodes) {
+          const key = `egress:${ep.node_id}`;
+          if (!map.has(key)) {
+            map.set(key, {
+              key,
+              label: `出口 · ${nodeMap.get(ep.node_id)?.name ?? `#${ep.node_id}`}`,
+              kind: 'egress',
+            });
+          }
         }
       }
       for (const t of r.targets) {
@@ -82,11 +91,19 @@ export function TopologyPage({
 
   const filteredRulesForList = useMemo(() => {
     return rules.filter((r) => {
-      if (entryFilter !== null && r.entry_node_id !== entryFilter) return false;
+      if (
+        entryFilter !== null &&
+        !getEntryHops(r).some((h) => h.node_id === entryFilter)
+      ) {
+        return false;
+      }
       if (egressOrTargetFilter) {
         if (egressOrTargetFilter.startsWith('egress:')) {
           const wantId = Number(egressOrTargetFilter.slice('egress:'.length));
-          if (r.egress_node_id !== wantId) return false;
+          const hasEgress = getEgressStages(r).some((st) =>
+            st.nodes.some((ep) => ep.node_id === wantId),
+          );
+          if (!hasEgress) return false;
         } else if (egressOrTargetFilter.startsWith('target:')) {
           const wantHost = egressOrTargetFilter.slice('target:'.length);
           if (!r.targets.some((t) => t.enabled && t.host === wantHost)) return false;

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { ForwardRule } from '../../api/types';
 import { formatRate, protocolLabel, roleLabel } from '../../utils/format';
+import { ruleTopologyBadgeLabel } from '../../utils/ruleHops';
 import {
   formatHopPillText,
   formatLatencyMs,
@@ -1103,6 +1104,9 @@ export function TopologyCanvas({
                       <span className="font-medium text-[13px] text-[var(--text-primary)]">
                         {route.rule.name}
                       </span>
+                      <Badge tone={route.rule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
+                        {ruleTopologyBadgeLabel(route.rule)}
+                      </Badge>
                       <Badge tone="neutral">{protocolLabel(route.rule.protocol)}</Badge>
                       {route.inferredHops > 0 && (
                         <Badge tone="warn">含同节点对参考</Badge>

@@ -61,8 +61,7 @@ struct SecurityHealthEntry {
 struct TelemetryInner {
     node_last_report_ts: HashMap<i64, i64>,
     node_rates: HashMap<i64, RateEntry>,
-    rule_entry_node: HashMap<i64, i64>,
-    rule_rates: HashMap<i64, RateEntry>,
+    rule_entry_rates: HashMap<(i64, i64), RateEntry>,
     rule_latencies: HashMap<i64, LatencyEntry>,
     hop_latencies: HashMap<(i64, i64), HopLatencyEntry>,
     hop_latency_history: HashMap<(i64, i64), HopLatencyHistoryState>,
@@ -123,21 +122,7 @@ impl TrafficTelemetry {
             },
         );
 
-        let owned_rule_ids: Vec<i64> = inner
-            .rule_entry_node
-            .iter()
-            .filter_map(|(&rid, &owner)| (owner == node_id).then_some(rid))
-            .collect();
-        for rid in owned_rule_ids {
-            inner.rule_rates.insert(
-                rid,
-                RateEntry {
-                    upload_bps: 0,
-                    download_bps: 0,
-                    updated_at: now_ts,
-                },
-            );
-        }
+        inner.rule_entry_rates.retain(|&(_, nid), _| nid != node_id);
 
         let mut rule_sums: HashMap<i64, (u64, u64)> = HashMap::new();
         let mut bucket_up_bytes = 0u64;
@@ -151,9 +136,8 @@ impl TrafficTelemetry {
         }
 
         for (rid, (up, down)) in rule_sums {
-            inner.rule_entry_node.insert(rid, node_id);
-            inner.rule_rates.insert(
-                rid,
+            inner.rule_entry_rates.insert(
+                (rid, node_id),
                 RateEntry {
                     upload_bps: up / elapsed_secs,
                     download_bps: down / elapsed_secs,
@@ -181,20 +165,26 @@ impl TrafficTelemetry {
         let mut inner = self.inner.lock().await;
 
         inner
-            .rule_rates
+            .rule_entry_rates
             .retain(|_, entry| now_ts - entry.updated_at <= STALE_CUTOFF_SECS);
         inner
             .node_rates
             .retain(|_, entry| now_ts - entry.updated_at <= STALE_CUTOFF_SECS);
 
-        let mut rule_rates: Vec<RuleLiveRate> = inner
-            .rule_rates
-            .iter()
-            .filter(|(_, entry)| entry.upload_bps > 0 || entry.download_bps > 0)
-            .map(|(&rule_id, entry)| RuleLiveRate {
+        let mut aggregated_rule_rates: HashMap<i64, (u64, u64)> = HashMap::new();
+        for (&(rule_id, _), entry) in &inner.rule_entry_rates {
+            let sums = aggregated_rule_rates.entry(rule_id).or_insert((0, 0));
+            sums.0 = sums.0.saturating_add(entry.upload_bps);
+            sums.1 = sums.1.saturating_add(entry.download_bps);
+        }
+
+        let mut rule_rates: Vec<RuleLiveRate> = aggregated_rule_rates
+            .into_iter()
+            .filter(|(_, (up, down))| *up > 0 || *down > 0)
+            .map(|(rule_id, (upload_bps, download_bps))| RuleLiveRate {
                 rule_id,
-                upload_bps: entry.upload_bps,
-                download_bps: entry.download_bps,
+                upload_bps,
+                download_bps,
             })
             .collect();
         rule_rates.sort_by_key(|r| r.rule_id);
@@ -899,11 +889,57 @@ mod tests {
             .await;
         assert_eq!(filtered.window_secs, 1_800);
         assert_eq!(filtered.series.len(), 1);
-        assert_eq!(filtered.series[0].rule_id, 1);
         assert_eq!(filtered.series[0].node_id, 2);
         assert_eq!(
             filtered.series[0].points.iter().map(|p| p.ts).collect::<Vec<_>>(),
             vec![10_500, 11_000, 11_950]
         );
+    }
+
+    #[tokio::test]
+    async fn multi_entry_telemetry_sums_parallel_entry_rates_without_overwrite() {
+        let telemetry = TrafficTelemetry::new();
+
+        // Entry node 1 and Entry node 2 both report traffic for rule 7;
+        // IX exit node 3 reports wire traffic only (applied_entry_deltas = []).
+        telemetry
+            .record_node_report_at(1_000, 1, &[delta(7, 5_000, 15_000)], &[delta(7, 5_000, 15_000)])
+            .await;
+        telemetry
+            .record_node_report_at(1_002, 2, &[delta(7, 10_000, 25_000)], &[delta(7, 10_000, 25_000)])
+            .await;
+        telemetry
+            .record_node_report_at(1_002, 3, &[delta(7, 15_000, 40_000)], &[])
+            .await;
+
+        let s1 = telemetry.snapshot_at(1_006).await;
+        assert_eq!(s1.total_upload_bps, 3_000);
+        assert_eq!(s1.total_download_bps, 8_000);
+        assert_eq!(
+            s1.rule_rates,
+            vec![RuleLiveRate {
+                rule_id: 7,
+                upload_bps: 3_000,
+                download_bps: 8_000,
+            }]
+        );
+
+        // Node 1 stops receiving traffic while Node 2 keeps forwarding
+        telemetry.record_node_report_at(1_010, 1, &[], &[]).await;
+        let s2 = telemetry.snapshot_at(1_012).await;
+        assert_eq!(s2.total_upload_bps, 2_000);
+        assert_eq!(s2.total_download_bps, 5_000);
+
+        // Node 2 expires after >15s (1002 + 16 = 1018)
+        let s3 = telemetry.snapshot_at(1_018).await;
+        assert_eq!(s3.total_upload_bps, 0);
+        assert_eq!(s3.total_download_bps, 0);
+        assert!(s3.rule_rates.is_empty());
+
+        // Bucket at 1_000 aggregated both entry nodes: up=(5000+10000)/5=3000, down=(15000+25000)/5=8000
+        let last_bucket = s1.history.last().unwrap();
+        assert_eq!(last_bucket.ts, 1_000);
+        assert_eq!(last_bucket.upload_bps, 3_000);
+        assert_eq!(last_bucket.download_bps, 8_000);
     }
 }

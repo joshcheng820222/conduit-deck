@@ -9,10 +9,13 @@ import type {
   Protocol,
   RuleDiagResponse,
   RuleGroup,
+  RuleHopEndpoint,
+  RuleHopStage,
   RuleMode,
   RuleTarget,
 } from '../api/types';
 import { RULE_GROUP_OPTIONS, roleLabel } from '../utils/format';
+import { MAX_EXTRA_EGRESS_STAGES } from '../utils/ruleHops';
 import { Badge, Drawer } from './ui';
 
 interface ParsedBatchLine {
@@ -365,9 +368,46 @@ export function BatchImportDrawer({
         return;
       }
       const rMode: RuleMode = r.mode === 'ix_chain' ? 'ix_chain' : 'direct';
+      const normalizeLb = (val: unknown): LoadBalanceStrategy =>
+        val === 'failover' || val === 'round_robin' ? val : 'first';
+      const normalizeHops = (arr: unknown): RuleHopEndpoint[] =>
+        Array.isArray(arr)
+          ? arr
+              .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+              .map((h) => {
+                const rawPort = typeof h.port === 'number' ? h.port : 0;
+                return {
+                  node_id: Number(h.node_id ?? 0),
+                  port: reassignPortsOnImport || rawPort <= 0 ? 0 : rawPort,
+                  outbound_ip:
+                    typeof h.outbound_ip === 'string' && h.outbound_ip.trim()
+                      ? h.outbound_ip.trim()
+                      : null,
+                  enabled: h.enabled !== false,
+                };
+              })
+              .filter((h) => h.node_id > 0)
+          : [];
+      const importedEntryHops = normalizeHops(r.entry_hops);
+      const importedExitHops = rMode === 'ix_chain' ? normalizeHops(r.exit_hops) : [];
+      const importedEgressStages: RuleHopStage[] = Array.isArray(r.egress_stages)
+        ? r.egress_stages
+            .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+            .slice(0, MAX_EXTRA_EGRESS_STAGES)
+            .map((st) => ({
+              nodes: normalizeHops(st.nodes),
+              load_balance_strategy: normalizeLb(st.load_balance_strategy),
+              proxy_protocol: Boolean(st.proxy_protocol),
+            }))
+            .filter((st) => st.nodes.length > 0)
+        : [];
+
       const rawListen = typeof r.listen_port === 'number' ? r.listen_port : null;
       const rawIx = typeof r.ix_port === 'number' ? r.ix_port : null;
       const rawEg = typeof r.egress_port === 'number' ? r.egress_port : null;
+      const fallbackEntryId = importedEntryHops[0]?.node_id ?? 0;
+      const fallbackExitId = importedExitHops[0]?.node_id ?? null;
+      const fallbackEgressId = importedEgressStages[0]?.nodes[0]?.node_id ?? null;
 
       payloads.push({
         name: String(r.name ?? '').trim(),
@@ -375,7 +415,7 @@ export function BatchImportDrawer({
         mode: rMode,
         protocol:
           r.protocol === 'udp' || r.protocol === 'tcp_udp' ? r.protocol : 'tcp',
-        entry_node_id: Number(r.entry_node_id ?? 0),
+        entry_node_id: Number(r.entry_node_id ?? fallbackEntryId),
         listen_port:
           reassignPortsOnImport || !rawListen || rawListen <= 0 ? null : rawListen,
         entry_outbound_ip:
@@ -383,7 +423,9 @@ export function BatchImportDrawer({
             ? r.entry_outbound_ip.trim()
             : null,
         exit_node_id:
-          rMode === 'ix_chain' && r.exit_node_id ? Number(r.exit_node_id) : null,
+          rMode === 'ix_chain' && (r.exit_node_id || fallbackExitId)
+            ? Number(r.exit_node_id ?? fallbackExitId)
+            : null,
         ix_port:
           rMode === 'ix_chain' && !reassignPortsOnImport && rawIx && rawIx > 0
             ? rawIx
@@ -394,7 +436,10 @@ export function BatchImportDrawer({
           r.exit_outbound_ip.trim()
             ? r.exit_outbound_ip.trim()
             : null,
-        egress_node_id: r.egress_node_id ? Number(r.egress_node_id) : null,
+        egress_node_id:
+          r.egress_node_id || fallbackEgressId
+            ? Number(r.egress_node_id ?? fallbackEgressId)
+            : null,
         egress_port:
           r.egress_node_id && !reassignPortsOnImport && rawEg && rawEg > 0
             ? rawEg
@@ -404,6 +449,14 @@ export function BatchImportDrawer({
             ? r.egress_outbound_ip.trim()
             : null,
         egress_proxy_protocol: Boolean(r.egress_proxy_protocol),
+        ...(importedEntryHops.length > 0 ? { entry_hops: importedEntryHops } : {}),
+        ...(importedExitHops.length > 0 ? { exit_hops: importedExitHops } : {}),
+        ...(rMode === 'ix_chain' && r.ix_load_balance_strategy
+          ? { ix_load_balance_strategy: normalizeLb(r.ix_load_balance_strategy) }
+          : {}),
+        ...(importedEgressStages.length > 0
+          ? { egress_stages: importedEgressStages }
+          : {}),
         targets: Array.isArray(r.targets)
           ? (r.targets as RuleTarget[]).map((t) => ({
               host: String(t.host ?? '').trim(),
@@ -411,11 +464,7 @@ export function BatchImportDrawer({
               enabled: t.enabled !== false,
             }))
           : [],
-        load_balance_strategy:
-          r.load_balance_strategy === 'failover' ||
-          r.load_balance_strategy === 'round_robin'
-            ? r.load_balance_strategy
-            : 'first',
+        load_balance_strategy: normalizeLb(r.load_balance_strategy),
         proxy_protocol_send:
           r.proxy_protocol_send === 'v1' || r.proxy_protocol_send === 'v2'
             ? r.proxy_protocol_send
