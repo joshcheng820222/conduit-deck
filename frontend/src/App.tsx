@@ -303,7 +303,7 @@ export default function App() {
             backgroundColor: 'var(--err-soft)',
             color: 'var(--err-soft-fg)',
           }}
-          className="rounded px-1.5 py-0.5 font-mono text-[10.5px] font-medium"
+          className="rounded-[2px] px-1.5 py-0.5 font-mono text-[10.5px] font-medium"
         >
           {offlineNodesCount} 离线
         </span>
@@ -338,7 +338,7 @@ export default function App() {
             type="button"
             onClick={() => setMobileNavOpen(false)}
             aria-label="关闭导航"
-            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+            className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -359,25 +359,20 @@ export default function App() {
                 style={{
                   backgroundColor: active ? 'var(--bg-surface-solid)' : 'transparent',
                   borderColor: active ? 'var(--border)' : 'transparent',
+                  borderLeftColor: active ? 'var(--accent)' : 'transparent',
                   color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                 }}
-                className="flex w-full items-center justify-between rounded-md border px-2.5 py-2 text-[13px] font-medium transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="flex w-full items-center justify-between rounded-[2px] border border-l-[3px] px-2.5 py-2 text-[13px] font-medium transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <span className="flex items-center gap-2.5">
                   <Icon
-                    className={`h-4 w-4 ${active ? 'text-[var(--accent)]' : ''}`}
+                    className={`h-4 w-4 ${active ? 'text-[var(--accent-text)]' : ''}`}
                     strokeWidth={1.75}
                   />
                   <span>{item.label}</span>
                 </span>
                 <span className="flex items-center gap-1.5">
                   {renderNavMeta(item.key)}
-                  {active && (
-                    <span
-                      style={{ backgroundColor: 'var(--accent)' }}
-                      className="h-1.5 w-1.5 rounded-full"
-                    />
-                  )}
                 </span>
               </button>
             );
@@ -395,7 +390,7 @@ export default function App() {
             setSettingsOpen(true);
             setMobileNavOpen(false);
           }}
-          className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          className="flex w-full items-center gap-2.5 rounded-[3px] px-2.5 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
         >
           <Settings className="h-4 w-4" strokeWidth={1.75} />
           <span>系统设置</span>
@@ -410,7 +405,7 @@ export default function App() {
             setLiveTraffic(null);
             setFullscreenFlow(false);
           }}
-          className="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+          className="flex w-full items-center gap-2.5 rounded-[3px] px-2.5 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
         >
           <LogOut className="h-4 w-4" strokeWidth={1.75} />
           <span>退出登录</span>
@@ -440,7 +435,7 @@ export default function App() {
                 type="button"
                 onClick={() => setMobileNavOpen(true)}
                 aria-label="打开导航"
-                className="lg:hidden rounded p-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                className="lg:hidden rounded-[3px] p-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
               >
                 <Menu className="h-4 w-4" strokeWidth={1.75} />
               </button>
@@ -460,7 +455,7 @@ export default function App() {
                     type="button"
                     onClick={() => setTab('flow')}
                     title="查看实时流量详情"
-                    className="hidden sm:inline-flex h-8 items-center gap-2 rounded-md border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 font-mono text-[11.5px] tabular whitespace-nowrap hover:border-[var(--border-strong)] transition-colors cursor-pointer"
+                    className="hidden sm:inline-flex h-8 items-center gap-2 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 font-mono text-[11.5px] tabular whitespace-nowrap hover:border-[var(--border-strong)] transition-colors cursor-pointer"
                   >
                     <span
                       className={`h-1.5 w-1.5 rounded-full ${activeFlow ? 'rd-pulse-dot' : ''}`}
@@ -479,7 +474,7 @@ export default function App() {
                     <span
                       className="font-medium"
                       style={{
-                        color: up > 0 ? 'var(--accent)' : 'var(--text-secondary)',
+                        color: up > 0 ? 'var(--accent-text)' : 'var(--text-secondary)',
                       }}
                     >
                       ↑ {formatMbps(up)}
@@ -493,7 +488,7 @@ export default function App() {
                   backgroundColor: 'var(--bg-muted)',
                   borderColor: 'var(--border)',
                 }}
-                className="hidden sm:inline-flex items-center rounded-md border p-0.5 text-[11.5px]"
+                className="hidden sm:inline-flex items-center rounded-[4px] border p-0.5 text-[11.5px]"
                 role="group"
                 aria-label="主题切换"
               >
@@ -515,7 +510,7 @@ export default function App() {
                         backgroundColor: active ? 'var(--bg-surface-solid)' : 'transparent',
                         color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       }}
-                      className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-[2px] px-2 py-1 font-medium transition-colors cursor-pointer"
                     >
                       <Icon className="h-3 w-3" strokeWidth={1.75} />
                       <span>{item.label}</span>
@@ -527,8 +522,8 @@ export default function App() {
               <button
                 type="button"
                 onClick={cycleRayMode}
-                title="切换背景红色转发射线显示强度"
-                className="hidden md:inline-flex h-8 items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                title="切换背景转发射线显示强度"
+                className="hidden md:inline-flex h-8 items-center gap-1.5 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <span
                   style={{

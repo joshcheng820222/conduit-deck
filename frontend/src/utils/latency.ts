@@ -85,6 +85,20 @@ export function latencyStatusColor(status: LatencyStatus): string {
   }
 }
 
+export function latencyStatusTextColor(status: LatencyStatus): string {
+  switch (status) {
+    case 'good':
+      return 'var(--ok)';
+    case 'warn':
+      return 'var(--warn-soft-fg)';
+    case 'bad':
+      return 'var(--err)';
+    case 'unknown':
+    default:
+      return 'var(--text-muted)';
+  }
+}
+
 export function latencyStatusSoftBg(status: LatencyStatus): string {
   switch (status) {
     case 'good':

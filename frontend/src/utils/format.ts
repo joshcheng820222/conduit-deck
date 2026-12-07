@@ -174,6 +174,13 @@ export function quotaToneColor(pct: number | null): string {
   return 'var(--ok)';
 }
 
+export function quotaTextToneColor(pct: number | null): string {
+  if (pct === null) return 'var(--border-strong)';
+  if (pct >= 90) return 'var(--err)';
+  if (pct >= 75) return 'var(--warn-soft-fg)';
+  return 'var(--ok)';
+}
+
 export function formatQuotaPct(pct: number): string {
   if (!Number.isFinite(pct) || pct <= 0) return '0.0%';
   if (pct >= 100) return `${pct.toFixed(0)}%`;

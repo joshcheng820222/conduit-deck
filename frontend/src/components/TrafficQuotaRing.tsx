@@ -1,4 +1,4 @@
-import { formatQuotaPct, quotaToneColor } from '../utils/format';
+import { formatQuotaPct, quotaTextToneColor, quotaToneColor } from '../utils/format';
 
 interface TrafficQuotaRingProps {
   pct: number | null;
@@ -21,6 +21,7 @@ export function TrafficQuotaRing({
   const clampedPct = isUnlimited ? 0 : Math.min(100, Math.max(0, pct ?? 0));
   const dashOffset = circumference * (1 - clampedPct / 100);
   const toneColor = isUnlimited ? 'var(--border-strong)' : quotaToneColor(pct);
+  const textColor = isUnlimited ? 'var(--text-muted)' : quotaTextToneColor(pct);
 
   const statusText = isUnlimited
     ? '无限'
@@ -86,7 +87,7 @@ export function TrafficQuotaRing({
               fill="none"
               stroke={toneColor}
               strokeWidth={strokeWidth}
-              strokeLinecap="round"
+              strokeLinecap="butt"
               strokeDasharray={circumference}
               strokeDashoffset={dashOffset}
               transform={`rotate(-90 ${center} ${center})`}
@@ -113,7 +114,7 @@ export function TrafficQuotaRing({
             <span
               className="font-mono text-[15px] font-semibold tabular tracking-tight"
               style={{
-                color: (pct ?? 0) >= 75 ? toneColor : 'var(--text-primary)',
+                color: (pct ?? 0) >= 75 ? textColor : 'var(--text-primary)',
               }}
             >
               {formatQuotaPct(pct ?? 0)}
@@ -121,7 +122,7 @@ export function TrafficQuotaRing({
             <span
               className="mt-1 text-[10px] font-medium"
               style={{
-                color: (pct ?? 0) >= 75 ? toneColor : 'var(--text-muted)',
+                color: (pct ?? 0) >= 75 ? textColor : 'var(--text-muted)',
               }}
             >
               {statusText}

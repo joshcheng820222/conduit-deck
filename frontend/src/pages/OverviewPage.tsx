@@ -193,7 +193,7 @@ export function OverviewPage({
           <button
             type="button"
             onClick={() => onNavigate('rules')}
-            className="text-[12.5px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+            className="text-[12.5px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
           >
             查看全部规则
           </button>
@@ -346,7 +346,7 @@ export function OverviewPage({
           <button
             type="button"
             onClick={() => onNavigate('nodes')}
-            className="text-[12.5px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+            className="text-[12.5px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
           >
             管理全部节点
           </button>

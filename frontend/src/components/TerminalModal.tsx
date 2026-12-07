@@ -63,13 +63,13 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
       fontSize: 13,
       lineHeight: 1.35,
       fontFamily:
-        '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace',
+        '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       theme: {
-        background: '#0c0d10',
-        foreground: '#e5e7eb',
-        cursor: '#14b8a6',
-        cursorAccent: '#0c0d10',
-        selectionBackground: 'rgba(20, 184, 166, 0.28)',
+        background: '#161616',
+        foreground: '#f4f4f4',
+        cursor: '#0f62fe',
+        cursorAccent: '#161616',
+        selectionBackground: 'rgba(15, 98, 254, 0.32)',
       },
       scrollback: 5000,
     });
@@ -226,10 +226,10 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
 
   const dotColor =
     status === 'connected'
-      ? '#10b981'
+      ? '#42be65'
       : status === 'connecting'
-        ? '#f59e0b'
-        : '#fb7185';
+        ? '#f1c21b'
+        : '#fa4d56';
 
   return (
     <div
@@ -241,16 +241,16 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
       aria-label={`节点终端 ${node.name}`}
     >
       <div
-        className={`flex flex-col overflow-hidden border border-[#232833] bg-[#0c0d10] shadow-2xl ${
+        className={`flex flex-col overflow-hidden border border-[#393939] bg-[#161616] shadow-2xl ${
           fullscreen
             ? 'h-full w-full rounded-none'
-            : 'h-[82vh] w-full max-w-5xl rounded-lg'
+            : 'h-[82vh] w-full max-w-5xl rounded-[4px]'
         }`}
       >
         {/* Terminal Header */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#232833] bg-[#101216] px-4 py-2.5 text-[#f2f4f7]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#393939] bg-[#262626] px-4 py-2.5 text-[#f4f4f4]">
           <div className="flex min-w-0 items-center gap-2.5">
-            <TerminalIcon className="h-4 w-4 shrink-0 text-[#14b8a6]" strokeWidth={1.75} />
+            <TerminalIcon className="h-4 w-4 shrink-0 text-[#4589ff]" strokeWidth={1.75} />
             <span
               className="h-2 w-2 shrink-0 rounded-full"
               style={{ backgroundColor: dotColor }}
@@ -258,10 +258,10 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
             <span className="truncate text-[13.5px] font-semibold">
               {node.name}
             </span>
-            <span className="hidden sm:inline rounded border border-[#232833] bg-[#14171d] px-2 py-0.5 font-mono text-[11px] text-[#adb3bf]">
+            <span className="hidden sm:inline rounded-[2px] border border-[#393939] bg-[#161616] px-2 py-0.5 font-mono text-[11px] text-[#c6c6c6]">
               {node.public_ip || node.private_ip || '无接入 IP'}
             </span>
-            <span className="truncate font-mono text-[11.5px] text-[#8b929e]">
+            <span className="truncate font-mono text-[11.5px] text-[#a8a8a8]">
               {statusNote}
             </span>
           </div>
@@ -270,7 +270,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
             <button
               type="button"
               onClick={() => setConnSeq((s) => s + 1)}
-              className="inline-flex items-center gap-1 rounded border border-[#232833] bg-[#14171d] px-2.5 py-1 text-[12px] text-[#adb3bf] hover:bg-[#1b1f27] hover:text-[#f2f4f7] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-[3px] border border-[#525252] bg-[#161616] px-2.5 py-1 text-[12px] text-[#c6c6c6] hover:bg-[#393939] hover:text-[#ffffff] cursor-pointer"
             >
               <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
               重连
@@ -279,7 +279,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
               type="button"
               onClick={() => setFullscreen((prev) => !prev)}
               aria-label={fullscreen ? '还原窗口' : '全屏终端'}
-              className="rounded border border-[#232833] bg-[#14171d] p-1.5 text-[#adb3bf] hover:bg-[#1b1f27] hover:text-[#f2f4f7] cursor-pointer"
+              className="rounded-[3px] border border-[#525252] bg-[#161616] p-1.5 text-[#c6c6c6] hover:bg-[#393939] hover:text-[#ffffff] cursor-pointer"
             >
               {fullscreen ? (
                 <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -291,7 +291,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
               type="button"
               onClick={onClose}
               aria-label="关闭终端"
-              className="rounded border border-[#232833] bg-[#14171d] p-1.5 text-[#adb3bf] hover:bg-[#2c1219] hover:text-[#fda4af] cursor-pointer"
+              className="rounded-[3px] border border-[#525252] bg-[#161616] p-1.5 text-[#c6c6c6] hover:bg-[#da1e28]/25 hover:border-[#fa4d56] hover:text-[#ffb3b8] cursor-pointer"
             >
               <X className="h-3.5 w-3.5" strokeWidth={1.75} />
             </button>
@@ -299,7 +299,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
         </div>
 
         {slowNotice && (
-          <div className="border-b border-[#451a03] bg-[#2b200c] px-4 py-2 text-[12px] text-[#fcd34d]">
+          <div className="border-b border-[#f1c21b]/40 bg-[#f1c21b]/15 px-4 py-2 text-[12px] text-[#fddc69]">
             正在等待节点返回终端输出。如果长时间无响应，说明该机器上运行的仍是旧版{' '}
             <code className="font-mono">conduit-deck-node</code>，请先关闭终端并在节点管理复制最新安装命令升级一次。
           </div>

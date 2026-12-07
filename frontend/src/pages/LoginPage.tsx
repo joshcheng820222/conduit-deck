@@ -55,7 +55,7 @@ export function LoginPage({
           backgroundColor: 'var(--bg-surface)',
           borderColor: 'var(--border)',
         }}
-        className="fixed right-4 top-4 z-20 inline-flex items-center rounded-md border p-0.5 text-[11.5px] backdrop-blur-md"
+        className="fixed right-4 top-4 z-20 inline-flex items-center rounded-[4px] border p-0.5 text-[11.5px] backdrop-blur-md"
         role="group"
         aria-label="主题切换"
       >
@@ -77,7 +77,7 @@ export function LoginPage({
                 backgroundColor: active ? 'var(--bg-surface-solid)' : 'transparent',
                 color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-[2px] px-2 py-1 font-medium transition-colors cursor-pointer"
             >
               <Icon className="h-3 w-3" strokeWidth={1.75} />
               <span>{item.label}</span>
@@ -86,7 +86,10 @@ export function LoginPage({
         })}
       </div>
 
-      <div className="rd-surface relative z-10 w-full max-w-sm p-6 shadow-lg">
+      <div
+        style={{ boxShadow: 'var(--shadow-dialog)' }}
+        className="rd-surface relative z-10 w-full max-w-sm p-6"
+      >
         <SiteBrand
           siteTitle={siteSettings.site_title}
           logoDataUrl={siteSettings.logo_data_url}
@@ -108,7 +111,7 @@ export function LoginPage({
                 color: 'var(--err-soft-fg)',
                 borderColor: 'var(--err)',
               }}
-              className="rounded-md border px-3 py-2 text-[13px]"
+              className="rounded-[3px] border px-3 py-2 text-[13px]"
             >
               {error}
             </div>

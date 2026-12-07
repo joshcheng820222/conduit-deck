@@ -44,7 +44,7 @@ export function Badge({
   return (
     <span
       style={BADGE_STYLES[tone]}
-      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11.5px] font-medium rounded border leading-tight whitespace-nowrap ${className}`}
+      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11.5px] font-medium rounded-[2px] border leading-tight whitespace-nowrap ${className}`}
     >
       {children}
     </span>
@@ -81,7 +81,9 @@ export function HealthIndicator({
             ? 'var(--text-muted)'
             : state === 'ok'
               ? 'var(--text-primary)'
-              : meta.color,
+              : state === 'warn'
+                ? 'var(--warn-soft-fg)'
+                : meta.color,
       }}
     >
       <span
@@ -156,7 +158,7 @@ export function Drawer({
             type="button"
             onClick={onClose}
             aria-label="关闭抽屉"
-            className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -224,7 +226,7 @@ export function ConfirmDialog({
           borderColor: 'var(--border)',
           boxShadow: 'var(--shadow-dialog)',
         }}
-        className="relative z-10 w-full max-w-md rounded-lg border p-5"
+        className="relative z-10 w-full max-w-md rounded-[4px] border p-5"
       >
         <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
           {title}
@@ -280,7 +282,7 @@ export function CopyButton({
     <button
       type="button"
       onClick={handleCopy}
-      className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer ${className}`}
+      className={`inline-flex items-center gap-1 rounded-[3px] px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer ${className}`}
     >
       {copied ? (
         <>
@@ -306,7 +308,7 @@ export function TableSkeleton({ rows = 4, cols = 5 }: { rows?: number; cols?: nu
             {Array.from({ length: cols }).map((_, c) => (
               <div
                 key={c}
-                className="h-3.5 rounded bg-[var(--bg-muted)] animate-pulse"
+                className="h-3.5 rounded-[2px] bg-[var(--bg-muted)] animate-pulse"
                 style={{ width: c === 0 ? '20%' : c === cols - 1 ? '12%' : '18%' }}
               />
             ))}
@@ -330,7 +332,7 @@ export function EmptyState({
 }) {
   return (
     <div className="rd-surface flex flex-col items-center justify-center px-6 py-12 text-center">
-      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--bg-muted)] text-[var(--text-secondary)]">
+      <div className="flex h-10 w-10 items-center justify-center rounded-[4px] bg-[var(--bg-muted)] text-[var(--text-secondary)]">
         {icon}
       </div>
       <h3 className="mt-3 text-[14.5px] font-semibold text-[var(--text-primary)]">
@@ -358,12 +360,12 @@ export function ToastViewport({ items }: { items: ToastItem[] }) {
         <div
           key={item.id}
           style={{
-            backgroundColor: item.tone === 'ok' ? 'var(--bg-surface)' : 'var(--err-soft)',
+            backgroundColor: item.tone === 'ok' ? 'var(--bg-surface-solid)' : 'var(--err-soft)',
             borderColor: item.tone === 'ok' ? 'var(--border-strong)' : 'var(--err)',
             color: item.tone === 'ok' ? 'var(--text-primary)' : 'var(--err-soft-fg)',
             boxShadow: 'var(--shadow-dialog)',
           }}
-          className="rounded-md border px-3.5 py-2 text-[13px] font-medium"
+          className="rounded-[3px] border px-3.5 py-2 text-[13px] font-medium"
         >
           {item.text}
         </div>

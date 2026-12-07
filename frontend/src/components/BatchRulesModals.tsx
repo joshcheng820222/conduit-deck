@@ -478,7 +478,7 @@ export function BatchImportDrawer({
             backgroundColor: 'var(--bg-muted)',
             borderColor: 'var(--border)',
           }}
-          className="grid grid-cols-2 rounded-md border p-0.5 text-[12.5px]"
+          className="grid grid-cols-2 rounded-[4px] border p-0.5 text-[12.5px]"
         >
           <button
             type="button"
@@ -490,7 +490,7 @@ export function BatchImportDrawer({
               backgroundColor: tab === 'text' ? 'var(--bg-surface-solid)' : 'transparent',
               color: tab === 'text' ? 'var(--text-primary)' : 'var(--text-secondary)',
             }}
-            className="rounded py-1.5 font-medium transition-colors cursor-pointer"
+            className="rounded-[2px] py-1.5 font-medium transition-colors cursor-pointer"
           >
             文本行快速录入
           </button>
@@ -504,7 +504,7 @@ export function BatchImportDrawer({
               backgroundColor: tab === 'json' ? 'var(--bg-surface-solid)' : 'transparent',
               color: tab === 'json' ? 'var(--text-primary)' : 'var(--text-secondary)',
             }}
-            className="rounded py-1.5 font-medium transition-colors cursor-pointer"
+            className="rounded-[2px] py-1.5 font-medium transition-colors cursor-pointer"
           >
             JSON 备份导入
           </button>
@@ -517,7 +517,7 @@ export function BatchImportDrawer({
               color: 'var(--err-soft-fg)',
               borderColor: 'var(--err)',
             }}
-            className="rounded-md border px-3 py-2 text-[13px]"
+            className="rounded-[3px] border px-3 py-2 text-[13px]"
           >
             {error}
           </div>
@@ -629,7 +629,7 @@ export function BatchImportDrawer({
 
             <div
               style={{ borderColor: 'var(--border)' }}
-              className="rounded-md border p-3 space-y-2.5"
+              className="rounded-[3px] border p-3 space-y-2.5"
             >
               <label className="inline-flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-primary)] cursor-pointer">
                 <input
@@ -714,7 +714,7 @@ export function BatchImportDrawer({
               </div>
               <textarea
                 rows={8}
-                className="w-full rounded-md border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+                className="w-full rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5 font-mono text-[12.5px] leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
                 placeholder={[
                   '// 监听端口留空或填 0 将自动避开已占用端口随机分配：',
                   'HK-SG-01##45.11.22.33#443',
@@ -755,7 +755,7 @@ export function BatchImportDrawer({
 
             <textarea
               rows={12}
-              className="w-full rounded-md border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              className="w-full rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
               placeholder='粘贴导出的 JSON 数组（例如 [{"name": "HK-01", "mode": "ix_chain", "listen_port": 0, ...}]）'
               value={jsonText}
               onChange={(e) => setJsonText(e.target.value)}
@@ -899,7 +899,7 @@ export function BatchSwitchNodesModal({
           borderColor: 'var(--border)',
           boxShadow: 'var(--shadow-dialog)',
         }}
-        className="relative z-10 w-full max-w-lg rounded-xl border"
+        className="relative z-10 w-full max-w-lg rounded-[4px] border"
       >
         <div
           style={{ borderColor: 'var(--border)' }}
@@ -917,7 +917,7 @@ export function BatchSwitchNodesModal({
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+            className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -931,7 +931,7 @@ export function BatchSwitchNodesModal({
                 color: 'var(--err-soft-fg)',
                 borderColor: 'var(--err)',
               }}
-              className="rounded-md border px-3 py-2 text-[12.5px]"
+              className="rounded-[3px] border px-3 py-2 text-[12.5px]"
             >
               {error}
             </div>
@@ -971,7 +971,7 @@ export function BatchSwitchNodesModal({
                         key={`${iface.name}-${iface.ipv4}`}
                         type="button"
                         onClick={() => setEntryOutboundIp(iface.ipv4)}
-                        className="rounded border border-[var(--border)] bg-[var(--bg-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] cursor-pointer"
+                        className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] cursor-pointer"
                       >
                         {iface.name}: {iface.ipv4}
                       </button>
@@ -1016,7 +1016,7 @@ export function BatchSwitchNodesModal({
                         key={`${iface.name}-${iface.ipv4}`}
                         type="button"
                         onClick={() => setExitOutboundIp(iface.ipv4)}
-                        className="rounded border border-[var(--border)] bg-[var(--bg-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] cursor-pointer"
+                        className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)] cursor-pointer"
                       >
                         {iface.name}: {iface.ipv4}
                       </button>
@@ -1195,7 +1195,7 @@ export function BatchReplaceTargetsModal({
           borderColor: 'var(--border)',
           boxShadow: 'var(--shadow-dialog)',
         }}
-        className="relative z-10 w-full max-w-lg rounded-xl border"
+        className="relative z-10 w-full max-w-lg rounded-[4px] border"
       >
         <div
           style={{ borderColor: 'var(--border)' }}
@@ -1213,7 +1213,7 @@ export function BatchReplaceTargetsModal({
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+            className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -1227,7 +1227,7 @@ export function BatchReplaceTargetsModal({
                 color: 'var(--err-soft-fg)',
                 borderColor: 'var(--err)',
               }}
-              className="rounded-md border px-3 py-2 text-[12.5px]"
+              className="rounded-[3px] border px-3 py-2 text-[12.5px]"
             >
               {error}
             </div>
@@ -1259,7 +1259,7 @@ export function BatchReplaceTargetsModal({
                     key={h}
                     type="button"
                     onClick={() => setSearchHost(h)}
-                    className="rounded border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer"
+                    className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer"
                   >
                     {h}
                   </button>
@@ -1385,7 +1385,7 @@ export function BatchDiagnoseModal({
           borderColor: 'var(--border)',
           boxShadow: 'var(--shadow-dialog)',
         }}
-        className="relative z-10 flex max-h-[86vh] w-full max-w-3xl flex-col rounded-xl border"
+        className="relative z-10 flex max-h-[86vh] w-full max-w-3xl flex-col rounded-[4px] border"
       >
         <div
           style={{ borderColor: 'var(--border)' }}
@@ -1405,7 +1405,7 @@ export function BatchDiagnoseModal({
             type="button"
             disabled={busy}
             onClick={onClose}
-            className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+            className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
@@ -1426,7 +1426,7 @@ export function BatchDiagnoseModal({
                 backgroundColor: 'var(--err-soft)',
                 color: 'var(--err-soft-fg)',
               }}
-              className="rounded-lg px-4 py-3 text-[13px]"
+              className="rounded-[3px] px-4 py-3 text-[13px]"
             >
               {error}
             </div>
@@ -1441,7 +1441,7 @@ export function BatchDiagnoseModal({
                     borderColor: allOk ? 'var(--border)' : 'var(--err)',
                     backgroundColor: 'var(--bg-surface)',
                   }}
-                  className="rounded-lg border px-4 py-3 space-y-2"
+                  className="rounded-[4px] border px-4 py-3 space-y-2"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -1474,7 +1474,7 @@ export function BatchDiagnoseModal({
                       return (
                         <div
                           key={`${item.rule_id}-${hop.hop_index}-${hop.node_id}`}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--bg-muted)] px-2.5 py-1.5"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-[2px] bg-[var(--bg-muted)] px-2.5 py-1.5"
                         >
                           <span className="text-[var(--text-primary)]">
                             [hop={hop.hop_index}] {hop.node_name}
