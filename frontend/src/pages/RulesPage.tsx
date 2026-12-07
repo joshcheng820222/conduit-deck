@@ -287,7 +287,7 @@ function HopEndpointBox({
     return (
       <div
         style={boxStyle}
-        className="inline-flex flex-col rounded-md border px-2.5 py-1 text-left"
+        className="inline-flex flex-col rounded-[3px] border px-2.5 py-1 text-left"
       >
         {inner}
       </div>
@@ -301,7 +301,7 @@ function HopEndpointBox({
       style={boxStyle}
       title={`点击复制 ${endpointText}`}
       aria-label={`复制节点地址 ${endpointText}`}
-      className="group/hop inline-flex flex-col rounded-md border px-2.5 py-1 text-left transition-colors hover:brightness-[0.98] cursor-pointer"
+      className="group/hop inline-flex flex-col rounded-[3px] border px-2.5 py-1 text-left transition-colors hover:brightness-[0.98] cursor-pointer"
     >
       {inner}
     </button>
@@ -338,7 +338,7 @@ function renderLatencyCell(lat: RuleLatencyReport | undefined, protocol: Protoco
     );
   }
   const toneColor =
-    lat.avg_ms <= 50 ? 'var(--ok)' : lat.avg_ms <= 150 ? 'var(--warn)' : 'var(--err)';
+    lat.avg_ms <= 50 ? 'var(--ok)' : lat.avg_ms <= 150 ? 'var(--warn-soft-fg)' : 'var(--err)';
   const currentLabel = lat.last_ms !== null ? `${lat.last_ms.toFixed(1)}ms` : '超时';
   return (
     <div>
@@ -505,7 +505,7 @@ function DiagHopCard({ hop }: { hop: RuleDiagHop }) {
         borderColor: 'var(--border)',
         backgroundColor: 'var(--bg-surface)',
       }}
-      className="overflow-hidden rounded-lg border"
+      className="overflow-hidden rounded-[4px] border"
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
@@ -532,7 +532,7 @@ function DiagHopCard({ hop }: { hop: RuleDiagHop }) {
       <div className="px-4 pb-3.5">
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="overflow-hidden rounded-md border text-[12.5px]"
+          className="overflow-hidden rounded-[3px] border text-[12.5px]"
         >
           <table className="w-full border-collapse text-left">
             <thead>
@@ -1012,7 +1012,7 @@ export function RulesPage({
         <div className="flex flex-wrap items-center gap-2">
           <div
             style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
-            className="inline-flex rounded-md border p-0.5"
+            className="inline-flex rounded-[4px] border p-0.5"
           >
             {(
               [
@@ -1037,7 +1037,7 @@ export function RulesPage({
                     backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
                     color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                   }}
-                  className="rounded px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
+                  className="rounded-[2px] px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
                 >
                   {tab.label}
                 </button>
@@ -1096,7 +1096,7 @@ export function RulesPage({
             borderColor: groupFilter === 'all' ? 'var(--accent)' : 'var(--border)',
             color: groupFilter === 'all' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
           }}
-          className="rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+          className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
         >
           全部分组 ({rules.length})
         </button>
@@ -1113,7 +1113,7 @@ export function RulesPage({
                 borderColor: active ? 'var(--accent)' : 'var(--border)',
                 color: active ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
               }}
-              className="rounded-md border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+              className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
             >
               {opt.label} ({cnt})
             </button>
@@ -1129,7 +1129,7 @@ export function RulesPage({
             backgroundColor: 'var(--bg-surface-solid)',
             boxShadow: 'var(--shadow-dialog)',
           }}
-          className="sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-4 py-2.5"
+          className="sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-[4px] border px-4 py-2.5"
         >
           <div className="flex items-center gap-2.5 text-[13px]">
             <Badge tone="accent" className="font-mono">
@@ -1549,7 +1549,7 @@ export function RulesPage({
                                 onClick={() => runDiagnose(rule)}
                                 title="逐跳链路诊断"
                                 aria-label={`诊断链路 ${rule.name}`}
-                                className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent)] cursor-pointer"
+                                className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--accent-text)] cursor-pointer"
                               >
                                 <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
                               </button>
@@ -1557,7 +1557,7 @@ export function RulesPage({
                                 type="button"
                                 onClick={() => onEdit(rule)}
                                 aria-label={`编辑 ${rule.name}`}
-                                className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                                className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                               >
                                 <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
                               </button>
@@ -1565,7 +1565,7 @@ export function RulesPage({
                                 type="button"
                                 onClick={() => setDeleting(rule)}
                                 aria-label={`删除 ${rule.name}`}
-                                className="rounded p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+                                className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
                               >
                                 <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                               </button>
@@ -1599,7 +1599,7 @@ export function RulesPage({
               borderColor: 'var(--border)',
               boxShadow: 'var(--shadow-drawer)',
             }}
-            className="relative z-10 flex max-h-[88vh] w-full max-w-2xl flex-col rounded-xl border"
+            className="relative z-10 flex max-h-[88vh] w-full max-w-2xl flex-col rounded-[4px] border"
           >
             <div
               style={{ borderColor: 'var(--border)' }}
@@ -1639,7 +1639,7 @@ export function RulesPage({
                     backgroundColor: 'var(--err-soft)',
                     color: 'var(--err-soft-fg)',
                   }}
-                  className="rounded-lg px-4 py-3 text-[13px]"
+                  className="rounded-[3px] px-4 py-3 text-[13px]"
                 >
                   {diagError}
                 </div>
@@ -1677,7 +1677,7 @@ export function RulesPage({
                         borderColor: 'var(--border)',
                         backgroundColor: 'var(--bg-surface)',
                       }}
-                      className="space-y-1 rounded-lg border px-4 py-3 font-mono text-[12.5px] text-[var(--text-primary)]"
+                      className="space-y-1 rounded-[4px] border px-4 py-3 font-mono text-[12.5px] text-[var(--text-primary)]"
                     >
                       <div>发出任务  {diagResult.backend.sent}</div>
                       <div>发出失败  {diagResult.backend.failed}</div>

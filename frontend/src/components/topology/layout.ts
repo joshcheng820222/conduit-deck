@@ -662,7 +662,7 @@ function samplePolyline(pts: Point2D[], t: number): Point2D {
   return pts[pts.length - 1];
 }
 
-function buildRoundedOrthoPath(pts: Point2D[], radius = 10): string {
+function buildRoundedOrthoPath(pts: Point2D[], radius = 4): string {
   if (pts.length < 2) return '';
   const clean: Point2D[] = [pts[0]];
   for (let i = 1; i < pts.length; i++) {
@@ -1065,7 +1065,7 @@ export function computeTopologyLayout(
   let bypassLaneTopCount = 0;
   let bypassLaneBottomCount = 0;
 
-  const edgeDrafts = model.edges.map((edge) => {
+  const edgePrelim = model.edges.map((edge) => {
     const src = placedNodeMap.get(edge.sourceId)!;
     const dst = placedNodeMap.get(edge.targetId)!;
     const x1 = src.x + src.width;
@@ -1089,6 +1089,7 @@ export function computeTopologyLayout(
     );
 
     let bypassY: number | undefined;
+    let bypassLaneIdx = 0;
     if (blockers.length > 0 || x2 <= x1 + 20) {
       const avgSrcDstY = (y1 + y2) / 2;
       const blockerAvgY =
@@ -1097,26 +1098,55 @@ export function computeTopologyLayout(
           : avgSrcDstY;
       if (avgSrcDstY <= blockerAvgY && blockers.length > 0) {
         const minBlockerTop = Math.min(...blockers.map((b) => b.y));
+        bypassLaneIdx = bypassLaneTopCount;
         bypassY = Math.min(topClearance, minBlockerTop - 26) - bypassLaneTopCount * 24;
         bypassLaneTopCount += 1;
         topClearance = Math.min(topClearance, bypassY - 14);
       } else {
         const maxBlockerBot =
           blockers.length > 0 ? Math.max(...blockers.map((b) => b.y + b.height)) : bottomClearance - 10;
+        bypassLaneIdx = bypassLaneBottomCount;
         bypassY = Math.max(bottomClearance, maxBlockerBot + 26) + bypassLaneBottomCount * 24;
         bypassLaneBottomCount += 1;
         bottomClearance = Math.max(bottomClearance, bypassY + 28);
       }
     }
 
+    return {
+      edge,
+      src,
+      dst,
+      x1,
+      y1,
+      x2,
+      y2,
+      bypassY,
+      bypassLaneIdx,
+      colPairKey: `${src.colIndex}->${dst.colIndex}`,
+    };
+  });
+
+  // Stagger vertical orthogonal midX across parallel non-bypass edges that change Y
+  // so vertical bus segments do not overlap cleanly.
+  const orthoPairCounts = new Map<string, number>();
+  for (const item of edgePrelim) {
+    if (item.bypassY === undefined && Math.abs(item.y2 - item.y1) > 1) {
+      orthoPairCounts.set(item.colPairKey, (orthoPairCounts.get(item.colPairKey) ?? 0) + 1);
+    }
+  }
+  const orthoPairSeen = new Map<string, number>();
+
+  const edgeDrafts = edgePrelim.map((item) => {
+    const { edge, x1, y1, x2, y2, bypassY, bypassLaneIdx, colPairKey } = item;
     const dx = Math.max(70, Math.abs(x2 - x1));
     let d = '';
     let sample: (t: number) => Point2D;
 
     if (bypassY !== undefined) {
       if (opts.curveStyle === 'orthogonal') {
-        const elbowOut = x1 + 28;
-        const elbowIn = x2 - 28;
+        const laneOffset = Math.min(28, bypassLaneIdx * 8);
+        const elbowOut = x1 + 22 + laneOffset;
+        const elbowIn = x2 - 22 - laneOffset;
         const pts: Point2D[] = [
           { x: x1, y: y1 },
           { x: elbowOut, y: y1 },
@@ -1125,23 +1155,33 @@ export function computeTopologyLayout(
           { x: elbowIn, y: y2 },
           { x: x2, y: y2 },
         ];
-        d = buildRoundedOrthoPath(pts, 10);
+        d = buildRoundedOrthoPath(pts, 4);
         sample = (t) => samplePolyline(pts, t);
       } else {
         const cx1 = x1 + dx * 0.25;
         const cx2 = x2 - dx * 0.25;
         d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${bypassY.toFixed(1)} ${cx2.toFixed(1)} ${bypassY.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-        sample = (t) => cubicPoint(x1, y1, cx1, bypassY!, cx2, bypassY!, x2, y2, t);
+        sample = (t) => cubicPoint(x1, y1, cx1, bypassY, cx2, bypassY, x2, y2, t);
       }
     } else if (opts.curveStyle === 'orthogonal') {
-      const midX = (x1 + x2) / 2;
+      const baseMidX = (x1 + x2) / 2;
+      let midX = baseMidX;
+      if (Math.abs(y2 - y1) > 1) {
+        const count = orthoPairCounts.get(colPairKey) ?? 1;
+        const rank = orthoPairSeen.get(colPairKey) ?? 0;
+        orthoPairSeen.set(colPairKey, rank + 1);
+        const offset = (rank - (count - 1) / 2) * 10;
+        const minMid = Math.min(x1 + 24, baseMidX);
+        const maxMid = Math.max(x2 - 24, baseMidX);
+        midX = Math.max(minMid, Math.min(maxMid, baseMidX + offset));
+      }
       const pts: Point2D[] = [
         { x: x1, y: y1 },
         { x: midX, y: y1 },
         { x: midX, y: y2 },
         { x: x2, y: y2 },
       ];
-      d = buildRoundedOrthoPath(pts, 10);
+      d = buildRoundedOrthoPath(pts, 4);
       sample = (t) => samplePolyline(pts, t);
     } else {
       const cx1 = x1 + dx * 0.44;

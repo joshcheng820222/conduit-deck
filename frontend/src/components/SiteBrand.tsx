@@ -1,5 +1,23 @@
 import { useEffect, useState } from 'react';
 
+function brandMonogram(title: string): string {
+  const trimmed = title.trim();
+  if (!trimmed) return 'CD';
+  const uppers = trimmed.match(/[A-Z]/g);
+  if (uppers && uppers.length >= 2) {
+    return uppers.slice(0, 2).join('');
+  }
+  const firstChar = Array.from(trimmed)[0] ?? 'C';
+  if (/[^\u0000-\u00ff]/.test(firstChar)) {
+    return firstChar;
+  }
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  return trimmed.slice(0, 2).toUpperCase();
+}
+
 export function SiteBrand({
   siteTitle,
   logoDataUrl,
@@ -27,21 +45,20 @@ export function SiteBrand({
           src={cleanLogo}
           alt={title}
           onError={() => setImgFailed(true)}
-          className={`${boxSize} shrink-0 rounded object-contain border border-[var(--border)] bg-[var(--bg-surface-solid)]`}
+          className={`${boxSize} shrink-0 rounded-[3px] object-contain border border-[var(--border)] bg-[var(--bg-surface-solid)]`}
         />
       ) : (
         <div
           aria-hidden="true"
           style={{
-            backgroundColor: 'var(--accent-soft)',
-            borderColor: 'var(--accent)',
+            backgroundColor: 'var(--accent)',
+            color: 'var(--accent-fg)',
           }}
-          className={`${boxSize} shrink-0 rounded border flex items-center justify-center`}
+          className={`${boxSize} shrink-0 rounded-[3px] flex items-center justify-center font-mono ${
+            size === 'md' ? 'text-[12px]' : 'text-[11px]'
+          } font-bold tracking-tight leading-none select-none`}
         >
-          <span
-            style={{ backgroundColor: 'var(--accent)' }}
-            className="h-2 w-2 rounded-full"
-          />
+          {brandMonogram(title)}
         </div>
       )}
       <span

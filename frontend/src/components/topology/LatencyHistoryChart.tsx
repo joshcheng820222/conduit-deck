@@ -5,6 +5,7 @@ import {
   computeLatencyStats,
   formatLatencyMs,
   latencyStatusColor,
+  latencyStatusTextColor,
   type ResolvedHopLatency,
 } from '../../utils/latency';
 
@@ -209,7 +210,7 @@ export function LatencyHistoryChart({
         borderColor: 'var(--border)',
         backgroundColor: 'var(--bg-canvas)',
       }}
-      className="rounded-lg border p-3.5 space-y-3"
+      className="rounded-[4px] border p-3.5 space-y-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
@@ -226,7 +227,7 @@ export function LatencyHistoryChart({
             backgroundColor: 'var(--bg-muted)',
             borderColor: 'var(--border)',
           }}
-          className="inline-flex rounded-md border p-0.5 text-[11.5px]"
+          className="inline-flex rounded-[3px] border p-0.5 text-[11.5px]"
           role="group"
           aria-label="延迟历史时间窗口"
         >
@@ -241,7 +242,7 @@ export function LatencyHistoryChart({
                   backgroundColor: active ? 'var(--bg-surface-solid)' : 'transparent',
                   color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                 }}
-                className="rounded px-2 py-0.5 font-mono font-medium transition-colors cursor-pointer"
+                className="rounded-[2px] px-2 py-0.5 font-mono font-medium transition-colors cursor-pointer"
               >
                 {opt.label}
               </button>
@@ -251,7 +252,7 @@ export function LatencyHistoryChart({
       </div>
 
       {/* Stats strip */}
-      <div className="grid grid-cols-5 gap-2 rounded-md border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 py-2 text-center font-mono tabular">
+      <div className="grid grid-cols-5 gap-2 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 py-2 text-center font-mono tabular">
         <div>
           <div className="text-[10.5px] text-[var(--text-muted)]">均值</div>
           <div className="text-[12px] font-semibold text-[var(--text-primary)]">
@@ -272,7 +273,7 @@ export function LatencyHistoryChart({
         </div>
         <div>
           <div className="text-[10.5px] text-[var(--text-muted)]">最大</div>
-          <div className="text-[12px] font-semibold text-[var(--warn)]">
+          <div className="text-[12px] font-semibold text-[var(--warn-soft-fg)]">
             {formatLatencyMs(stats.max)}
           </div>
         </div>
@@ -285,7 +286,7 @@ export function LatencyHistoryChart({
                 stats.lossPct >= 10
                   ? 'var(--err)'
                   : stats.lossPct >= 1
-                    ? 'var(--warn)'
+                    ? 'var(--warn-soft-fg)'
                     : 'var(--text-primary)',
             }}
           >
@@ -305,7 +306,9 @@ export function LatencyHistoryChart({
               <span
                 style={{
                   color:
-                    hovered.pt.rtt_ms === null ? 'var(--err)' : strokeColor,
+                    hovered.pt.rtt_ms === null
+                      ? 'var(--err)'
+                      : latencyStatusTextColor(currentLatency.status),
                 }}
               >
                 {hovered.pt.rtt_ms !== null

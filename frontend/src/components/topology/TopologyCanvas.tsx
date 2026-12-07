@@ -23,6 +23,7 @@ import {
   latencyStatusColor,
   latencyStatusSoftBg,
   latencyStatusSoftFg,
+  latencyStatusTextColor,
 } from '../../utils/latency';
 import { Badge } from '../ui';
 import { computeReachableChain, computeTopologyLayout } from './layout';
@@ -93,7 +94,7 @@ export function TopologyCanvas({
   onSelect,
   onEditRule,
 }: TopologyCanvasProps) {
-  const [curveStyle, setCurveStyle] = useState<TopoCurveStyle>('smooth');
+  const [curveStyle, setCurveStyle] = useState<TopoCurveStyle>('orthogonal');
   const [showLabels, setShowLabels] = useState<boolean>(true);
   const [dragMode, setDragMode] = useState<boolean>(false);
   const [customPositions, setCustomPositions] = useState<TopoCustomPositions>(() =>
@@ -460,7 +461,7 @@ export function TopologyCanvas({
                 backgroundColor: 'var(--bg-surface-solid)',
                 borderColor: 'var(--border)',
               }}
-              className="inline-flex rounded-md border p-0.5 text-[12px]"
+              className="inline-flex rounded-[4px] border p-0.5 text-[12px]"
             >
               <button
                 type="button"
@@ -470,7 +471,7 @@ export function TopologyCanvas({
                   color:
                     curveStyle === 'smooth' ? 'var(--text-primary)' : 'var(--text-secondary)',
                 }}
-                className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[2px] px-2 py-1 font-medium transition-colors cursor-pointer"
               >
                 <Spline className="h-3.5 w-3.5" strokeWidth={1.75} />
                 平滑曲线
@@ -486,7 +487,7 @@ export function TopologyCanvas({
                       ? 'var(--text-primary)'
                       : 'var(--text-secondary)',
                 }}
-                className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[2px] px-2 py-1 font-medium transition-colors cursor-pointer"
               >
                 <GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
                 直角折线
@@ -502,7 +503,7 @@ export function TopologyCanvas({
                 borderColor: 'var(--border)',
                 color: showLabels ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors hover:border-[var(--border-strong)] cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[3px] border px-2.5 text-[12px] font-medium transition-colors hover:border-[var(--border-strong)] cursor-pointer"
             >
               {showLabels ? (
                 <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -525,7 +526,7 @@ export function TopologyCanvas({
                     borderColor: dragMode ? 'var(--accent)' : 'var(--border)',
                     color: dragMode ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
                   }}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-[12px] font-medium transition-colors cursor-pointer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[3px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer"
                   title="开启后可拖拽节点卡片自定义排版位置"
                 >
                   <Move className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -540,7 +541,7 @@ export function TopologyCanvas({
                       backgroundColor: 'var(--bg-surface-solid)',
                       borderColor: 'var(--border)',
                     }}
-                    className="inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="inline-flex h-8 items-center gap-1 rounded-[3px] border px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                     title="清除手动拖拽位置并恢复自动对齐"
                   >
                     <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -557,13 +558,13 @@ export function TopologyCanvas({
                   backgroundColor: 'var(--bg-surface-solid)',
                   borderColor: 'var(--border)',
                 }}
-                className="inline-flex items-center rounded-md border p-0.5 font-mono text-[11.5px]"
+                className="inline-flex items-center rounded-[4px] border p-0.5 font-mono text-[11.5px]"
               >
                 <button
                   type="button"
                   onClick={() => zoomAroundCenter(0.88)}
                   aria-label="缩小画布"
-                  className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="rounded-[2px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
@@ -571,7 +572,7 @@ export function TopologyCanvas({
                   type="button"
                   onClick={resetToDefaultView}
                   title="重置为 100% 视图"
-                  className="min-w-[44px] rounded px-1 py-0.5 text-center tabular text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                  className="min-w-[44px] rounded-[2px] px-1 py-0.5 text-center tabular text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
                 >
                   {Math.round(transform.scale * 100)}%
                 </button>
@@ -579,14 +580,14 @@ export function TopologyCanvas({
                   type="button"
                   onClick={() => zoomAroundCenter(1.14)}
                   aria-label="放大画布"
-                  className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="rounded-[2px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
                 <button
                   type="button"
                   onClick={fitToView}
-                  className="ml-0.5 inline-flex items-center gap-1 rounded px-2 py-0.5 font-sans text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="ml-0.5 inline-flex items-center gap-1 rounded-[2px] px-2 py-0.5 font-sans text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                   title="自适应画布视角"
                 >
                   <Crosshair className="h-3 w-3" strokeWidth={1.75} />
@@ -606,8 +607,9 @@ export function TopologyCanvas({
           onPointerCancel={handleViewportPointerUp}
           style={{
             height: `${viewportHeight}px`,
-            background:
-              'radial-gradient(circle at 1px 1px, var(--border) 1px, transparent 0) 0 0 / 22px 22px',
+            backgroundImage:
+              'linear-gradient(to right, color-mix(in srgb, var(--border) 42%, transparent) 1px, transparent 1px), linear-gradient(to bottom, color-mix(in srgb, var(--border) 42%, transparent) 1px, transparent 1px)',
+            backgroundSize: '24px 24px',
             touchAction: layout.isCompact ? 'pan-y' : 'none',
           }}
           className={`relative w-full overflow-hidden select-none ${
@@ -718,7 +720,7 @@ export function TopologyCanvas({
                         y={-edge.pill.height / 2}
                         width={edge.pill.width}
                         height={edge.pill.height}
-                        rx={edge.pill.subText ? 8 : 11}
+                        rx={edge.pill.subText ? 3 : 2}
                         fill="var(--bg-surface-solid)"
                         stroke={
                           isSelected || isFocused
@@ -737,7 +739,7 @@ export function TopologyCanvas({
                         fill={
                           edge.hopLatency.status === 'unknown'
                             ? 'var(--text-muted)'
-                            : statusColor
+                            : latencyStatusTextColor(edge.hopLatency.status)
                         }
                         fontSize={10.5}
                         fontWeight={600}
@@ -804,7 +806,7 @@ export function TopologyCanvas({
                     <rect
                       width={node.width}
                       height={node.height}
-                      rx={8}
+                      rx={3}
                       fill="var(--bg-surface-solid)"
                       stroke={
                         isSelected || isFocused
@@ -817,16 +819,16 @@ export function TopologyCanvas({
                       }
                       strokeWidth={isSelected || isFocused ? 1.75 : 1}
                     />
-                    {/* Top accent bar */}
+                    {/* 3px Left Status Bar */}
                     <rect
                       x={0}
                       y={0}
-                      width={node.width}
-                      height={3}
-                      rx={1.5}
+                      width={3}
+                      height={node.height}
+                      rx={1}
                       fill={
                         node.worstStatus === 'unknown'
-                          ? 'var(--border)'
+                          ? 'var(--border-strong)'
                           : statusColor
                       }
                     />
@@ -925,7 +927,7 @@ export function TopologyCanvas({
                           x={node.width - 13}
                           y={node.height - 8}
                           textAnchor="end"
-                          fill="var(--accent)"
+                          fill="var(--accent-text)"
                           fontSize={10.5}
                           fontWeight={600}
                           fontFamily="var(--font-mono)"
@@ -996,7 +998,7 @@ export function TopologyCanvas({
               <button
                 type="button"
                 aria-label="清除聚焦"
-                className="rounded p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-solid)] cursor-pointer"
+                className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-solid)] cursor-pointer"
                 onClick={() => {
                   setPinnedFocus(null);
                   onSelect(null);
@@ -1030,13 +1032,16 @@ export function TopologyCanvas({
       </section>
 
       {/* Bottom Route Latency Breakdown Panel */}
-      <section className="rd-surface overflow-hidden">
+      <section
+        style={{ borderLeftColor: 'var(--accent)' }}
+        className="rd-surface overflow-hidden border-l-[3px]"
+      >
         <div
           style={{ borderColor: 'var(--border)' }}
           className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
         >
           <div className="flex items-center gap-2">
-            <Maximize2 className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
+            <Maximize2 className="h-4 w-4 text-[var(--accent-text)]" strokeWidth={1.75} />
             <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
               路径延迟明细
             </h2>
@@ -1131,7 +1136,7 @@ export function TopologyCanvas({
                               backgroundColor: latencyStatusSoftBg(hop.latency.status),
                               color: latencyStatusSoftFg(hop.latency.status),
                             }}
-                            className="rounded px-1.5 py-0.5 text-[11px] font-medium hover:opacity-85 cursor-pointer"
+                            className="rounded-[2px] px-1.5 py-0.5 text-[11px] font-medium hover:opacity-85 cursor-pointer"
                             title="点击查看此跳延迟历史"
                           >
                             {formatHopPillText(hop.latency)}
@@ -1149,7 +1154,7 @@ export function TopologyCanvas({
                   <div className="shrink-0 text-right font-mono text-[12px] tabular">
                     <div
                       className="font-semibold"
-                      style={{ color: latencyStatusColor(route.worstStatus) }}
+                      style={{ color: latencyStatusTextColor(route.worstStatus) }}
                     >
                       {arithmeticText}
                     </div>

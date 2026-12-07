@@ -1,76 +1,82 @@
 @import "tailwindcss";
 
 :root {
-  --bg-canvas: #f5f4f0;
-  --bg-sidebar: rgba(251, 250, 247, 0.88);
-  --bg-surface: rgba(255, 255, 255, 0.86);
+  --bg-canvas: #f4f4f4;
+  --bg-sidebar: rgba(235, 235, 235, 0.92);
+  --bg-surface: rgba(255, 255, 255, 0.92);
   --bg-surface-solid: #ffffff;
-  --bg-muted: rgba(238, 236, 230, 0.85);
-  --border: #d6d3cd;
-  --border-strong: #b8b4ac;
-  --border-highlight: rgba(255, 255, 255, 0.9);
-  --text-primary: #111214;
-  --text-secondary: #4b4d52;
-  --text-muted: #6e6e68;
+  --bg-muted: #e8e8e8;
+  --border: #d0d0d0;
+  --border-strong: #a8a8a8;
+  --border-highlight: rgba(255, 255, 255, 0.96);
+  --text-primary: #161616;
+  --text-secondary: #525252;
+  --text-muted: #6f6f6f;
 
-  --accent: #dc2626;
-  --accent-hover: #b91c1c;
+  --accent: #0f62fe;
+  --accent-hover: #0043ce;
   --accent-fg: #ffffff;
-  --accent-soft: rgba(220, 38, 38, 0.09);
-  --accent-soft-fg: #b91c1c;
+  --accent-soft: #d0e2ff;
+  --accent-soft-fg: #0043ce;
+  --accent-text: #0f62fe;
 
-  --ok: #047857;
-  --ok-soft: #e7f6ef;
-  --ok-soft-fg: #065f46;
+  --ok: #198038;
+  --ok-soft: #defbe6;
+  --ok-soft-fg: #0e6027;
 
-  --warn: #b45309;
-  --warn-soft: #fef3c7;
-  --warn-soft-fg: #92400e;
+  --warn: #b28600;
+  --warn-soft: #fcf4d6;
+  --warn-soft-fg: #684e00;
 
-  --err: #dc2626;
-  --err-soft: #fee2e2;
-  --err-soft-fg: #991b1b;
+  --err: #da1e28;
+  --err-soft: #fff1f1;
+  --err-soft-fg: #a2191f;
+  --err-bg: #da1e28;
+  --err-bg-hover: #b81921;
 
-  --shadow-drawer: -12px 0 32px rgba(17, 18, 20, 0.1);
-  --shadow-dialog: 0 18px 40px rgba(17, 18, 20, 0.16);
+  --shadow-drawer: -12px 0 32px rgba(22, 22, 22, 0.12);
+  --shadow-dialog: 0 18px 40px rgba(22, 22, 22, 0.18);
 
   --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 
 [data-theme="dark"] {
-  --bg-canvas: #090a0d;
-  --bg-sidebar: rgba(11, 13, 18, 0.84);
-  --bg-surface: rgba(16, 18, 24, 0.84);
-  --bg-surface-solid: #11141c;
-  --bg-muted: rgba(24, 28, 38, 0.85);
-  --border: #222630;
-  --border-strong: #323846;
-  --border-highlight: rgba(255, 255, 255, 0.06);
-  --text-primary: #e6e8ec;
-  --text-secondary: #9aa1b0;
-  --text-muted: #6b7280;
+  --bg-canvas: #161616;
+  --bg-sidebar: rgba(28, 28, 28, 0.94);
+  --bg-surface: rgba(38, 38, 38, 0.90);
+  --bg-surface-solid: #262626;
+  --bg-muted: rgba(51, 51, 51, 0.90);
+  --border: #393939;
+  --border-strong: #525252;
+  --border-highlight: rgba(255, 255, 255, 0.08);
+  --text-primary: #ffffff;
+  --text-secondary: #c6c6c6;
+  --text-muted: #8d8d8d;
 
-  --accent: #dc2626;
-  --accent-hover: #ef4444;
+  --accent: #0f62fe;
+  --accent-hover: #4589ff;
   --accent-fg: #ffffff;
-  --accent-soft: rgba(239, 68, 68, 0.14);
-  --accent-soft-fg: #fca5a5;
+  --accent-soft: rgba(15, 98, 254, 0.24);
+  --accent-soft-fg: #d0e2ff;
+  --accent-text: #78a9ff;
 
-  --ok: #10b981;
-  --ok-soft: #0d2820;
-  --ok-soft-fg: #6ee7b7;
+  --ok: #42be65;
+  --ok-soft: rgba(66, 190, 101, 0.16);
+  --ok-soft-fg: #a7f0ba;
 
-  --warn: #f59e0b;
-  --warn-soft: #2b200c;
-  --warn-soft-fg: #fcd34d;
+  --warn: #f1c21b;
+  --warn-soft: rgba(241, 194, 27, 0.16);
+  --warn-soft-fg: #fddc69;
 
-  --err: #ef4444;
-  --err-soft: #2c1219;
-  --err-soft-fg: #fda4af;
+  --err: #fa4d56;
+  --err-soft: rgba(250, 77, 86, 0.18);
+  --err-soft-fg: #ffb3b8;
+  --err-bg: #da1e28;
+  --err-bg-hover: #b81921;
 
-  --shadow-drawer: -16px 0 40px rgba(0, 0, 0, 0.55);
-  --shadow-dialog: 0 20px 48px rgba(0, 0, 0, 0.65);
+  --shadow-drawer: -16px 0 40px rgba(0, 0, 0, 0.6);
+  --shadow-dialog: 0 20px 48px rgba(0, 0, 0, 0.72);
 }
 
 *,
@@ -113,6 +119,9 @@ body {
   outline-offset: 2px;
 }
 
+code,
+pre,
+kbd,
 .font-mono,
 .mono {
   font-family: var(--font-mono);
@@ -135,7 +144,7 @@ body {
 
 ::-webkit-scrollbar-thumb {
   background: var(--border-strong);
-  border-radius: 999px;
+  border-radius: 2px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -150,7 +159,7 @@ body {
     -webkit-backdrop-filter: blur(10px);
     border: 1px solid var(--border);
     border-top-color: var(--border-highlight);
-    border-radius: 8px;
+    border-radius: 4px;
   }
 
   .rd-input {
@@ -161,7 +170,7 @@ body {
     color: var(--text-primary);
     background-color: var(--bg-surface-solid);
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 3px;
     transition: border-color 150ms ease, box-shadow 150ms ease;
   }
 
@@ -192,7 +201,7 @@ body {
     color: var(--accent-fg);
     background-color: var(--accent);
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 3px;
     cursor: pointer;
     transition: background-color 150ms ease, opacity 150ms ease;
   }
@@ -218,7 +227,7 @@ body {
     color: var(--text-primary);
     background-color: var(--bg-surface);
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 3px;
     cursor: pointer;
     transition: background-color 150ms ease, border-color 150ms ease;
   }
@@ -243,15 +252,15 @@ body {
     font-size: 13px;
     font-weight: 500;
     color: #ffffff;
-    background-color: var(--err);
+    background-color: var(--err-bg);
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 3px;
     cursor: pointer;
-    transition: opacity 150ms ease;
+    transition: background-color 150ms ease, opacity 150ms ease;
   }
 
   .rd-btn-danger:hover:not(:disabled) {
-    opacity: 0.9;
+    background-color: var(--err-bg-hover);
   }
 }
 

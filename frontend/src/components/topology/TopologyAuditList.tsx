@@ -29,7 +29,7 @@ function HopLatencyPill({ latency }: { latency: ResolvedHopLatency }) {
         backgroundColor: latencyStatusSoftBg(latency.status),
         color: latencyStatusSoftFg(latency.status),
       }}
-      className="inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-medium tabular whitespace-nowrap"
+      className="inline-flex items-center rounded-[2px] px-1.5 py-0.5 font-mono text-[11px] font-medium tabular whitespace-nowrap"
       title={
         latency.inferred
           ? `同节点对参考 (规则 #${latency.inferredFromRuleId})`
@@ -185,7 +185,7 @@ export function TopologyAuditList({
                   </div>
 
                   {/* Hop 1: Entry */}
-                  <div className="min-w-[185px] flex-1 rounded border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
+                  <div className="min-w-[185px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
                     <div className="flex items-center justify-between text-[12px]">
                       <span className="font-medium text-[var(--text-primary)]">
                         {entry?.name ?? `#${rule.entry_node_id}`}
@@ -213,7 +213,7 @@ export function TopologyAuditList({
                   </div>
 
                   {/* Hop 2: IX Exit */}
-                  <div className="min-w-[185px] flex-1 rounded border border-[var(--border)] bg-[var(--accent-soft)]/50 px-3 py-2">
+                  <div className="min-w-[185px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--accent-soft)]/50 px-3 py-2">
                     <div className="flex items-center justify-between text-[12px]">
                       <span className="font-medium text-[var(--text-primary)]">
                         {exit?.name ?? `#${rule.exit_node_id}`}
@@ -242,7 +242,7 @@ export function TopologyAuditList({
                           <HopLatencyPill latency={latExitNext} />
                         </div>
                       )}
-                      <div className="min-w-[185px] flex-1 rounded border border-[var(--border)] bg-[var(--ok-soft)]/50 px-3 py-2">
+                      <div className="min-w-[185px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--ok-soft)]/50 px-3 py-2">
                         <div className="flex items-center justify-between text-[12px]">
                           <span className="font-medium text-[var(--text-primary)]">
                             {egress.name}
@@ -275,7 +275,7 @@ export function TopologyAuditList({
                     )}
                   </div>
 
-                  <div className="min-w-[180px] flex-1 rounded border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
+                  <div className="min-w-[180px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
                     <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
                       <span>{lbLabel(rule.load_balance_strategy)}</span>
                       <span className="font-mono tabular">
@@ -395,7 +395,7 @@ export function TopologyAuditList({
                             backgroundColor: 'var(--ok-soft)',
                             color: 'var(--ok-soft-fg)',
                           }}
-                          className="rounded px-2 py-0.5 font-medium"
+                          className="rounded-[2px] px-2 py-0.5 font-medium"
                         >
                           {egress.name}:{rule.egress_port}
                         </span>

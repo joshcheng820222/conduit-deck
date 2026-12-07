@@ -200,10 +200,10 @@ export function SignalRayBackground({
       ctx.clearRect(0, 0, width, height);
 
       const isDark = theme === 'dark';
-      const rayRgb = isDark ? '239, 68, 68' : '220, 38, 38';
+      const rayRgb = isDark ? '69, 137, 255' : '15, 98, 254';
       const gridColor = isDark
-        ? 'rgba(255, 255, 255, 0.025)'
-        : 'rgba(17, 18, 20, 0.036)';
+        ? 'rgba(208, 226, 255, 0.032)'
+        : 'rgba(15, 98, 254, 0.042)';
 
       // Subtle architectural grid
       const gridStep = 40;

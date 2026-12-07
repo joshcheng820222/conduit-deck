@@ -376,7 +376,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
             borderColor: enabled ? 'var(--accent)' : 'var(--border)',
             backgroundColor: enabled ? 'var(--accent-soft)' : 'var(--bg-canvas)',
           }}
-          className="flex flex-wrap items-center justify-between gap-3 rounded-md border px-4 py-3"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[3px] border px-4 py-3"
         >
           <label className="flex items-center gap-2.5 cursor-pointer">
             <input
@@ -426,7 +426,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
                 <button
                   type="button"
                   onClick={() => setClearToken(false)}
-                  className="text-[11.5px] text-[var(--accent)] hover:underline cursor-pointer"
+                  className="text-[11.5px] text-[var(--accent-text)] hover:underline cursor-pointer"
                 >
                   撤销清空
                 </button>
@@ -569,7 +569,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
         {/* 1. Node offline & recovery */}
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="rounded-md border p-4 space-y-3"
+          className="rounded-[3px] border p-4 space-y-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <label className="flex items-center gap-2.5 cursor-pointer">
@@ -633,7 +633,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
                             : 'var(--text-secondary)',
                           borderColor: active ? 'var(--accent)' : 'var(--border)',
                         }}
-                        className="rounded border px-2 py-1 text-[11.5px] font-mono cursor-pointer disabled:opacity-50"
+                        className="rounded-[3px] border px-2 py-1 text-[11.5px] font-mono cursor-pointer disabled:opacity-50"
                       >
                         {preset.label}
                       </button>
@@ -663,7 +663,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
         {/* 2. Listener errors */}
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="rounded-md border p-4"
+          className="rounded-[3px] border p-4"
         >
           <label className="flex items-start gap-2.5 cursor-pointer">
             <input
@@ -686,7 +686,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
         {/* 3. Scheduled traffic report */}
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="rounded-md border p-4 space-y-3.5"
+          className="rounded-[3px] border p-4 space-y-3.5"
         >
           <label className="flex items-start gap-2.5 cursor-pointer">
             <input
@@ -728,7 +728,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
                           : 'var(--text-secondary)',
                         borderColor: active ? 'var(--accent)' : 'var(--border)',
                       }}
-                      className="rounded border px-3 py-1.5 text-[12px] font-medium cursor-pointer disabled:opacity-50"
+                      className="rounded-[3px] border px-3 py-1.5 text-[12px] font-medium cursor-pointer disabled:opacity-50"
                     >
                       {count} 次/天
                     </button>
@@ -766,7 +766,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
                               : 'var(--border)',
                           backgroundColor: 'var(--bg-canvas)',
                         }}
-                        className="rounded-md border p-3 space-y-2"
+                        className="rounded-[3px] border p-3 space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[12px] font-medium text-[var(--text-primary)]">
@@ -777,7 +777,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
                               推送时刻重复，请调整
                             </span>
                           ) : outsideActiveWindow ? (
-                            <span className="text-[11px] font-medium text-[var(--warn)]">
+                            <span className="text-[11px] font-medium text-[var(--warn-soft-fg)]">
                               处于免打扰时段，该时刻将跳过
                             </span>
                           ) : (
@@ -839,7 +839,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
         {/* 4. Traffic spike alert */}
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="rounded-md border p-4 space-y-3"
+          className="rounded-[3px] border p-4 space-y-3"
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <label className="flex items-start gap-2.5 cursor-pointer">
@@ -890,7 +890,7 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
           <button
             type="button"
             onClick={() => loadSettings(true)}
-            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="inline-flex items-center gap-1 rounded-[3px] px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
             刷新记录

@@ -23,7 +23,7 @@ import {
   formatRate,
   lbLabel,
   protocolLabel,
-  quotaToneColor,
+  quotaTextToneColor,
   roleBadgeTone,
   roleLabel,
   trafficCountModeShort,
@@ -35,6 +35,7 @@ import {
   formatLatencyMs,
   formatLatencyNum,
   latencyStatusColor,
+  latencyStatusTextColor,
   resolveHopLatency,
   worstLatencyStatus,
   type ResolvedHopLatency,
@@ -301,7 +302,7 @@ function ThroughputHistoryChart({
               <span style={{ color: 'var(--ok)' }}>
                 ↓ {formatRate(displayPoint.pt.download_bps)}
               </span>
-              <span style={{ color: 'var(--accent)' }}>
+              <span style={{ color: 'var(--accent-text)' }}>
                 ↑ {formatRate(displayPoint.pt.upload_bps)}
               </span>
             </>
@@ -538,7 +539,7 @@ function NodeQuotaDialsSection({
               backgroundColor: 'var(--bg-muted)',
               borderColor: 'var(--border)',
             }}
-            className="inline-flex rounded-md border p-0.5 text-[11.5px]"
+            className="inline-flex rounded-[3px] border p-0.5 text-[11.5px]"
           >
             <button
               type="button"
@@ -547,7 +548,7 @@ function NodeQuotaDialsSection({
                 backgroundColor: quotaFilter === 'all' ? 'var(--bg-surface)' : 'transparent',
                 color: quotaFilter === 'all' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+              className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
             >
               全部节点 ({nodes.length})
             </button>
@@ -560,7 +561,7 @@ function NodeQuotaDialsSection({
                 color:
                   quotaFilter === 'limited' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+              className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
             >
               仅限额节点 ({limitedCount})
             </button>
@@ -571,7 +572,7 @@ function NodeQuotaDialsSection({
       {sortedNodes.length === 0 ? (
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="rounded-md border border-dashed px-4 py-6 text-center text-[12.5px] text-[var(--text-muted)]"
+          className="rounded-[3px] border border-dashed px-4 py-6 text-center text-[12.5px] text-[var(--text-muted)]"
         >
           暂无配置月度或年度限额的节点；可在「节点管理」中编辑节点设置流量额度与账单日。
         </div>
@@ -615,7 +616,7 @@ function NodeQuotaDialsSection({
                   borderColor: borderTone,
                   backgroundColor: 'var(--bg-canvas)',
                 }}
-                className="group w-full rounded-lg border p-3.5 text-left transition-colors hover:bg-[var(--bg-muted)]/55 cursor-pointer"
+                className="group w-full rounded-[4px] border p-3.5 text-left transition-colors hover:bg-[var(--bg-muted)]/55 cursor-pointer"
               >
                 <div className="flex items-center justify-between gap-2 mb-3">
                   <div className="flex min-w-0 items-center gap-1.5">
@@ -658,7 +659,7 @@ function NodeQuotaDialsSection({
                           style={{
                             color:
                               pct !== null && pct >= 75
-                                ? quotaToneColor(pct)
+                                ? quotaTextToneColor(pct)
                                 : 'var(--text-primary)',
                           }}
                         >
@@ -673,7 +674,7 @@ function NodeQuotaDialsSection({
                     <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px]">
                       <span
                         style={{
-                          color: txCounted ? 'var(--accent)' : 'var(--text-muted)',
+                          color: txCounted ? 'var(--accent-text)' : 'var(--text-muted)',
                           opacity: txCounted ? 1 : 0.75,
                         }}
                       >
@@ -703,7 +704,7 @@ function NodeQuotaDialsSection({
                     </div>
 
                     {q.source === 'forward_fallback' && (
-                      <div className="truncate text-[10.5px] text-[var(--warn)]">
+                      <div className="truncate text-[10.5px] text-[var(--warn-soft-fg)]">
                         转发回退估算 · 升级节点获真实网卡统计
                       </div>
                     )}
@@ -1634,7 +1635,7 @@ export function TrafficFlowPage({
                 style={{
                   color:
                     (live?.total_upload_bps ?? 0) > 0
-                      ? 'var(--accent)'
+                      ? 'var(--accent-text)'
                       : 'var(--text-primary)',
                 }}
               >
@@ -1660,7 +1661,7 @@ export function TrafficFlowPage({
               backgroundColor: 'var(--bg-muted)',
               borderColor: 'var(--border)',
             }}
-            className="inline-flex rounded-md border p-0.5 text-[12px]"
+            className="inline-flex rounded-[3px] border p-0.5 text-[12px]"
           >
             {(
               [
@@ -1679,7 +1680,7 @@ export function TrafficFlowPage({
                     backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
                     color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                   }}
-                  className="rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+                  className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
                 >
                   {opt.label}
                 </button>
@@ -1739,8 +1740,9 @@ export function TrafficFlowPage({
             ref={canvasRef}
             className="overflow-x-auto"
             style={{
-              background:
-                'radial-gradient(circle at 1px 1px, var(--border) 1px, transparent 0) 0 0 / 22px 22px',
+              backgroundImage:
+                'linear-gradient(to right, color-mix(in srgb, var(--border) 42%, transparent) 1px, transparent 1px), linear-gradient(to bottom, color-mix(in srgb, var(--border) 42%, transparent) 1px, transparent 1px)',
+              backgroundSize: '24px 24px',
             }}
           >
             <svg
@@ -1834,6 +1836,7 @@ export function TrafficFlowPage({
                     : ' · 静默';
                 const pillWidth = estimateMonoPillWidth(`${mainText}${latSuffix}`);
                 const latColor = latencyStatusColor(seg.latency.status);
+                const latTextColor = latencyStatusTextColor(seg.latency.status);
 
                 return (
                   <g
@@ -1903,7 +1906,7 @@ export function TrafficFlowPage({
                         y={-11}
                         width={pillWidth}
                         height={22}
-                        rx={11}
+                        rx={3}
                         fill="var(--bg-surface-solid)"
                         stroke={
                           active || highlighted
@@ -1918,7 +1921,13 @@ export function TrafficFlowPage({
                         x={0}
                         y={3.5}
                         textAnchor="middle"
-                        fill={active ? strokeColor : 'var(--text-muted)'}
+                        fill={
+                          active
+                            ? seg.tone === 'ok'
+                              ? 'var(--ok)'
+                              : 'var(--accent-text)'
+                            : 'var(--text-muted)'
+                        }
                         fontSize={10.5}
                         fontWeight={active ? 600 : 500}
                         fontFamily="var(--font-mono)"
@@ -1926,7 +1935,7 @@ export function TrafficFlowPage({
                         <tspan>{mainText}</tspan>
                         {latSuffix && (
                           <tspan
-                            fill={hasLatency ? latColor : 'var(--text-muted)'}
+                            fill={hasLatency ? latTextColor : 'var(--text-muted)'}
                             fontWeight={hasLatency ? 600 : 500}
                           >
                             {latSuffix}
@@ -1964,7 +1973,7 @@ export function TrafficFlowPage({
                     <rect
                       width={graph.cardW}
                       height={graph.cardH}
-                      rx={8}
+                      rx={3}
                       fill="var(--bg-surface)"
                       stroke={
                         isHovered || active
@@ -1973,14 +1982,14 @@ export function TrafficFlowPage({
                       }
                       strokeWidth={isHovered || active ? 1.5 : 1}
                     />
-                    {/* Top subtle role bar */}
+                    {/* 3px Left Status Bar */}
                     <rect
                       x={0}
                       y={0}
-                      width={graph.cardW}
-                      height={3}
-                      rx={1.5}
-                      fill={active ? accentColor : 'var(--border)'}
+                      width={3}
+                      height={graph.cardH}
+                      rx={1}
+                      fill={active ? accentColor : 'var(--border-strong)'}
                     />
 
                     {/* Status dot */}
@@ -2057,7 +2066,7 @@ export function TrafficFlowPage({
                       x={graph.cardW - 14}
                       y={93}
                       textAnchor="end"
-                      fill={placed.uploadBps > 0 ? 'var(--accent)' : 'var(--text-muted)'}
+                      fill={placed.uploadBps > 0 ? 'var(--accent-text)' : 'var(--text-muted)'}
                       fontSize={11.5}
                       fontWeight={600}
                       fontFamily="var(--font-mono)"
@@ -2086,10 +2095,18 @@ export function TrafficFlowPage({
                     <rect
                       width={graph.targetW}
                       height={graph.targetH}
-                      rx={8}
+                      rx={3}
                       fill="var(--bg-surface)"
                       stroke={active ? 'var(--ok)' : 'var(--border)'}
                       strokeWidth={active ? 1.5 : 1}
+                    />
+                    <rect
+                      x={0}
+                      y={0}
+                      width={3}
+                      height={graph.targetH}
+                      rx={1}
+                      fill={active ? 'var(--ok)' : 'var(--border)'}
                     />
                     <text
                       x={12}
@@ -2164,7 +2181,7 @@ export function TrafficFlowPage({
                 return (
                   <span
                     className="font-mono tabular font-medium"
-                    style={{ color: latencyStatusColor(bd.worst) }}
+                    style={{ color: latencyStatusTextColor(bd.worst) }}
                   >
                     延迟 {parts.join(' + ')}
                     {bd.totalMs !== null
@@ -2176,7 +2193,7 @@ export function TrafficFlowPage({
               <span className="font-mono tabular" style={{ color: 'var(--ok)' }}>
                 ↓ {formatRate(hoveredRuleRate?.download_bps ?? 0)}
               </span>
-              <span className="font-mono tabular" style={{ color: 'var(--accent)' }}>
+              <span className="font-mono tabular" style={{ color: 'var(--accent-text)' }}>
                 ↑ {formatRate(hoveredRuleRate?.upload_bps ?? 0)}
               </span>
               <span className="font-mono tabular text-[var(--text-muted)]">
@@ -2198,7 +2215,7 @@ export function TrafficFlowPage({
               <span className="font-mono tabular" style={{ color: 'var(--ok)' }}>
                 ↓ {formatRate(hoveredNodeRate?.download_bps ?? 0)}
               </span>
-              <span className="font-mono tabular" style={{ color: 'var(--accent)' }}>
+              <span className="font-mono tabular" style={{ color: 'var(--accent-text)' }}>
                 ↑ {formatRate(hoveredNodeRate?.upload_bps ?? 0)}
               </span>
               {hoveredNode.traffic_quota &&
@@ -2206,7 +2223,7 @@ export function TrafficFlowPage({
                   <span
                     className="font-mono tabular"
                     style={{
-                      color: quotaToneColor(hoveredNode.traffic_quota.usage_pct),
+                      color: quotaTextToneColor(hoveredNode.traffic_quota.usage_pct),
                     }}
                   >
                     额度 {formatBytes(hoveredNode.traffic_quota.used_bytes)} /{' '}
@@ -2302,7 +2319,7 @@ export function TrafficFlowPage({
                       <td
                         className="px-4 py-2.5 text-right font-mono tabular"
                         style={{
-                          color: up > 0 ? 'var(--accent)' : 'var(--text-muted)',
+                          color: up > 0 ? 'var(--accent-text)' : 'var(--text-muted)',
                         }}
                       >
                         ↑ {formatRate(up)}
@@ -2386,7 +2403,7 @@ export function TrafficFlowPage({
                             {bd && bd.totalMs !== null && (
                               <span
                                 className="font-mono tabular font-medium"
-                                style={{ color: latencyStatusColor(bd.worst) }}
+                                style={{ color: latencyStatusTextColor(bd.worst) }}
                               >
                                 · {bd.inferredAny ? '~' : ''}
                                 {formatLatencyMs(bd.totalMs)}
@@ -2405,7 +2422,7 @@ export function TrafficFlowPage({
                         <td
                           className="px-3 py-2.5 text-right font-mono tabular"
                           style={{
-                            color: up > 0 ? 'var(--accent)' : 'var(--text-muted)',
+                            color: up > 0 ? 'var(--accent-text)' : 'var(--text-muted)',
                           }}
                         >
                           ↑ {formatRate(up)}
