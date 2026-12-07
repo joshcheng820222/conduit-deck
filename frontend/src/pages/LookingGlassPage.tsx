@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   CheckSquare,
@@ -60,24 +60,12 @@ export function LookingGlassPage({
   const [roleFilter, setRoleFilter] = useState<'all' | NodeRole>('all');
   const [selectedNodeIds, setSelectedNodeIds] = useState<Set<number>>(new Set());
   const [expandMultiNic, setExpandMultiNic] = useState(true);
-  const [initializedSelection, setInitializedSelection] = useState(false);
 
   const [probing, setProbing] = useState(false);
   const [response, setResponse] = useState<LookingGlassResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const onlineNodes = useMemo(() => nodes.filter((n) => n.online), [nodes]);
-
-  useEffect(() => {
-    if (!initializedSelection && onlineNodes.length > 0) {
-      const preferred = onlineNodes.filter(
-        (n) => n.role === 'exit' || n.role === 'egress' || n.role === 'relay',
-      );
-      const initial = (preferred.length > 0 ? preferred : onlineNodes).map((n) => n.id);
-      setSelectedNodeIds(new Set(initial));
-      setInitializedSelection(true);
-    }
-  }, [onlineNodes, initializedSelection]);
 
   const visibleNodes = useMemo(() => {
     if (roleFilter === 'all') return onlineNodes;

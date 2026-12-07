@@ -107,6 +107,8 @@ export function TopologyCanvas({
     width: 1100,
     height: 500,
   });
+  const [viewportMeasured, setViewportMeasured] = useState(false);
+  const [viewResetNonce, setViewResetNonce] = useState(0);
   const [transform, setTransform] = useState<{ scale: number; x: number; y: number }>({
     scale: 1,
     x: 0,
@@ -114,7 +116,7 @@ export function TopologyCanvas({
   });
   const [reducedMotion, setReducedMotion] = useState(false);
 
-  const hasAutoFittedRef = useRef(false);
+  const hasInitializedViewRef = useRef(false);
   const lastFilterSigRef = useRef(filterSignature);
   const transformRef = useRef(transform);
   transformRef.current = transform;
@@ -154,10 +156,14 @@ export function TopologyCanvas({
     if (!el) return;
     const sync = () => {
       if (el.clientWidth > 0) {
-        setViewportSize({
-          width: el.clientWidth,
-          height: el.clientHeight || 480,
-        });
+        const nextW = el.clientWidth;
+        const nextH = el.clientHeight || 480;
+        setViewportSize((prev) =>
+          prev.width === nextW && prev.height === nextH
+            ? prev
+            : { width: nextW, height: nextH },
+        );
+        setViewportMeasured(true);
       }
     };
     sync();
@@ -197,21 +203,49 @@ export function TopologyCanvas({
     setTransform({ scale: Number(nextScale.toFixed(3)), x, y });
   }, [layout.width, layout.height, layout.isCompact, viewportSize.width, viewportSize.height]);
 
+  const resetToDefaultView = useCallback(() => {
+    const el = viewportRef.current;
+    const vw = el?.clientWidth || viewportSize.width;
+    const vh = el?.clientHeight || viewportSize.height;
+    if (vw <= 0 || vh <= 0 || layout.width <= 0 || layout.height <= 0) return;
+
+    if (layout.isCompact) {
+      setTransform({ scale: 1, x: 0, y: 0 });
+      return;
+    }
+
+    const x = layout.width < vw ? Math.round((vw - layout.width) / 2) : 16;
+    const y = layout.height < vh ? Math.round(Math.max(12, (vh - layout.height) / 2)) : 12;
+    setTransform({ scale: 1, x, y });
+  }, [layout.width, layout.height, layout.isCompact, viewportSize.width, viewportSize.height]);
+
   useEffect(() => {
     if (lastFilterSigRef.current !== filterSignature) {
       lastFilterSigRef.current = filterSignature;
-      hasAutoFittedRef.current = false;
+      hasInitializedViewRef.current = false;
       setHoveredFocus(null);
       setPinnedFocus(null);
     }
   }, [filterSignature]);
 
   useEffect(() => {
-    if (!hasAutoFittedRef.current && viewportSize.width > 0 && layout.nodes.length > 0) {
-      hasAutoFittedRef.current = true;
-      fitToView();
+    if (
+      !hasInitializedViewRef.current &&
+      viewportMeasured &&
+      viewportSize.width > 0 &&
+      layout.nodes.length > 0
+    ) {
+      hasInitializedViewRef.current = true;
+      resetToDefaultView();
     }
-  }, [viewportSize.width, layout.nodes.length, fitToView]);
+  }, [
+    viewportMeasured,
+    viewportSize.width,
+    layout.nodes.length,
+    filterSignature,
+    viewResetNonce,
+    resetToDefaultView,
+  ]);
 
   // Native non-passive wheel zoom centered on pointer cursor
   useEffect(() => {
@@ -252,9 +286,10 @@ export function TopologyCanvas({
   };
 
   const resetCustomPositions = () => {
+    hasInitializedViewRef.current = false;
     setCustomPositions({});
     savePositions({});
-    window.requestAnimationFrame(() => fitToView());
+    setViewResetNonce((n) => n + 1);
   };
 
   const activeFocus: TopoFocus = useMemo(() => {
@@ -404,7 +439,7 @@ export function TopologyCanvas({
 
   const viewportHeight = layout.isCompact
     ? Math.max(360, Math.min(620, layout.height + 24))
-    : Math.max(400, Math.min(620, Math.max(layout.height + 36, 440)));
+    : Math.max(460, Math.min(760, Math.max(layout.height + 40, 480)));
 
   return (
     <div className="space-y-4">
@@ -532,9 +567,14 @@ export function TopologyCanvas({
                 >
                   <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
-                <span className="min-w-[44px] text-center tabular text-[var(--text-primary)]">
+                <button
+                  type="button"
+                  onClick={resetToDefaultView}
+                  title="重置为 100% 视图"
+                  className="min-w-[44px] rounded px-1 py-0.5 text-center tabular text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                >
                   {Math.round(transform.scale * 100)}%
-                </span>
+                </button>
                 <button
                   type="button"
                   onClick={() => zoomAroundCenter(1.14)}
