@@ -5,6 +5,7 @@ import type {
   CreateNodePayload,
   CreateRulePayload,
   ForwardRule,
+  LatencyHistoryResponse,
   LiveTrafficResponse,
   LookingGlassRequest,
   LookingGlassResponse,
@@ -97,6 +98,20 @@ export const api = {
   },
   liveTraffic() {
     return request<LiveTrafficResponse>('/traffic/live');
+  },
+  latencyHistory(params?: { window_secs?: number; rule_id?: number; node_id?: number }) {
+    const search = new URLSearchParams();
+    if (params?.window_secs !== undefined) {
+      search.set('window_secs', String(params.window_secs));
+    }
+    if (params?.rule_id !== undefined) {
+      search.set('rule_id', String(params.rule_id));
+    }
+    if (params?.node_id !== undefined) {
+      search.set('node_id', String(params.node_id));
+    }
+    const qs = search.toString();
+    return request<LatencyHistoryResponse>(qs ? `/latency/history?${qs}` : '/latency/history');
   },
   listNodes() {
     return request<NodeView[]>('/nodes');

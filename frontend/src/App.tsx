@@ -631,7 +631,10 @@ export default function App() {
               <TopologyPage
                 nodes={nodes}
                 rules={rules}
+                hopLatencies={overview?.hop_latencies ?? []}
+                live={liveTraffic}
                 onEditRule={openEditRule}
+                onEditNode={openEditNode}
                 onCreateRule={openCreateRule}
               />
             )}
@@ -639,6 +642,7 @@ export default function App() {
               <TrafficFlowPage
                 nodes={nodes}
                 rules={rules}
+                hopLatencies={overview?.hop_latencies ?? []}
                 live={liveTraffic}
                 fullscreen={fullscreenFlow}
                 onToggleFullscreen={() => setFullscreenFlow((prev) => !prev)}

@@ -1,24 +1,109 @@
-import { ArrowRight, GitBranch, Plus } from 'lucide-react';
-import type { ForwardRule, NodeView } from '../api/types';
-import { formatBytes, lbLabel, protocolLabel } from '../utils/format';
-import { Badge, EmptyState } from '../components/ui';
+import { useMemo, useState } from 'react';
+import { GitBranch, List, Network, Plus, RotateCcw } from 'lucide-react';
+import type {
+  ForwardRule,
+  HopLatencyReport,
+  LiveTrafficResponse,
+  NodeView,
+} from '../api/types';
+import { TopologyAuditList } from '../components/topology/TopologyAuditList';
+import { TopologyCanvas } from '../components/topology/TopologyCanvas';
+import { TopologyInspectorDrawer } from '../components/topology/TopologyInspectorDrawer';
+import { buildTopologyModel } from '../components/topology/layout';
+import type { TopoSelection } from '../components/topology/types';
+import { EmptyState } from '../components/ui';
+
+type TopologyViewMode = 'canvas' | 'list';
 
 interface TopologyPageProps {
   nodes: NodeView[];
   rules: ForwardRule[];
+  hopLatencies?: HopLatencyReport[];
+  live?: LiveTrafficResponse | null;
   onEditRule: (rule: ForwardRule) => void;
+  onEditNode?: (node: NodeView) => void;
   onCreateRule: () => void;
 }
 
 export function TopologyPage({
   nodes,
   rules,
+  hopLatencies = [],
+  live = null,
   onEditRule,
+  onEditNode = () => {},
   onCreateRule,
 }: TopologyPageProps) {
-  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-  const ixRules = rules.filter((r) => r.mode === 'ix_chain');
-  const directRules = rules.filter((r) => r.mode === 'direct');
+  const [viewMode, setViewMode] = useState<TopologyViewMode>('canvas');
+  const [entryFilter, setEntryFilter] = useState<number | null>(null);
+  const [egressOrTargetFilter, setEgressOrTargetFilter] = useState<string | null>(null);
+  const [selection, setSelection] = useState<TopoSelection>(null);
+
+  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+
+  const entryChipOptions = useMemo(() => {
+    const ids = Array.from(new Set(rules.map((r) => r.entry_node_id))).sort((a, b) => a - b);
+    return ids.map((id) => ({
+      id,
+      label: nodeMap.get(id)?.name ?? `节点 #${id}`,
+    }));
+  }, [rules, nodeMap]);
+
+  const egressTargetChipOptions = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; kind: 'egress' | 'target' }>();
+    for (const r of rules) {
+      if (r.egress_node_id) {
+        const key = `egress:${r.egress_node_id}`;
+        if (!map.has(key)) {
+          map.set(key, {
+            key,
+            label: `出口 · ${nodeMap.get(r.egress_node_id)?.name ?? `#${r.egress_node_id}`}`,
+            kind: 'egress',
+          });
+        }
+      }
+      for (const t of r.targets) {
+        if (!t.enabled) continue;
+        const key = `target:${t.host}`;
+        if (!map.has(key)) {
+          map.set(key, {
+            key,
+            label: t.host,
+            kind: 'target',
+          });
+        }
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'egress' ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+  }, [rules, nodeMap]);
+
+  const filteredRulesForList = useMemo(() => {
+    return rules.filter((r) => {
+      if (entryFilter !== null && r.entry_node_id !== entryFilter) return false;
+      if (egressOrTargetFilter) {
+        if (egressOrTargetFilter.startsWith('egress:')) {
+          const wantId = Number(egressOrTargetFilter.slice('egress:'.length));
+          if (r.egress_node_id !== wantId) return false;
+        } else if (egressOrTargetFilter.startsWith('target:')) {
+          const wantHost = egressOrTargetFilter.slice('target:'.length);
+          if (!r.targets.some((t) => t.enabled && t.host === wantHost)) return false;
+        }
+      }
+      return true;
+    });
+  }, [rules, entryFilter, egressOrTargetFilter]);
+
+  const model = useMemo(
+    () =>
+      buildTopologyModel(nodes, rules, hopLatencies, live, {
+        entryNodeId: entryFilter,
+        egressOrTargetKey: egressOrTargetFilter,
+      }),
+    [nodes, rules, hopLatencies, live, entryFilter, egressOrTargetFilter],
+  );
 
   if (rules.length === 0) {
     return (
@@ -48,256 +133,258 @@ export function TopologyPage({
     );
   }
 
+  const hasFilters = entryFilter !== null || egressOrTargetFilter !== null;
+  const filterSignature = `${entryFilter ?? 'all'}|${egressOrTargetFilter ?? 'all'}`;
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="space-y-4">
+      {/* Header & Status Strip + Dual View Switcher */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
             链路拓扑
           </h1>
           <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            按转发路径审计前置入站、IX 专线中继地址、每条规则出站源 IP 与落地节点
+            多跳实时延迟拓扑画布、全链路追踪、历史 RTT 走势与规则路径审计
           </p>
         </div>
-        <button type="button" className="rd-btn-primary" onClick={onCreateRule}>
-          <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-          新建规则
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Hop Latency Status Strip */}
+          <div
+            style={{
+              borderColor: 'var(--border)',
+              backgroundColor: 'var(--bg-surface)',
+            }}
+            className="flex flex-wrap items-center gap-2.5 rounded-md border px-3 py-1.5 font-mono text-[11.5px] tabular"
+          >
+            <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--ok)' }} />
+              正常 {model.statusCounts.good}
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--warn)' }} />
+              告警 {model.statusCounts.warn}
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--err)' }} />
+              异常 {model.statusCounts.bad}
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ backgroundColor: 'var(--text-muted)' }}
+              />
+              未知 {model.statusCounts.unknown}
+            </span>
+          </div>
+
+          {/* Dual-View Switcher */}
+          <div
+            style={{
+              backgroundColor: 'var(--bg-muted)',
+              borderColor: 'var(--border)',
+            }}
+            className="inline-flex rounded-md border p-0.5 text-[12px]"
+            role="tablist"
+            aria-label="拓扑视图切换"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'canvas'}
+              onClick={() => setViewMode('canvas')}
+              style={{
+                backgroundColor:
+                  viewMode === 'canvas' ? 'var(--bg-surface-solid)' : 'transparent',
+                color:
+                  viewMode === 'canvas' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              }}
+              className="inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+            >
+              <Network className="h-3.5 w-3.5" strokeWidth={1.75} />
+              拓扑画布
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'list'}
+              onClick={() => setViewMode('list')}
+              style={{
+                backgroundColor:
+                  viewMode === 'list' ? 'var(--bg-surface-solid)' : 'transparent',
+                color:
+                  viewMode === 'list' ? 'var(--text-primary)' : 'var(--text-secondary)',
+              }}
+              className="inline-flex items-center gap-1.5 rounded px-2.5 py-1 font-medium transition-colors cursor-pointer"
+            >
+              <List className="h-3.5 w-3.5" strokeWidth={1.75} />
+              审计列表
+            </button>
+          </div>
+
+          <button type="button" className="rd-btn-primary" onClick={onCreateRule}>
+            <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+            新建规则
+          </button>
+        </div>
       </div>
 
-      {ixRules.length > 0 && (
-        <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-              IX 双跳专线路径 ({ixRules.length})
-            </h2>
-          </div>
+      {/* Filter Chips Strip (Entry & Egress/Target) */}
+      {(entryChipOptions.length > 1 || egressTargetChipOptions.length > 1) && (
+        <div className="rd-surface flex flex-wrap items-center gap-x-4 gap-y-2 px-3.5 py-2.5 text-[12px]">
+          {entryChipOptions.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11.5px] font-medium text-[var(--text-muted)] mr-0.5">
+                入口:
+              </span>
+              <button
+                type="button"
+                onClick={() => setEntryFilter(null)}
+                style={{
+                  backgroundColor:
+                    entryFilter === null ? 'var(--accent-soft)' : 'var(--bg-muted)',
+                  color:
+                    entryFilter === null ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
+                }}
+                className="rounded px-2 py-0.5 font-medium transition-colors cursor-pointer"
+              >
+                全部
+              </button>
+              {entryChipOptions.map((opt) => {
+                const active = entryFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setEntryFilter(active ? null : opt.id)}
+                    style={{
+                      backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-muted)',
+                      color: active ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
+                    }}
+                    className="rounded px-2 py-0.5 font-medium transition-colors cursor-pointer"
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
-          <div className="rd-surface divide-y divide-[var(--border)]">
-            {ixRules.map((rule) => {
-              const entry = nodeMap.get(rule.entry_node_id);
-              const exit = rule.exit_node_id ? nodeMap.get(rule.exit_node_id) : undefined;
-              const egress = rule.egress_node_id
-                ? nodeMap.get(rule.egress_node_id)
-                : undefined;
-              const ixHopIp =
-                exit?.private_ip?.trim() || exit?.public_ip?.trim() || '未填地址';
-              const egressHopIp =
-                egress?.public_ip?.trim() || egress?.private_ip?.trim() || '未填地址';
-              const activeTargets = rule.targets.filter((t) => t.enabled);
+          {egressTargetChipOptions.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11.5px] font-medium text-[var(--text-muted)] mr-0.5">
+                出口 / 落地:
+              </span>
+              <button
+                type="button"
+                onClick={() => setEgressOrTargetFilter(null)}
+                style={{
+                  backgroundColor:
+                    egressOrTargetFilter === null ? 'var(--ok-soft)' : 'var(--bg-muted)',
+                  color:
+                    egressOrTargetFilter === null
+                      ? 'var(--ok-soft-fg)'
+                      : 'var(--text-secondary)',
+                }}
+                className="rounded px-2 py-0.5 font-medium transition-colors cursor-pointer"
+              >
+                全部
+              </button>
+              {egressTargetChipOptions.map((opt) => {
+                const active = egressOrTargetFilter === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setEgressOrTargetFilter(active ? null : opt.key)}
+                    style={{
+                      backgroundColor: active ? 'var(--ok-soft)' : 'var(--bg-muted)',
+                      color: active ? 'var(--ok-soft-fg)' : 'var(--text-secondary)',
+                    }}
+                    className="rounded px-2 py-0.5 font-mono text-[11.5px] font-medium transition-colors cursor-pointer"
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
-              return (
-                <div
-                  key={rule.id}
-                  onClick={() => onEditRule(rule)}
-                  className="flex flex-wrap lg:flex-nowrap items-center gap-3 px-4 py-3.5 hover:bg-[var(--bg-muted)]/60 cursor-pointer transition-colors"
-                >
-                  {/* Rule meta */}
-                  <div className="w-full lg:w-[190px] shrink-0 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{
-                          backgroundColor: rule.enabled
-                            ? 'var(--ok)'
-                            : 'var(--border-strong)',
-                        }}
-                      />
-                      <span className="truncate font-medium text-[var(--text-primary)]">
-                        {rule.name}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-1 pl-4">
-                      <Badge tone="neutral">{protocolLabel(rule.protocol)}</Badge>
-                      {rule.ix_proxy_protocol && <Badge tone="ok">内网 PP v2</Badge>}
-                      {rule.egress_proxy_protocol && <Badge tone="ok">出口 PP v2</Badge>}
-                    </div>
-                  </div>
-
-                  {/* Hop 1: Entry */}
-                  <div className="min-w-[200px] flex-1 rounded border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
-                    <div className="flex items-center justify-between text-[12px]">
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {entry?.name ?? `#${rule.entry_node_id}`}
-                      </span>
-                      <Badge tone={entry?.online ? 'ok' : 'err'}>
-                        {entry?.online ? '在线' : '离线'}
-                      </Badge>
-                    </div>
-                    <div className="mt-1 font-mono text-[12px] text-[var(--text-secondary)]">
-                      监听 {entry?.public_ip || '0.0.0.0'}:{rule.listen_port}
-                    </div>
-                    {rule.entry_outbound_ip && (
-                      <div className="mt-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">
-                        专线出站源 IP: {rule.entry_outbound_ip}
-                      </div>
-                    )}
-                  </div>
-
-                  <ArrowRight
-                    className="hidden lg:block h-4 w-4 shrink-0 text-[var(--text-muted)]"
-                    strokeWidth={1.75}
-                  />
-
-                  {/* Hop 2: IX Exit */}
-                  <div className="min-w-[200px] flex-1 rounded border border-[var(--border)] bg-[var(--accent-soft)]/50 px-3 py-2">
-                    <div className="flex items-center justify-between text-[12px]">
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {exit?.name ?? `#${rule.exit_node_id}`}
-                      </span>
-                      <Badge tone={exit?.online ? 'ok' : 'err'}>
-                        {exit?.online ? '在线' : '离线'}
-                      </Badge>
-                    </div>
-                    <div className="mt-1 font-mono text-[12px] text-[var(--accent-soft-fg)]">
-                      中继 {ixHopIp}:{rule.ix_port}
-                    </div>
-                    <div className="mt-0.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
-                      出站源 IP: {rule.exit_outbound_ip ?? '系统默认路由'}
-                    </div>
-                  </div>
-
-                  {/* Optional Hop 3: Controlled Egress */}
-                  {egress && (
-                    <>
-                      <ArrowRight
-                        className="hidden lg:block h-4 w-4 shrink-0 text-[var(--text-muted)]"
-                        strokeWidth={1.75}
-                      />
-                      <div className="min-w-[200px] flex-1 rounded border border-[var(--border)] bg-[var(--ok-soft)]/50 px-3 py-2">
-                        <div className="flex items-center justify-between text-[12px]">
-                          <span className="font-medium text-[var(--text-primary)]">
-                            {egress.name}
-                          </span>
-                          <Badge tone={egress.online ? 'ok' : 'err'}>
-                            {egress.online ? '在线' : '离线'}
-                          </Badge>
-                        </div>
-                        <div
-                          className="mt-1 font-mono text-[12px]"
-                          style={{ color: 'var(--ok-soft-fg)' }}
-                        >
-                          出口中继 {egressHopIp}:{rule.egress_port}
-                        </div>
-                        <div className="mt-0.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
-                          出站源 IP: {rule.egress_outbound_ip ?? '系统默认路由'}
-                        </div>
-                      </div>
-                    </>
-                  )}
-
-                  {/* Final Targets */}
-                  <ArrowRight
-                    className="hidden lg:block h-4 w-4 shrink-0 text-[var(--text-muted)]"
-                    strokeWidth={1.75}
-                  />
-                  <div className="min-w-[190px] flex-1 rounded border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
-                    <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
-                      <span>{lbLabel(rule.load_balance_strategy)}</span>
-                      <span className="font-mono tabular">
-                        {formatBytes(rule.upload_bytes + rule.download_bytes)}
-                      </span>
-                    </div>
-                    <div className="mt-1 space-y-0.5 font-mono text-[12px] text-[var(--text-primary)]">
-                      {activeTargets.map((t, idx) => (
-                        <div key={idx} className="truncate">
-                          {t.host}:{t.port}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setEntryFilter(null);
+                setEgressOrTargetFilter(null);
+              }}
+              className="ml-auto inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--accent-soft-fg)] hover:underline cursor-pointer"
+            >
+              <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+              重置筛选
+            </button>
+          )}
+        </div>
       )}
 
-      {directRules.length > 0 && (
-        <section className="space-y-3">
-          <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">
-            通用 / 直连路径 ({directRules.length})
-          </h2>
-
-          <div className="rd-surface divide-y divide-[var(--border)]">
-            {directRules.map((rule) => {
-              const entry = nodeMap.get(rule.entry_node_id);
-              const egress = rule.egress_node_id
-                ? nodeMap.get(rule.egress_node_id)
-                : undefined;
-              const activeTargets = rule.targets.filter((t) => t.enabled);
-
-              return (
-                <div
-                  key={rule.id}
-                  onClick={() => onEditRule(rule)}
-                  className="grid grid-cols-1 lg:grid-cols-12 items-center gap-3 px-4 py-3.5 hover:bg-[var(--bg-muted)]/60 cursor-pointer transition-colors"
+      {/* Active View */}
+      {viewMode === 'canvas' ? (
+        model.nodes.length === 0 ? (
+          <div className="rd-surface px-6 py-10 text-center space-y-3">
+            <p className="text-[13.5px] font-medium text-[var(--text-primary)]">
+              当前筛选条件下暂无已启用的拓扑链路
+            </p>
+            <p className="text-[12.5px] text-[var(--text-secondary)]">
+              已暂停的规则不会出现在实时延迟画布中；可清除筛选或切换到「审计列表」查看全部配置。
+            </p>
+            <div className="flex items-center justify-center gap-2">
+              {hasFilters && (
+                <button
+                  type="button"
+                  className="rd-btn-secondary"
+                  onClick={() => {
+                    setEntryFilter(null);
+                    setEgressOrTargetFilter(null);
+                  }}
                 >
-                  <div className="lg:col-span-3 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{
-                          backgroundColor: rule.enabled
-                            ? 'var(--ok)'
-                            : 'var(--border-strong)',
-                        }}
-                      />
-                      <span className="truncate font-medium text-[var(--text-primary)]">
-                        {rule.name}
-                      </span>
-                      <Badge tone="neutral">{protocolLabel(rule.protocol)}</Badge>
-                    </div>
-                  </div>
-
-                  <div className="lg:col-span-4 flex flex-wrap items-center gap-1.5 font-mono text-[12px] text-[var(--text-primary)]">
-                    <span>
-                      {entry?.name ?? `#${rule.entry_node_id}`}:{rule.listen_port}
-                      {rule.entry_outbound_ip && (
-                        <span className="ml-1.5 text-[var(--text-muted)]">
-                          [出:{rule.entry_outbound_ip}]
-                        </span>
-                      )}
-                    </span>
-                    {egress && (
-                      <>
-                        <ArrowRight
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                          strokeWidth={1.75}
-                        />
-                        <span
-                          style={{
-                            backgroundColor: 'var(--ok-soft)',
-                            color: 'var(--ok-soft-fg)',
-                          }}
-                          className="rounded px-2 py-0.5 font-medium"
-                        >
-                          {egress.name}:{rule.egress_port}
-                        </span>
-                      </>
-                    )}
-                  </div>
-
-                  <div className="lg:col-span-5 flex items-center justify-between gap-2 font-mono text-[12px]">
-                    <div className="flex items-center gap-2 text-[var(--text-secondary)]">
-                      <ArrowRight
-                        className="h-3.5 w-3.5 text-[var(--text-muted)]"
-                        strokeWidth={1.75}
-                      />
-                      <span>
-                        {activeTargets.map((t) => `${t.host}:${t.port}`).join(', ')}
-                      </span>
-                    </div>
-                    <span className="text-[var(--text-muted)] tabular">
-                      {formatBytes(rule.upload_bytes + rule.download_bytes)}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
+                  清除筛选
+                </button>
+              )}
+              <button
+                type="button"
+                className="rd-btn-secondary"
+                onClick={() => setViewMode('list')}
+              >
+                切换到审计列表
+              </button>
+            </div>
           </div>
-        </section>
+        ) : (
+          <TopologyCanvas
+            model={model}
+            filterSignature={filterSignature}
+            selection={selection}
+            onSelect={setSelection}
+            onEditRule={onEditRule}
+          />
+        )
+      ) : (
+        <TopologyAuditList
+          nodes={nodes}
+          rules={filteredRulesForList}
+          allRules={rules}
+          hopLatencies={hopLatencies}
+          onEditRule={onEditRule}
+        />
       )}
+
+      <TopologyInspectorDrawer
+        selection={selection}
+        model={model}
+        onSelect={setSelection}
+        onEditRule={onEditRule}
+        onEditNode={onEditNode}
+      />
     </div>
   );
 }

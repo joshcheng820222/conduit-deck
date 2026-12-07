@@ -139,6 +139,36 @@ export interface RuleLatencyReport {
   loss_pct: number;
 }
 
+export interface HopLatencyReport {
+  rule_id: number;
+  node_id: number;
+  target: string;
+  last_ms: number | null;
+  avg_ms: number | null;
+  samples: number;
+  loss_pct: number;
+  updated_at: number;
+}
+
+export interface HopLatencyPoint {
+  ts: number;
+  rtt_ms: number | null;
+  loss_pct: number;
+}
+
+export interface HopLatencyHistorySeries {
+  rule_id: number;
+  node_id: number;
+  target: string;
+  points: HopLatencyPoint[];
+}
+
+export interface LatencyHistoryResponse {
+  generated_at: number;
+  window_secs: number;
+  series: HopLatencyHistorySeries[];
+}
+
 export interface OverviewResponse {
   total_nodes: number;
   online_nodes: number;
@@ -153,6 +183,7 @@ export interface OverviewResponse {
   nodes: NodeView[];
   rules: ForwardRule[];
   rule_latencies?: RuleLatencyReport[];
+  hop_latencies?: HopLatencyReport[];
   current_revision?: number;
 }
 

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type {
   ForwardRule,
+  HopLatencyReport,
   LiveTrafficResponse,
   NodeView,
   RuleLiveRate,
@@ -28,6 +29,16 @@ import {
   trafficCountModeShort,
   trafficCycleLabel,
 } from '../utils/format';
+import {
+  buildHopLatencyIndex,
+  formatHopPillText,
+  formatLatencyMs,
+  formatLatencyNum,
+  latencyStatusColor,
+  resolveHopLatency,
+  worstLatencyStatus,
+  type ResolvedHopLatency,
+} from '../utils/latency';
 import { TrafficQuotaRing } from '../components/TrafficQuotaRing';
 import { Badge, EmptyState } from '../components/ui';
 
@@ -36,6 +47,7 @@ type FlowFilter = 'all' | 'active' | 'ix';
 interface TrafficFlowPageProps {
   nodes: NodeView[];
   rules: ForwardRule[];
+  hopLatencies?: HopLatencyReport[];
   live: LiveTrafficResponse | null;
   fullscreen: boolean;
   onToggleFullscreen: () => void;
@@ -85,7 +97,16 @@ interface PathSegment {
   d: string;
   portLabel: string;
   rate: RuleLiveRate;
+  latency: ResolvedHopLatency;
   tone: 'accent' | 'ok';
+}
+
+function estimateMonoPillWidth(text: string): number {
+  let width = 0;
+  for (let i = 0; i < text.length; i++) {
+    width += text.charCodeAt(i) > 255 ? 11.2 : 6.7;
+  }
+  return Math.max(92, Math.min(244, Math.ceil(width + 20)));
 }
 
 function cubicMidpoint(
@@ -700,6 +721,7 @@ function NodeQuotaDialsSection({
 export function TrafficFlowPage({
   nodes,
   rules,
+  hopLatencies = [],
   live,
   fullscreen,
   onToggleFullscreen,
@@ -723,6 +745,10 @@ export function TrafficFlowPage({
   }, []);
 
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const hopIndex = useMemo(
+    () => buildHopLatencyIndex(hopLatencies),
+    [hopLatencies],
+  );
 
   const ruleRateMap = useMemo(() => {
     const map = new Map<number, RuleLiveRate>();
@@ -1071,6 +1097,7 @@ export function TrafficFlowPage({
       y2: number;
       portLabel: string;
       rate: RuleLiveRate;
+      latency: ResolvedHopLatency;
       tone: 'accent' | 'ok';
       clearYBelow?: number;
     }
@@ -1104,6 +1131,14 @@ export function TrafficFlowPage({
           y2: exitPlaced.y + cardH / 2,
           portLabel: `:${rule.listen_port} → :${rule.ix_port ?? '—'}`,
           rate,
+          latency: resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule,
+            fromNodeId: entryPlaced.node.id,
+            toNodeId: exitPlaced.node.id,
+          }),
           tone: 'accent',
         });
 
@@ -1120,6 +1155,14 @@ export function TrafficFlowPage({
             y2: egressPlaced.y + cardH / 2,
             portLabel: `:${rule.ix_port ?? '—'} → :${rule.egress_port ?? '—'}`,
             rate,
+            latency: resolveHopLatency({
+              hopLatencies,
+              hopIndex,
+              rules,
+              rule,
+              fromNodeId: exitPlaced.node.id,
+              toNodeId: egressPlaced.node.id,
+            }),
             tone: 'ok',
           });
 
@@ -1143,6 +1186,14 @@ export function TrafficFlowPage({
               y2: targetPlaced.y + targetH / 2,
               portLabel: `:${t.port}`,
               rate,
+              latency: resolveHopLatency({
+                hopLatencies,
+                hopIndex,
+                rules,
+                rule,
+                fromNodeId: egressPlaced.node.id,
+                target: `${t.host}:${t.port}`,
+              }),
               tone: 'ok',
             });
           }
@@ -1167,6 +1218,14 @@ export function TrafficFlowPage({
               y2: targetPlaced.y + targetH / 2,
               portLabel: `:${t.port}`,
               rate,
+              latency: resolveHopLatency({
+                hopLatencies,
+                hopIndex,
+                rules,
+                rule,
+                fromNodeId: exitPlaced.node.id,
+                target: `${t.host}:${t.port}`,
+              }),
               tone: 'ok',
               clearYBelow:
                 hasEgress &&
@@ -1189,6 +1248,14 @@ export function TrafficFlowPage({
           y2: egressPlaced.y + cardH / 2,
           portLabel: `:${rule.listen_port} → :${rule.egress_port ?? '—'}`,
           rate,
+          latency: resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule,
+            fromNodeId: entryPlaced.node.id,
+            toNodeId: egressPlaced.node.id,
+          }),
           tone: 'accent',
           clearYBelow:
             hasMiddle &&
@@ -1217,6 +1284,14 @@ export function TrafficFlowPage({
             y2: targetPlaced.y + targetH / 2,
             portLabel: `:${t.port}`,
             rate,
+            latency: resolveHopLatency({
+              hopLatencies,
+              hopIndex,
+              rules,
+              rule,
+              fromNodeId: egressPlaced.node.id,
+              target: `${t.host}:${t.port}`,
+            }),
             tone: 'ok',
           });
         }
@@ -1241,6 +1316,14 @@ export function TrafficFlowPage({
             y2: targetPlaced.y + targetH / 2,
             portLabel: `:${rule.listen_port}`,
             rate,
+            latency: resolveHopLatency({
+              hopLatencies,
+              hopIndex,
+              rules,
+              rule,
+              fromNodeId: entryPlaced.node.id,
+              target: `${t.host}:${t.port}`,
+            }),
             tone: 'accent',
             clearYBelow:
               hasIntermediate && entryPlaced.y < intermediateBottomY + 10
@@ -1282,6 +1365,7 @@ export function TrafficFlowPage({
         d: curve.d,
         portLabel: e.portLabel,
         rate: e.rate,
+        latency: e.latency,
         tone: e.tone,
       };
     });
@@ -1314,7 +1398,117 @@ export function TrafficFlowPage({
       targets: Array.from(placedTargets.values()),
       segments,
     };
-  }, [filter, onlineNodes, filteredRules, nodeRateMap, ruleRateMap, canvasWidth]);
+  }, [
+    filter,
+    onlineNodes,
+    filteredRules,
+    rules,
+    hopLatencies,
+    hopIndex,
+    nodeRateMap,
+    ruleRateMap,
+    canvasWidth,
+  ]);
+
+  const ruleHopBreakdown = useMemo(() => {
+    const map = new Map<
+      number,
+      { hops: ResolvedHopLatency[]; totalMs: number | null; worst: ReturnType<typeof worstLatencyStatus>; inferredAny: boolean }
+    >();
+    for (const r of onlineRules) {
+      const firstTarget = r.targets.find((t) => t.enabled);
+      const targetStr = firstTarget ? `${firstTarget.host}:${firstTarget.port}` : undefined;
+      const hops: ResolvedHopLatency[] = [];
+      if (r.mode === 'ix_chain' && r.exit_node_id) {
+        hops.push(
+          resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule: r,
+            fromNodeId: r.entry_node_id,
+            toNodeId: r.exit_node_id,
+          }),
+        );
+        if (r.egress_node_id) {
+          hops.push(
+            resolveHopLatency({
+              hopLatencies,
+              hopIndex,
+              rules,
+              rule: r,
+              fromNodeId: r.exit_node_id,
+              toNodeId: r.egress_node_id,
+            }),
+          );
+          hops.push(
+            resolveHopLatency({
+              hopLatencies,
+              hopIndex,
+              rules,
+              rule: r,
+              fromNodeId: r.egress_node_id,
+              target: targetStr,
+            }),
+          );
+        } else {
+          hops.push(
+            resolveHopLatency({
+              hopLatencies,
+              hopIndex,
+              rules,
+              rule: r,
+              fromNodeId: r.exit_node_id,
+              target: targetStr,
+            }),
+          );
+        }
+      } else if (r.egress_node_id) {
+        hops.push(
+          resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule: r,
+            fromNodeId: r.entry_node_id,
+            toNodeId: r.egress_node_id,
+          }),
+        );
+        hops.push(
+          resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule: r,
+            fromNodeId: r.egress_node_id,
+            target: targetStr,
+          }),
+        );
+      } else {
+        hops.push(
+          resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule: r,
+            fromNodeId: r.entry_node_id,
+            target: targetStr,
+          }),
+        );
+      }
+      const allKnown = hops.length > 0 && hops.every((h) => h.displayMs !== null && h.status !== 'unknown');
+      const totalMs = allKnown
+        ? Number(hops.reduce((s, h) => s + (h.displayMs ?? 0), 0).toFixed(1))
+        : null;
+      map.set(r.id, {
+        hops,
+        totalMs,
+        worst: worstLatencyStatus(hops.map((h) => h.status)),
+        inferredAny: hops.some((h) => h.inferred),
+      });
+    }
+    return map;
+  }, [onlineRules, rules, hopLatencies, hopIndex]);
 
   const hoveredRule = hoveredRuleId ? rules.find((r) => r.id === hoveredRuleId) : undefined;
   const hoveredRuleRate = hoveredRule ? ruleRateMap.get(hoveredRule.id) : undefined;
@@ -1629,10 +1823,17 @@ export function TrafficFlowPage({
                       ? 2
                       : 1;
 
-                const pillText = active
+                const mainText = active
                   ? `↓${formatRate(seg.rate.download_bps)} ↑${formatRate(seg.rate.upload_bps)}`
-                  : `${seg.portLabel} · 静默`;
-                const pillWidth = Math.max(92, Math.min(182, pillText.length * 6.8 + 18));
+                  : seg.portLabel;
+                const hasLatency = seg.latency.status !== 'unknown';
+                const latSuffix = hasLatency
+                  ? ` · ${formatHopPillText(seg.latency)}`
+                  : active
+                    ? ''
+                    : ' · 静默';
+                const pillWidth = estimateMonoPillWidth(`${mainText}${latSuffix}`);
+                const latColor = latencyStatusColor(seg.latency.status);
 
                 return (
                   <g
@@ -1695,7 +1896,7 @@ export function TrafficFlowPage({
                         </circle>
                       ))}
 
-                    {/* Midpoint live rate badge */}
+                    {/* Midpoint live rate + hop latency badge */}
                     <g transform={`translate(${seg.midX}, ${seg.midY})`}>
                       <rect
                         x={-pillWidth / 2}
@@ -1703,9 +1904,13 @@ export function TrafficFlowPage({
                         width={pillWidth}
                         height={22}
                         rx={11}
-                        fill="var(--bg-surface)"
+                        fill="var(--bg-surface-solid)"
                         stroke={
-                          active || highlighted ? strokeColor : 'var(--border)'
+                          active || highlighted
+                            ? strokeColor
+                            : hasLatency && seg.latency.status !== 'good'
+                              ? latColor
+                              : 'var(--border)'
                         }
                         strokeWidth={1}
                       />
@@ -1718,7 +1923,15 @@ export function TrafficFlowPage({
                         fontWeight={active ? 600 : 500}
                         fontFamily="var(--font-mono)"
                       >
-                        {pillText}
+                        <tspan>{mainText}</tspan>
+                        {latSuffix && (
+                          <tspan
+                            fill={hasLatency ? latColor : 'var(--text-muted)'}
+                            fontWeight={hasLatency ? 600 : 500}
+                          >
+                            {latSuffix}
+                          </tspan>
+                        )}
                       </text>
                     </g>
                   </g>
@@ -1936,6 +2149,30 @@ export function TrafficFlowPage({
                   ? ` · 出口出站 ${hoveredRule.egress_outbound_ip ?? '默认'}`
                   : ''}
               </span>
+              {(() => {
+                const bd = ruleHopBreakdown.get(hoveredRule.id);
+                if (!bd || bd.hops.every((h) => h.status === 'unknown')) return null;
+                const parts = bd.hops.map((h) =>
+                  h.displayMs !== null
+                    ? `${h.inferred ? '~' : ''}${formatLatencyNum(h.displayMs)}${
+                        h.lossPct >= 1 ? `(${h.lossPct.toFixed(0)}%)` : ''
+                      }`
+                    : h.status === 'bad'
+                      ? '超时'
+                      : '?',
+                );
+                return (
+                  <span
+                    className="font-mono tabular font-medium"
+                    style={{ color: latencyStatusColor(bd.worst) }}
+                  >
+                    延迟 {parts.join(' + ')}
+                    {bd.totalMs !== null
+                      ? ` = ${bd.inferredAny ? '~' : ''}${formatLatencyMs(bd.totalMs)}`
+                      : ' ms'}
+                  </span>
+                );
+              })()}
               <span className="font-mono tabular" style={{ color: 'var(--ok)' }}>
                 ↓ {formatRate(hoveredRuleRate?.download_bps ?? 0)}
               </span>
@@ -2130,6 +2367,7 @@ export function TrafficFlowPage({
                       routeParts.length > 1
                         ? routeParts.join(' → ')
                         : `${routeParts[0]} 直连`;
+                    const bd = ruleHopBreakdown.get(r.id);
 
                     return (
                       <tr
@@ -2141,8 +2379,19 @@ export function TrafficFlowPage({
                           <div className="font-medium text-[var(--text-primary)]">
                             {r.name}
                           </div>
-                          <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                            {routeText} · :{r.listen_port}
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
+                            <span>
+                              {routeText} · :{r.listen_port}
+                            </span>
+                            {bd && bd.totalMs !== null && (
+                              <span
+                                className="font-mono tabular font-medium"
+                                style={{ color: latencyStatusColor(bd.worst) }}
+                              >
+                                · {bd.inferredAny ? '~' : ''}
+                                {formatLatencyMs(bd.totalMs)}
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td

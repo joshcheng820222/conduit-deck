@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use chrono::Utc;
 use conduit_deck_shared::protocol::{
+    HopLatencyHistorySeries, HopLatencyPoint, HopLatencyReport, LatencyHistoryResponse,
     LiveTrafficResponse, NodeLiveRate, NodeSecurityHealth, RuleLatencyReport, RuleLiveRate,
     TrafficDelta, TrafficHistoryPoint,
 };
@@ -12,6 +13,11 @@ const BUCKET_SECS: u64 = 5;
 const HISTORY_BUCKETS: usize = 120; // 10 minutes at 5s resolution
 const STALE_CUTOFF_SECS: i64 = 15;
 const LATENCY_STALE_SECS: i64 = 60;
+const HOP_HISTORY_INTERVAL_SECS: i64 = 10;
+const HOP_HISTORY_MAX_POINTS: usize = 720; // ~2 hours at 10s intervals
+const HOP_HISTORY_RETENTION_SECS: i64 = 7_200;
+const HOP_HISTORY_MIN_WINDOW_SECS: u64 = 60;
+const HOP_HISTORY_MAX_WINDOW_SECS: u64 = 7_200;
 
 #[derive(Debug, Clone, Copy)]
 struct RateEntry {
@@ -33,6 +39,19 @@ struct LatencyEntry {
 }
 
 #[derive(Debug, Clone)]
+struct HopLatencyEntry {
+    report: RuleLatencyReport,
+    updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HopLatencyHistoryState {
+    target: String,
+    last_recorded_at: Option<i64>,
+    points: VecDeque<HopLatencyPoint>,
+}
+
+#[derive(Debug, Clone)]
 struct SecurityHealthEntry {
     health: NodeSecurityHealth,
     updated_at: i64,
@@ -45,6 +64,8 @@ struct TelemetryInner {
     rule_entry_node: HashMap<i64, i64>,
     rule_rates: HashMap<i64, RateEntry>,
     rule_latencies: HashMap<i64, LatencyEntry>,
+    hop_latencies: HashMap<(i64, i64), HopLatencyEntry>,
+    hop_latency_history: HashMap<(i64, i64), HopLatencyHistoryState>,
     node_security_health: HashMap<i64, SecurityHealthEntry>,
     buckets: BTreeMap<i64, BucketBytes>,
 }
@@ -265,6 +286,167 @@ impl TrafficTelemetry {
             .collect();
         out.sort_by_key(|r| r.rule_id);
         out
+    }
+
+    pub async fn record_hop_latencies(
+        &self,
+        node_id: i64,
+        reports: &[RuleLatencyReport],
+        participating_rule_ids: &HashSet<i64>,
+    ) {
+        self.record_hop_latencies_at(
+            Utc::now().timestamp(),
+            node_id,
+            reports,
+            participating_rule_ids,
+        )
+        .await;
+    }
+
+    pub(crate) async fn record_hop_latencies_at(
+        &self,
+        now_ts: i64,
+        node_id: i64,
+        reports: &[RuleLatencyReport],
+        participating_rule_ids: &HashSet<i64>,
+    ) {
+        let mut inner = self.inner.lock().await;
+        let min_keep_ts = now_ts - HOP_HISTORY_RETENTION_SECS;
+
+        for report in reports {
+            if !participating_rule_ids.contains(&report.rule_id) {
+                continue;
+            }
+            let key = (report.rule_id, node_id);
+            inner.hop_latencies.insert(
+                key,
+                HopLatencyEntry {
+                    report: report.clone(),
+                    updated_at: now_ts,
+                },
+            );
+
+            let hist = inner.hop_latency_history.entry(key).or_default();
+            if !hist.target.is_empty() && hist.target != report.target {
+                hist.points.clear();
+                hist.last_recorded_at = None;
+            }
+            hist.target = report.target.clone();
+            let should_record = hist
+                .last_recorded_at
+                .is_none_or(|prev| now_ts - prev >= HOP_HISTORY_INTERVAL_SECS);
+            if should_record {
+                hist.points.push_back(HopLatencyPoint {
+                    ts: now_ts,
+                    rtt_ms: report.last_ms,
+                    loss_pct: report.loss_pct,
+                });
+                hist.last_recorded_at = Some(now_ts);
+            }
+            while hist.points.len() > HOP_HISTORY_MAX_POINTS
+                || hist.points.front().is_some_and(|p| p.ts < min_keep_ts)
+            {
+                hist.points.pop_front();
+            }
+        }
+
+        inner.hop_latency_history.retain(|_, state| {
+            while state.points.front().is_some_and(|p| p.ts < min_keep_ts) {
+                state.points.pop_front();
+            }
+            !state.points.is_empty()
+        });
+    }
+
+    pub async fn snapshot_hop_latencies(&self) -> Vec<HopLatencyReport> {
+        self.snapshot_hop_latencies_at(Utc::now().timestamp()).await
+    }
+
+    pub(crate) async fn snapshot_hop_latencies_at(&self, now_ts: i64) -> Vec<HopLatencyReport> {
+        let mut inner = self.inner.lock().await;
+        inner
+            .hop_latencies
+            .retain(|_, entry| now_ts - entry.updated_at <= LATENCY_STALE_SECS);
+        let mut out: Vec<HopLatencyReport> = inner
+            .hop_latencies
+            .iter()
+            .map(|(&(_, node_id), entry)| HopLatencyReport {
+                rule_id: entry.report.rule_id,
+                node_id,
+                target: entry.report.target.clone(),
+                last_ms: entry.report.last_ms,
+                avg_ms: entry.report.avg_ms,
+                samples: entry.report.samples,
+                loss_pct: entry.report.loss_pct,
+                updated_at: entry.updated_at,
+            })
+            .collect();
+        out.sort_by_key(|r| (r.rule_id, r.node_id));
+        out
+    }
+
+    pub async fn snapshot_latency_history(
+        &self,
+        window_secs: u64,
+        rule_id: Option<i64>,
+        node_id: Option<i64>,
+    ) -> LatencyHistoryResponse {
+        self.snapshot_latency_history_at(Utc::now().timestamp(), window_secs, rule_id, node_id)
+            .await
+    }
+
+    pub(crate) async fn snapshot_latency_history_at(
+        &self,
+        now_ts: i64,
+        window_secs: u64,
+        rule_id: Option<i64>,
+        node_id: Option<i64>,
+    ) -> LatencyHistoryResponse {
+        let clamped_window =
+            window_secs.clamp(HOP_HISTORY_MIN_WINDOW_SECS, HOP_HISTORY_MAX_WINDOW_SECS);
+        let min_keep_ts = now_ts - HOP_HISTORY_RETENTION_SECS;
+        let window_start = now_ts - clamped_window as i64;
+
+        let mut inner = self.inner.lock().await;
+        inner.hop_latency_history.retain(|_, state| {
+            while state.points.front().is_some_and(|p| p.ts < min_keep_ts) {
+                state.points.pop_front();
+            }
+            !state.points.is_empty()
+        });
+
+        let mut series: Vec<HopLatencyHistorySeries> = inner
+            .hop_latency_history
+            .iter()
+            .filter(|(&(rid, nid), _)| {
+                rule_id.is_none_or(|want| rid == want) && node_id.is_none_or(|want| nid == want)
+            })
+            .filter_map(|(&(rid, nid), state)| {
+                let points: Vec<HopLatencyPoint> = state
+                    .points
+                    .iter()
+                    .filter(|p| p.ts >= window_start && p.ts <= now_ts)
+                    .cloned()
+                    .collect();
+                if points.is_empty() {
+                    None
+                } else {
+                    Some(HopLatencyHistorySeries {
+                        rule_id: rid,
+                        node_id: nid,
+                        target: state.target.clone(),
+                        points,
+                    })
+                }
+            })
+            .collect();
+        series.sort_by_key(|s| (s.rule_id, s.node_id));
+
+        LatencyHistoryResponse {
+            generated_at: now_ts,
+            window_secs: clamped_window,
+            series,
+        }
     }
 
     pub async fn record_node_security_health(&self, node_id: i64, health: NodeSecurityHealth) {
@@ -488,5 +670,240 @@ mod tests {
 
         let expired = telemetry.snapshot_node_security_health_at(6_061).await;
         assert!(expired.is_empty());
+    }
+
+    fn hop_report(
+        rule_id: i64,
+        target: &str,
+        last_ms: Option<f32>,
+        avg_ms: Option<f32>,
+        samples: u16,
+        loss_pct: f32,
+    ) -> RuleLatencyReport {
+        RuleLatencyReport {
+            rule_id,
+            target: target.to_string(),
+            last_ms,
+            avg_ms,
+            samples,
+            loss_pct,
+        }
+    }
+
+    #[tokio::test]
+    async fn preserves_multi_hop_latencies_per_rule_and_node_and_expires_stale() {
+        let telemetry = TrafficTelemetry::new();
+        let participating: HashSet<i64> = [10].into_iter().collect();
+
+        // Entry node (node 1) -> IX exit
+        telemetry
+            .record_hop_latencies_at(
+                10_000,
+                1,
+                &[
+                    hop_report(10, "10.0.1.1:30001", Some(11.2), Some(12.0), 10, 0.0),
+                    hop_report(99, "1.2.3.4:443", Some(99.0), Some(99.0), 10, 0.0),
+                ],
+                &participating,
+            )
+            .await;
+
+        // IX exit node (node 2) -> Egress node
+        telemetry
+            .record_hop_latencies_at(
+                10_002,
+                2,
+                &[hop_report(10, "2.2.2.2:40001", Some(28.5), Some(29.8), 10, 0.0)],
+                &participating,
+            )
+            .await;
+
+        // Egress node (node 3) -> Landing target
+        telemetry
+            .record_hop_latencies_at(
+                10_004,
+                3,
+                &[hop_report(10, "8.8.8.8:443", Some(4.1), Some(4.5), 10, 0.0)],
+                &participating,
+            )
+            .await;
+
+        let active = telemetry.snapshot_hop_latencies_at(10_060).await;
+        assert_eq!(active.len(), 3);
+        assert_eq!(
+            active.iter().map(|h| (h.rule_id, h.node_id, h.target.as_str())).collect::<Vec<_>>(),
+            vec![
+                (10, 1, "10.0.1.1:30001"),
+                (10, 2, "2.2.2.2:40001"),
+                (10, 3, "8.8.8.8:443"),
+            ]
+        );
+        assert_eq!(active[0].updated_at, 10_000);
+        assert_eq!(active[1].updated_at, 10_002);
+        assert_eq!(active[2].updated_at, 10_004);
+
+        // At 10_061, node 1 is > 60s old and expires while nodes 2 and 3 remain
+        let partial = telemetry.snapshot_hop_latencies_at(10_061).await;
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial.iter().map(|h| h.node_id).collect::<Vec<_>>(), vec![2, 3]);
+
+        let all_expired = telemetry.snapshot_hop_latencies_at(10_065).await;
+        assert!(all_expired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn throttles_hop_history_clears_on_target_change_caps_720_and_prunes_stale() {
+        let telemetry = TrafficTelemetry::new();
+        let participating: HashSet<i64> = [5].into_iter().collect();
+
+        // t=1000 records history point; t=1005 (5s later) updates latest hop_latencies without adding duplicate history point;
+        // t=1010 (10s after t=1000) records next history point.
+        telemetry
+            .record_hop_latencies_at(
+                1_000,
+                1,
+                &[hop_report(5, "10.0.0.2:443", Some(10.0), Some(10.0), 1, 0.0)],
+                &participating,
+            )
+            .await;
+        telemetry
+            .record_hop_latencies_at(
+                1_005,
+                1,
+                &[hop_report(5, "10.0.0.2:443", Some(15.0), Some(12.5), 2, 0.0)],
+                &participating,
+            )
+            .await;
+        telemetry
+            .record_hop_latencies_at(
+                1_010,
+                1,
+                &[hop_report(5, "10.0.0.2:443", Some(12.0), Some(12.3), 3, 0.0)],
+                &participating,
+            )
+            .await;
+
+        let latest = telemetry.snapshot_hop_latencies_at(1_010).await;
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest[0].last_ms, Some(12.0));
+
+        let hist_initial = telemetry
+            .snapshot_latency_history_at(1_010, 600, Some(5), Some(1))
+            .await;
+        assert_eq!(hist_initial.series.len(), 1);
+        assert_eq!(hist_initial.series[0].points.len(), 2);
+        assert_eq!(hist_initial.series[0].points[0].ts, 1_000);
+        assert_eq!(hist_initial.series[0].points[1].ts, 1_010);
+
+        // Target change resets old target's points immediately even within 10s
+        telemetry
+            .record_hop_latencies_at(
+                1_015,
+                1,
+                &[hop_report(5, "10.0.0.9:8443", Some(22.0), Some(22.0), 1, 0.0)],
+                &participating,
+            )
+            .await;
+        let after_target_change = telemetry
+            .snapshot_latency_history_at(1_015, 600, Some(5), Some(1))
+            .await;
+        assert_eq!(after_target_change.series.len(), 1);
+        assert_eq!(after_target_change.series[0].target, "10.0.0.9:8443");
+        assert_eq!(after_target_change.series[0].points.len(), 1);
+        assert_eq!(after_target_change.series[0].points[0].ts, 1_015);
+
+        // Record a separate series on node 2 that will become stale (>7200s) later
+        telemetry
+            .record_hop_latencies_at(
+                1_015,
+                2,
+                &[hop_report(5, "8.8.8.8:443", Some(5.0), Some(5.0), 1, 0.0)],
+                &participating,
+            )
+            .await;
+
+        // 730 samples at 10s intervals (total span 7300s > 7200s retention) on node 1
+        // Caps at <= 720 points AND drops points > 7200s old, plus prunes node 2 stale series
+        for i in 1..=730i64 {
+            let ts = 1_015 + i * 10;
+            telemetry
+                .record_hop_latencies_at(
+                    ts,
+                    1,
+                    &[hop_report(
+                        5,
+                        "10.0.0.9:8443",
+                        Some(20.0 + (i % 5) as f32),
+                        Some(21.0),
+                        60,
+                        0.0,
+                    )],
+                    &participating,
+                )
+                .await;
+        }
+        let end_ts = 1_015 + 730 * 10;
+        let full_hist = telemetry
+            .snapshot_latency_history_at(end_ts, 9_999, None, None)
+            .await;
+        assert_eq!(full_hist.window_secs, 7_200);
+        assert_eq!(full_hist.series.len(), 1, "stale node 2 series must be pruned");
+        assert_eq!(full_hist.series[0].node_id, 1);
+        assert!(full_hist.series[0].points.len() <= 720);
+        assert!(
+            full_hist.series[0]
+                .points
+                .iter()
+                .all(|p| p.ts >= end_ts - 7_200)
+        );
+    }
+
+    #[tokio::test]
+    async fn latency_history_clamps_window_and_filters_by_rule_and_node() {
+        let telemetry = TrafficTelemetry::new();
+        let rules: HashSet<i64> = [1, 2].into_iter().collect();
+
+        for ts in [10_000i64, 10_500, 11_000, 11_950] {
+            telemetry
+                .record_hop_latencies_at(
+                    ts,
+                    1,
+                    &[
+                        hop_report(1, "10.0.0.2:1001", Some(10.0), Some(10.0), 10, 0.0),
+                        hop_report(2, "10.0.0.3:1002", Some(30.0), Some(30.0), 10, 0.0),
+                    ],
+                    &rules,
+                )
+                .await;
+            telemetry
+                .record_hop_latencies_at(
+                    ts,
+                    2,
+                    &[hop_report(1, "1.1.1.1:443", Some(5.0), Some(5.0), 10, 0.0)],
+                    &rules,
+                )
+                .await;
+        }
+
+        // window_secs < 60 clamps to 60 -> only ts=11_950 falls in [11_940, 12_000]
+        let clamped_min = telemetry
+            .snapshot_latency_history_at(12_000, 10, None, None)
+            .await;
+        assert_eq!(clamped_min.window_secs, 60);
+        assert_eq!(clamped_min.series.len(), 3);
+        assert!(clamped_min.series.iter().all(|s| s.points.len() == 1 && s.points[0].ts == 11_950));
+
+        // Filter by rule_id=1 and node_id=2 across 1800s window [10_200, 12_000]
+        let filtered = telemetry
+            .snapshot_latency_history_at(12_000, 1_800, Some(1), Some(2))
+            .await;
+        assert_eq!(filtered.window_secs, 1_800);
+        assert_eq!(filtered.series.len(), 1);
+        assert_eq!(filtered.series[0].rule_id, 1);
+        assert_eq!(filtered.series[0].node_id, 2);
+        assert_eq!(
+            filtered.series[0].points.iter().map(|p| p.ts).collect::<Vec<_>>(),
+            vec![10_500, 11_000, 11_950]
+        );
     }
 }
