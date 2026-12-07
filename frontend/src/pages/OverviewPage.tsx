@@ -7,12 +7,12 @@ import type {
 } from '../api/types';
 import {
   formatBytes,
-  formatRate,
   formatUptime,
   protocolLabel,
   roleBadgeTone,
   roleLabel,
 } from '../utils/format';
+import { GlobalTrafficMapCard } from '../components/overview/GlobalTrafficMapCard';
 import { Badge, EmptyState, TableSkeleton } from '../components/ui';
 
 interface OverviewPageProps {
@@ -22,7 +22,7 @@ interface OverviewPageProps {
   onRefresh: () => void;
   onCreateRule: () => void;
   onCreateNode: () => void;
-  onNavigate: (tab: 'overview' | 'rules' | 'nodes' | 'topology') => void;
+  onNavigate: (tab: 'overview' | 'rules' | 'nodes' | 'topology' | 'flow') => void;
 }
 
 export function OverviewPage({
@@ -38,14 +38,8 @@ export function OverviewPage({
   const rules: ForwardRule[] = data?.rules ?? [];
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const offlineNodes = nodes.filter((n) => !n.online).length;
-
-  const totalLiveBps = (live?.total_upload_bps ?? 0) + (live?.total_download_bps ?? 0);
-  const recentHistory = (live?.history ?? []).slice(-16);
-  const barTotals =
-    recentHistory.length > 0
-      ? recentHistory.map((pt) => pt.upload_bps + pt.download_bps)
-      : new Array<number>(16).fill(0);
-  const maxBar = Math.max(1, ...barTotals);
+  const totalCumulativeBytes =
+    (data?.total_upload_bytes ?? 0) + (data?.total_download_bytes ?? 0);
 
   const isRuleNodeOffline = (r: {
     enabled: boolean;
@@ -89,61 +83,37 @@ export function OverviewPage({
         </div>
       </div>
 
-      {/* Asymmetric Precision Telemetry Strip */}
-      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
-        <div className="rd-surface flex items-center justify-between gap-4 p-4 lg:col-span-6">
-          <div className="min-w-0">
-            <div className="text-[12px] font-medium text-[var(--text-secondary)]">
-              实时总转发速率
-            </div>
-            <div className="mt-1.5 flex items-baseline gap-2.5 font-mono tabular">
-              <span className="text-[28px] leading-none font-semibold text-[var(--text-primary)]">
-                {formatRate(totalLiveBps)}
-              </span>
-              <span className="text-[12px] text-[var(--text-muted)]">
-                ↑{formatRate(live?.total_upload_bps ?? 0)} · ↓
-                {formatRate(live?.total_download_bps ?? 0)}
-              </span>
-            </div>
-            <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-[var(--text-muted)] tabular">
-              <span>
-                累计 ↑{formatBytes(data?.total_upload_bytes ?? 0)} / ↓
-                {formatBytes(data?.total_download_bytes ?? 0)}
-              </span>
-              {offlineNodes > 0 && (
-                <span style={{ color: 'var(--err)' }} className="font-medium">
-                  · {offlineNodes} 台节点离线
-                </span>
-              )}
-            </div>
-          </div>
+      <GlobalTrafficMapCard
+        nodes={nodes}
+        rules={rules}
+        live={live ?? null}
+        hopLatencies={data?.hop_latencies ?? []}
+        onNavigate={onNavigate}
+      />
 
-          <div
-            aria-hidden="true"
-            className="hidden sm:flex h-14 items-end gap-[3px] pr-1 pt-2"
-          >
-            {barTotals.map((val, idx) => {
-              const pct = val <= 0 ? 12 : Math.max(16, Math.round((val / maxBar) * 100));
-              const isLatest = idx === barTotals.length - 1 && val > 0;
-              return (
-                <span
-                  key={idx}
-                  style={{
-                    height: `${pct}%`,
-                    backgroundColor: isLatest
-                      ? 'var(--accent)'
-                      : val > 0
-                        ? 'var(--border-strong)'
-                        : 'var(--border)',
-                  }}
-                  className="w-1.5 rounded-[1px] transition-all"
-                />
-              );
-            })}
+      {/* Compact Telemetry KPI Strip */}
+      <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+        <div className="rd-surface flex flex-col justify-between p-4">
+          <div className="text-[12px] text-[var(--text-secondary)]">累计转发流量</div>
+          <div className="mt-1.5 font-mono tabular">
+            <span className="text-[22px] font-semibold text-[var(--text-primary)]">
+              {formatBytes(totalCumulativeBytes)}
+            </span>
+          </div>
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[11.5px] text-[var(--text-muted)] tabular">
+            <span>
+              ↑{formatBytes(data?.total_upload_bytes ?? 0)} / ↓
+              {formatBytes(data?.total_download_bytes ?? 0)}
+            </span>
+            {offlineNodes > 0 && (
+              <span style={{ color: 'var(--err)' }} className="font-medium">
+                · {offlineNodes} 台离线
+              </span>
+            )}
           </div>
         </div>
 
-        <div className="rd-surface flex flex-col justify-between p-4 lg:col-span-2">
+        <div className="rd-surface flex flex-col justify-between p-4">
           <div className="text-[12px] text-[var(--text-secondary)]">在线节点</div>
           <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular">
             <span className="text-[22px] font-semibold text-[var(--text-primary)]">
@@ -158,7 +128,7 @@ export function OverviewPage({
           </div>
         </div>
 
-        <div className="rd-surface flex flex-col justify-between p-4 lg:col-span-2">
+        <div className="rd-surface flex flex-col justify-between p-4">
           <div className="text-[12px] text-[var(--text-secondary)]">启用规则</div>
           <div className="mt-1.5 flex items-baseline gap-1.5 font-mono tabular">
             <span className="text-[22px] font-semibold text-[var(--text-primary)]">
@@ -173,7 +143,7 @@ export function OverviewPage({
           </div>
         </div>
 
-        <div className="rd-surface flex flex-col justify-between p-4 lg:col-span-2">
+        <div className="rd-surface flex flex-col justify-between p-4">
           <div className="text-[12px] text-[var(--text-secondary)]">活跃连接数</div>
           <div className="mt-1.5 font-mono tabular">
             <span className="text-[22px] font-semibold text-[var(--text-primary)]">
