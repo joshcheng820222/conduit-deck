@@ -6,9 +6,41 @@ import type {
   RuleHopStage,
 } from '../api/types';
 
-export const MAX_EXTRA_EGRESS_STAGES = 2;
+export const MAX_EXTRA_EGRESS_STAGES = 6;
 
-export type RuleStageKind = 'entry' | 'exit' | 'egress1' | 'egress2';
+export const EGRESS_STAGE_KINDS = [
+  'egress1',
+  'egress2',
+  'egress3',
+  'egress4',
+  'egress5',
+  'egress6',
+] as const;
+
+export type EgressStageKind = (typeof EGRESS_STAGE_KINDS)[number];
+export type RuleStageKind = 'entry' | 'exit' | EgressStageKind;
+
+export function isEgressStageKind(kind: string): kind is EgressStageKind {
+  return (EGRESS_STAGE_KINDS as readonly string[]).includes(kind);
+}
+
+export function egressStageIndex(kind: string): number {
+  return (EGRESS_STAGE_KINDS as readonly string[]).indexOf(kind);
+}
+
+export function parseSemverSupportsSmart(version: string | null | undefined): boolean {
+  if (!version) return false;
+  const trimmed = version.trim().replace(/^[vV]/, '');
+  const core = trimmed.split(/[-+]/)[0]?.trim() ?? '';
+  const parts = core.split('.');
+  if (parts.length !== 3) return false;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isFinite(n))) return false;
+  const [major, minor, patch] = nums;
+  if (major !== 1) return major > 1;
+  if (minor !== 3) return minor > 3;
+  return patch >= 0;
+}
 
 export interface ResolvedRuleStage {
   kind: RuleStageKind;
@@ -102,7 +134,7 @@ export function getRuleStages(rule: ForwardRule): ResolvedRuleStage[] {
   const egressStages = getEgressStages(rule);
   egressStages.slice(0, MAX_EXTRA_EGRESS_STAGES).forEach((st, idx) => {
     stages.push({
-      kind: idx === 0 ? 'egress1' : 'egress2',
+      kind: EGRESS_STAGE_KINDS[idx],
       label: egressStages.length > 1 ? `出口跳 ${idx + 1}` : '出口节点',
       strategy: st.load_balance_strategy ?? 'first',
       proxyProtocol: Boolean(st.proxy_protocol),
@@ -134,6 +166,8 @@ export function getRuleNodeIds(rule: ForwardRule): number[] {
 
 export function lbStrategyLabel(strategy: LoadBalanceStrategy | undefined): string {
   switch (strategy) {
+    case 'smart':
+      return '智能选路';
     case 'round_robin':
       return '轮询';
     case 'failover':
@@ -149,13 +183,11 @@ export function ruleTopologyBadgeLabel(rule: ForwardRule): string {
   const entryCount = getEntryHops(rule).length;
   const multiEntryPrefix = entryCount > 1 ? `${entryCount}入口 · ` : '';
   if (rule.mode === 'ix_chain') {
-    if (egressCount >= 2) return `${multiEntryPrefix}IX + 双出口四跳`;
-    if (egressCount === 1) return `${multiEntryPrefix}IX + 出口三跳`;
-    return `${multiEntryPrefix}IX 专线`;
+    if (egressCount === 0) return `${multiEntryPrefix}IX 专线`;
+    return `${multiEntryPrefix}IX ${2 + egressCount}跳`;
   }
-  if (egressCount >= 2) return `${multiEntryPrefix}通用 + 双出口三跳`;
-  if (egressCount === 1) return `${multiEntryPrefix}通用 + 出口`;
-  return `${multiEntryPrefix}直连`;
+  if (egressCount === 0) return `${multiEntryPrefix}直连`;
+  return `${multiEntryPrefix}直连 ${1 + egressCount}跳`;
 }
 
 export function resolveStageHopHost(

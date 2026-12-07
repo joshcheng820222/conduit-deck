@@ -45,6 +45,7 @@ import {
   getEnabledStageNodes,
   getRuleNodeIds,
   getRuleStages,
+  isEgressStageKind,
   lbStrategyLabel,
   resolveStageHopHost,
   ruleTopologyBadgeLabel,
@@ -1150,6 +1151,7 @@ export function RulesPage({
               <option value="">改策略…</option>
               <option value="failover">故障转移</option>
               <option value="round_robin">轮询均衡</option>
+              <option value="smart">智能选路 (Smart)</option>
               <option value="first">仅主目标</option>
             </select>
 
@@ -1357,7 +1359,7 @@ export function RulesPage({
                                 const boxTone =
                                   stage.kind === 'exit'
                                     ? 'accent'
-                                    : stage.kind === 'egress1' || stage.kind === 'egress2'
+                                    : isEgressStageKind(stage.kind)
                                       ? 'ok'
                                       : 'neutral';
                                 const extraNodes = stage.nodes.slice(1);

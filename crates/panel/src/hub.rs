@@ -85,6 +85,10 @@ impl WsHub {
         }
     }
 
+    pub async fn notify_config_changed(&self, node_id: i64) {
+        self.notify_nodes(&[node_id]).await;
+    }
+
     pub async fn is_node_connected(&self, node_id: i64) -> bool {
         self.inner
             .read()

@@ -7,9 +7,9 @@ use conduit_deck_shared::models::Protocol;
 use conduit_deck_shared::protocol::{DiagTargetResult, DiagTargetSpec, RuleLatencyReport};
 use futures_util::future::join_all;
 use tokio::net::UdpSocket;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
-use crate::forwarder::manager::{ForwarderManager, ProbeSpec};
+use crate::forwarder::manager::{ForwarderManager, ProbeSpec, SmartProbeTarget};
 use crate::forwarder::outbound::{self, tcp_connect_with_budget};
 
 const PROBE_INTERVAL_SECS: u64 = 10;
@@ -112,51 +112,135 @@ impl LatencyProber {
     }
 }
 
-pub async fn run_probe_loop(manager: Arc<Mutex<ForwarderManager>>, prober: Arc<LatencyProber>) {
-    let mut ticker = tokio::time::interval(Duration::from_secs(PROBE_INTERVAL_SECS));
-    loop {
-        ticker.tick().await;
-        let specs: Vec<ProbeSpec> = {
-            manager
-                .lock()
-                .await
-                .probe_specs()
-                .into_iter()
-                .filter(|s| s.protocol == Protocol::Tcp)
-                .collect()
-        };
-        if specs.is_empty() {
-            prober.record_batch(&specs, Vec::new()).await;
-            continue;
-        }
+async fn probe_target_set(
+    unique_targets: HashSet<(Option<Ipv4Addr>, String)>,
+) -> HashMap<(Option<Ipv4Addr>, String), Option<f32>> {
+    let target_probes = unique_targets.into_iter().map(|(src, target)| async move {
+        let rtt = probe_tcp_target_detailed(&target, src, PROBE_TIMEOUT)
+            .await
+            .ok();
+        ((src, target), rtt)
+    });
+    join_all(target_probes).await.into_iter().collect()
+}
 
-        let unique_targets: Vec<(Option<Ipv4Addr>, String)> = specs
-            .iter()
-            .map(|s| (s.source_ipv4, s.target.clone()))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
-        let target_probes = unique_targets.into_iter().map(|(src, target)| async move {
-            let rtt = probe_tcp_target_detailed(&target, src, PROBE_TIMEOUT)
-                .await
-                .ok();
-            ((src, target), rtt)
-        });
-        let probe_map: HashMap<(Option<Ipv4Addr>, String), Option<f32>> =
-            join_all(target_probes).await.into_iter().collect();
-
-        let results = specs
-            .iter()
-            .map(|spec| {
-                let rtt = probe_map
-                    .get(&(spec.source_ipv4, spec.target.clone()))
+fn apply_smart_probe_results(
+    smart_targets: &[SmartProbeTarget],
+    probe_map: &HashMap<(Option<Ipv4Addr>, String), Option<f32>>,
+) {
+    for st in smart_targets {
+        for (idx, target) in st.targets.iter().enumerate() {
+            let rtt = if target.trim().is_empty() {
+                None
+            } else {
+                probe_map
+                    .get(&(st.source_ipv4, target.clone()))
                     .copied()
-                    .flatten();
-                (spec.rule_id, spec.target.clone(), rtt)
-            })
-            .collect();
-        prober.record_batch(&specs, results).await;
+                    .flatten()
+            };
+            for sel in &st.selectors {
+                sel.record_probe_rtt(idx, rtt);
+            }
+        }
+    }
+}
+
+pub async fn probe_smart_targets_once(smart_targets: &[SmartProbeTarget]) {
+    let mut unique_targets: HashSet<(Option<Ipv4Addr>, String)> = HashSet::new();
+    for st in smart_targets {
+        for t in &st.targets {
+            if !t.trim().is_empty() {
+                unique_targets.insert((st.source_ipv4, t.clone()));
+            }
+        }
+    }
+    if unique_targets.is_empty() {
+        return;
+    }
+    let probe_map = probe_target_set(unique_targets).await;
+    apply_smart_probe_results(smart_targets, &probe_map);
+}
+
+pub async fn run_probe_loop(
+    manager: Arc<Mutex<ForwarderManager>>,
+    prober: Arc<LatencyProber>,
+    smart_notify: Arc<Notify>,
+) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(PROBE_INTERVAL_SECS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let (mut specs, smart_targets) = {
+                    let mgr = manager.lock().await;
+                    let specs: Vec<ProbeSpec> = mgr
+                        .probe_specs()
+                        .into_iter()
+                        .filter(|s| s.protocol == Protocol::Tcp)
+                        .collect();
+                    let smart = mgr.smart_probe_targets();
+                    (specs, smart)
+                };
+                if specs.is_empty() && smart_targets.is_empty() {
+                    prober.record_batch(&specs, Vec::new()).await;
+                    continue;
+                }
+
+                let mut unique_targets: HashSet<(Option<Ipv4Addr>, String)> = specs
+                    .iter()
+                    .map(|s| (s.source_ipv4, s.target.clone()))
+                    .collect();
+                for st in &smart_targets {
+                    for t in &st.targets {
+                        if !t.trim().is_empty() {
+                            unique_targets.insert((st.source_ipv4, t.clone()));
+                        }
+                    }
+                }
+
+                let probe_map = probe_target_set(unique_targets).await;
+                if !smart_targets.is_empty() {
+                    apply_smart_probe_results(&smart_targets, &probe_map);
+                    for spec in &mut specs {
+                        if let Some(st) = smart_targets
+                            .iter()
+                            .find(|st| st.rule_id == spec.rule_id && st.source_ipv4 == spec.source_ipv4)
+                        {
+                            if let Some(sel) = st.selectors.first() {
+                                if let Some(preferred) = st
+                                    .targets
+                                    .get(sel.preferred_index())
+                                    .filter(|t| !t.trim().is_empty())
+                                {
+                                    if probe_map.contains_key(&(spec.source_ipv4, preferred.clone())) {
+                                        spec.target = preferred.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let results = specs
+                    .iter()
+                    .map(|spec| {
+                        let rtt = probe_map
+                            .get(&(spec.source_ipv4, spec.target.clone()))
+                            .copied()
+                            .flatten();
+                        (spec.rule_id, spec.target.clone(), rtt)
+                    })
+                    .collect();
+                prober.record_batch(&specs, results).await;
+            }
+            _ = smart_notify.notified() => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let smart_targets = manager.lock().await.smart_probe_targets();
+                if !smart_targets.is_empty() {
+                    probe_smart_targets_once(&smart_targets).await;
+                }
+            }
+        }
     }
 }
 
@@ -636,5 +720,102 @@ mod tests {
         .await;
         assert!(!closed_res.ok);
         assert!(closed_res.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn smart_notify_triggers_immediate_probe_and_avoids_closed_target() {
+        use conduit_deck_shared::models::LoadBalanceStrategy;
+        use conduit_deck_shared::protocol::{ListenerConfig, NodeConfigResponse, ProxyProtocolConfig};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        use crate::config::NodeConfig;
+        use crate::metrics::{ConnectionTracker, TrafficCounter};
+
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                let mut buf = [0u8; 32];
+                if let Ok(n) = s.read(&mut buf).await {
+                    let _ = s.write_all(b"LIVE:").await;
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let listen_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = listen_probe.local_addr().unwrap().port();
+        drop(listen_probe);
+
+        let cfg = NodeConfig {
+            panel_url: "http://127.0.0.1:18900".into(),
+            token: "test-token".into(),
+            poll_interval: 5,
+            listen_ipv4: "127.0.0.1".into(),
+            listen_ipv6: String::new(),
+            default_outbound_ipv4: None,
+            control_proxy: None,
+            disable_terminal: false,
+            cache_path: std::path::PathBuf::from("test-cache.json"),
+        };
+
+        let mgr = Arc::new(Mutex::new(ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            &cfg,
+        )));
+        let prober = Arc::new(LatencyProber::new());
+        let smart_notify = mgr.lock().await.smart_probe_notify();
+        let loop_task = tokio::spawn(run_probe_loop(
+            Arc::clone(&mgr),
+            Arc::clone(&prober),
+            smart_notify,
+        ));
+
+        mgr.lock()
+            .await
+            .apply_config(&NodeConfigResponse {
+                revision: 1,
+                listeners: vec![ListenerConfig {
+                    rule_id: 88,
+                    port: listen_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec![closed_addr.to_string(), echo_addr.to_string()],
+                    load_balance_strategy: LoadBalanceStrategy::Smart,
+                    outbound_bind_ipv4: Some("127.0.0.1".into()),
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                }],
+            })
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let specs = mgr.lock().await.probe_specs();
+            if specs.first().is_some_and(|s| s.target == echo_addr.to_string()) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected smart_notify to switch probe_specs to live echo target"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let mut client = TcpStream::connect(format!("127.0.0.1:{listen_port}"))
+            .await
+            .unwrap();
+        client.write_all(b"hi").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"LIVE:hi");
+
+        loop_task.abort();
+        mgr.lock().await.shutdown().await;
+        echo_task.abort();
     }
 }

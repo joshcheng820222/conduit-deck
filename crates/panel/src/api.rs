@@ -35,8 +35,8 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth;
 use crate::compiler::{
-    auto_assign_port, check_port_available, compile_node_listeners, egress_hop_host,
-    format_host_port, ix_hop_host, validate_optional_ipv4,
+    auto_assign_port, check_port_available, compile_node_listeners_for_version, egress_hop_host,
+    format_host_port, ix_hop_host, node_supports_smart_lb, validate_optional_ipv4,
 };
 use crate::db::{normalize_opt_ip, Db, TelegramSettingsRecord};
 use crate::hub::WsHub;
@@ -121,7 +121,9 @@ impl AppState {
     pub async fn build_node_config(&self, node_id: i64) -> Result<NodeConfigResponse, AppError> {
         let nodes = self.db.list_nodes().await?;
         let rules = self.db.list_rules().await?;
-        let listeners = compile_node_listeners(node_id, &nodes, &rules);
+        let node_version = self.db.get_node_version(node_id).await?.unwrap_or_default();
+        let listeners =
+            compile_node_listeners_for_version(node_id, &node_version, &nodes, &rules);
         Ok(NodeConfigResponse {
             revision: self.current_revision(),
             listeners,
@@ -3167,7 +3169,13 @@ async fn node_report(
     State(state): State<AppState>,
     Json(report): Json<NodeStatusReport>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let prev_version = state.db.get_node_version(node.id).await?;
     state.db.upsert_node_status(node.id, &report).await?;
+    if node_supports_smart_lb(prev_version.as_deref().unwrap_or(""))
+        != node_supports_smart_lb(&report.node_version)
+    {
+        state.hub.notify_config_changed(node.id).await;
+    }
     let applied = state.db.apply_traffic(node.id, &report.traffic).await?;
     let (rx_delta, tx_delta, source) = match (report.nic_rx_delta, report.nic_tx_delta) {
         (Some(rx), Some(tx)) => (rx, tx, "nic"),
@@ -4639,6 +4647,10 @@ mod tests {
         let g1 = db.create_node(&mk_node("G1", NodeRole::Egress, "3.3.3.1", ""), "tg1").await.unwrap();
         let g2 = db.create_node(&mk_node("G2", NodeRole::Egress, "3.3.3.2", ""), "tg2").await.unwrap();
         let g3 = db.create_node(&mk_node("G3", NodeRole::Egress, "3.3.3.3", ""), "tg3").await.unwrap();
+        let g4 = db.create_node(&mk_node("G4", NodeRole::Egress, "3.3.3.4", ""), "tg4").await.unwrap();
+        let g5 = db.create_node(&mk_node("G5", NodeRole::Egress, "3.3.3.5", ""), "tg5").await.unwrap();
+        let g6 = db.create_node(&mk_node("G6", NodeRole::Egress, "3.3.3.6", ""), "tg6").await.unwrap();
+        let g7 = db.create_node(&mk_node("G7", NodeRole::Egress, "3.3.3.7", ""), "tg7").await.unwrap();
 
         let base_req = |name: &str| CreateRuleRequest {
             name: name.into(),
@@ -4695,25 +4707,22 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
-        // 3) > MAX_EXTRA_EGRESS_STAGES (3 > 2)
+        // 3) > MAX_EXTRA_EGRESS_STAGES (7 > 6)
         let mut over_limit = base_req("Over-Limit");
-        over_limit.egress_stages = vec![
-            RuleHopStage {
-                nodes: vec![RuleHopEndpoint { node_id: g1.id, port: 31001, outbound_ip: None, enabled: true }],
+        over_limit.egress_stages = [g1.id, g2.id, g3.id, g4.id, g5.id, g6.id, g7.id]
+            .into_iter()
+            .enumerate()
+            .map(|(i, nid)| RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: nid,
+                    port: 31001 + i as u16,
+                    outbound_ip: None,
+                    enabled: true,
+                }],
                 load_balance_strategy: LoadBalanceStrategy::First,
                 proxy_protocol: false,
-            },
-            RuleHopStage {
-                nodes: vec![RuleHopEndpoint { node_id: g2.id, port: 31002, outbound_ip: None, enabled: true }],
-                load_balance_strategy: LoadBalanceStrategy::First,
-                proxy_protocol: false,
-            },
-            RuleHopStage {
-                nodes: vec![RuleHopEndpoint { node_id: g3.id, port: 31003, outbound_ip: None, enabled: true }],
-                load_balance_strategy: LoadBalanceStrategy::First,
-                proxy_protocol: false,
-            },
-        ];
+            })
+            .collect();
         assert_eq!(
             create_rule_internal(&state, over_limit).await.unwrap_err().status,
             StatusCode::BAD_REQUEST
@@ -4920,5 +4929,289 @@ mod tests {
                 "missing hop latency for node {nid} -> {target}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn create_rule_supports_six_egress_stages_and_rejects_seventh() {
+        use conduit_deck_shared::models::{
+            LoadBalanceStrategy, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage,
+        };
+
+        let db = Db::connect(":memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+        };
+
+        let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str| CreateNodeRequest {
+            name: name.to_string(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: pub_ip.to_string(),
+            private_ip: priv_ip.to_string(),
+            region: "HK".to_string(),
+            line_tag: "IX".to_string(),
+            port_range: "10000-60000".to_string(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+        };
+
+        let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", "10.0.0.1"), "te1").await.unwrap();
+        let x1 = db.create_node(&mk_node("X1", NodeRole::Exit, "2.2.2.1", "10.0.0.2"), "tx1").await.unwrap();
+        let mut egress_nodes = Vec::new();
+        for i in 1..=7 {
+            egress_nodes.push(
+                db.create_node(
+                    &mk_node(&format!("G{i}"), NodeRole::Egress, &format!("3.3.3.{i}"), ""),
+                    &format!("tg{i}"),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+
+        let six_stages: Vec<RuleHopStage> = egress_nodes[..6]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: n.id,
+                    port: 30001 + i as u16,
+                    outbound_ip: None,
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::Smart,
+                proxy_protocol: true,
+            })
+            .collect();
+
+        let created = create_rule_internal(
+            &state,
+            CreateRuleRequest {
+                name: "Eight-Hop-Chain".into(),
+                enabled: true,
+                mode: RuleMode::IxChain,
+                protocol: Protocol::Tcp,
+                entry_node_id: e1.id,
+                listen_port: Some(10001),
+                entry_outbound_ip: None,
+                exit_node_id: Some(x1.id),
+                ix_port: Some(20001),
+                exit_outbound_ip: None,
+                egress_node_id: None,
+                egress_port: None,
+                egress_outbound_ip: None,
+                egress_proxy_protocol: false,
+                entry_hops: vec![],
+                exit_hops: vec![],
+                ix_load_balance_strategy: LoadBalanceStrategy::Smart,
+                egress_stages: six_stages,
+                targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true }],
+                load_balance_strategy: LoadBalanceStrategy::Smart,
+                proxy_protocol_send: ProxyProtocolVersion::V2,
+                ix_proxy_protocol: true,
+                rule_group: RuleGroup::WithLanding,
+                remark: String::new(),
+            },
+        )
+        .await
+        .expect("6 extra egress stages should succeed");
+        assert_eq!(created.egress_stages.len(), 6);
+        let bindings = created.port_bindings();
+        assert_eq!(bindings.len(), 8);
+        let unique_ports: HashSet<u16> = bindings.iter().map(|&(_, p)| p).collect();
+        assert_eq!(unique_ports.len(), 8);
+
+        let seven_stages: Vec<RuleHopStage> = egress_nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: n.id,
+                    port: 40001 + i as u16,
+                    outbound_ip: None,
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol: false,
+            })
+            .collect();
+        let err = create_rule_internal(
+            &state,
+            CreateRuleRequest {
+                name: "Nine-Hop-Over-Limit".into(),
+                enabled: true,
+                mode: RuleMode::IxChain,
+                protocol: Protocol::Tcp,
+                entry_node_id: e1.id,
+                listen_port: Some(10002),
+                entry_outbound_ip: None,
+                exit_node_id: Some(x1.id),
+                ix_port: Some(20002),
+                exit_outbound_ip: None,
+                egress_node_id: None,
+                egress_port: None,
+                egress_outbound_ip: None,
+                egress_proxy_protocol: false,
+                entry_hops: vec![],
+                exit_hops: vec![],
+                ix_load_balance_strategy: LoadBalanceStrategy::First,
+                egress_stages: seven_stages,
+                targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol_send: ProxyProtocolVersion::Off,
+                ix_proxy_protocol: false,
+                rule_group: RuleGroup::WithLanding,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn node_report_version_upgrade_triggers_smart_config_repush() {
+        use conduit_deck_shared::models::{LoadBalanceStrategy, ProxyProtocolVersion, RuleGroup};
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let db = Db::connect(":memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+        };
+
+        let entry = db
+            .create_node(
+                &CreateNodeRequest {
+                    name: "Smart-Entry".into(),
+                    role: NodeRole::Relay,
+                    ip_stack: IpStack::Ipv4,
+                    public_ip: "1.1.1.1".into(),
+                    private_ip: String::new(),
+                    region: "HK".into(),
+                    line_tag: String::new(),
+                    port_range: "10000-60000".into(),
+                    remark: String::new(),
+                    is_po_intranet: false,
+                    proxy_protocol: String::new(),
+                    proxy_host: String::new(),
+                    proxy_port: None,
+                    proxy_username: String::new(),
+                    proxy_password: String::new(),
+                    disable_terminal: false,
+                    traffic_quota_cycle: Default::default(),
+                    traffic_limit_bytes: None,
+                    traffic_count_mode: Default::default(),
+                    traffic_reset_day: 1,
+                    traffic_reset_month: 1,
+                    initial_used_bytes: None,
+                },
+                "tok-smart",
+            )
+            .await
+            .unwrap();
+
+        create_rule_internal(
+            &state,
+            CreateRuleRequest {
+                name: "Smart-Rule".into(),
+                enabled: true,
+                mode: RuleMode::Direct,
+                protocol: Protocol::Tcp,
+                entry_node_id: entry.id,
+                listen_port: Some(15000),
+                entry_outbound_ip: None,
+                exit_node_id: None,
+                ix_port: None,
+                exit_outbound_ip: None,
+                egress_node_id: None,
+                egress_port: None,
+                egress_outbound_ip: None,
+                egress_proxy_protocol: false,
+                entry_hops: vec![],
+                exit_hops: vec![],
+                ix_load_balance_strategy: LoadBalanceStrategy::First,
+                egress_stages: vec![],
+                targets: vec![
+                    RuleTarget { host: "8.8.8.8".into(), port: 443, enabled: true },
+                    RuleTarget { host: "1.1.1.1".into(), port: 443, enabled: true },
+                ],
+                load_balance_strategy: LoadBalanceStrategy::Smart,
+                proxy_protocol_send: ProxyProtocolVersion::Off,
+                ix_proxy_protocol: false,
+                rule_group: RuleGroup::Other,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (_conn_id, mut rx) = state.hub.register(entry.id).await;
+
+        let mk_report = |ver: &str| NodeStatusReport {
+            node_version: ver.to_string(),
+            cpu_usage: 5.0,
+            mem_usage: 20.0,
+            active_connections: 0,
+            uptime_secs: 30,
+            interfaces: vec![],
+            listener_errors: vec![],
+            traffic: vec![],
+            occupied_tcp_ports: vec![],
+            occupied_udp_ports: vec![],
+            rule_latencies: vec![],
+            security_health: None,
+            terminal_disabled: false,
+            applied_revision: Some(1),
+            nic_rx_delta: None,
+            nic_tx_delta: None,
+        };
+
+        // 1.2.0 node report -> downgraded to Failover, no ConfigChanged notification.
+        let _ = node_report(NodeAuth(entry.clone()), State(state.clone()), Json(mk_report("1.2.0")))
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        let cfg_legacy = state.build_node_config(entry.id).await.unwrap();
+        assert_eq!(cfg_legacy.listeners[0].load_balance_strategy, LoadBalanceStrategy::Failover);
+
+        // Upgrade report to 1.3.0 -> triggers ConfigChanged and upgrades listener to Smart!
+        let _ = node_report(NodeAuth(entry.clone()), State(state.clone()), Json(mk_report("1.3.0")))
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(WsServerMessage::ConfigChanged)));
+        let cfg_smart = state.build_node_config(entry.id).await.unwrap();
+        assert_eq!(cfg_smart.listeners[0].load_balance_strategy, LoadBalanceStrategy::Smart);
+
+        // Repeat 1.3.0 report -> does not re-notify unnecessarily.
+        let _ = node_report(NodeAuth(entry), State(state.clone()), Json(mk_report("1.3.0")))
+            .await
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     }
 }

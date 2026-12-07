@@ -16,6 +16,7 @@ import {
 import {
   getEnabledStageNodes,
   getRuleStages,
+  isEgressStageKind,
   lbStrategyLabel,
   ruleTopologyBadgeLabel,
 } from '../utils/ruleHops';
@@ -254,7 +255,7 @@ export function OverviewPage({
                             const colorStyle =
                               stage.kind === 'exit'
                                 ? 'text-[var(--accent-soft-fg)] font-medium'
-                                : stage.kind === 'egress1' || stage.kind === 'egress2'
+                                : isEgressStageKind(stage.kind)
                                   ? 'font-medium'
                                   : '';
                             return (
@@ -277,7 +278,7 @@ export function OverviewPage({
                                   ))}
                                 <span
                                   style={
-                                    stage.kind === 'egress1' || stage.kind === 'egress2'
+                                    isEgressStageKind(stage.kind)
                                       ? { color: 'var(--ok)' }
                                       : undefined
                                   }

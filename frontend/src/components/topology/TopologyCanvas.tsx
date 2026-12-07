@@ -199,7 +199,7 @@ export function TopologyCanvas({
 
     const scaleX = (vw - 24) / layout.width;
     const scaleY = (vh - 24) / layout.height;
-    const nextScale = Math.max(0.45, Math.min(1.15, Math.min(scaleX, scaleY)));
+    const nextScale = Math.max(0.25, Math.min(1.15, Math.min(scaleX, scaleY)));
     const x = Math.round((vw - layout.width * nextScale) / 2);
     const y = Math.round(Math.max(8, (vh - layout.height * nextScale) / 2));
     setTransform({ scale: Number(nextScale.toFixed(3)), x, y });
@@ -261,7 +261,7 @@ export function TopologyCanvas({
       const py = e.clientY - rect.top;
       const prev = transformRef.current;
       const factor = e.deltaY < 0 ? 1.1 : 0.9;
-      const nextScale = Math.max(0.45, Math.min(2.2, Number((prev.scale * factor).toFixed(3))));
+      const nextScale = Math.max(0.25, Math.min(2.2, Number((prev.scale * factor).toFixed(3))));
       const ratio = nextScale / prev.scale;
       const nextX = px - (px - prev.x) * ratio;
       const nextY = py - (py - prev.y) * ratio;
@@ -277,7 +277,7 @@ export function TopologyCanvas({
     const cx = vw / 2;
     const cy = vh / 2;
     setTransform((prev) => {
-      const nextScale = Math.max(0.45, Math.min(2.2, Number((prev.scale * factor).toFixed(3))));
+      const nextScale = Math.max(0.25, Math.min(2.2, Number((prev.scale * factor).toFixed(3))));
       const ratio = nextScale / prev.scale;
       return {
         scale: nextScale,

@@ -963,6 +963,16 @@ impl Db {
         Ok(row.is_some_and(|r| r.get::<i64, _>("terminal_disabled") != 0))
     }
 
+    pub async fn get_node_version(&self, node_id: i64) -> Result<Option<String>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT node_version FROM node_runtime_status WHERE node_id = ?",
+        )
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.get::<String, _>("node_version")))
+    }
+
     pub async fn get_node_occupied_ports(
         &self,
         node_id: i64,

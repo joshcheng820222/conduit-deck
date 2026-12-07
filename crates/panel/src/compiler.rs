@@ -208,9 +208,51 @@ fn collect_trusted_ips_from_stage(
     dedup_non_empty(&items)
 }
 
+fn parse_u64_digits(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+pub fn node_supports_smart_lb(version: &str) -> bool {
+    let trimmed = version.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next().unwrap_or("").trim();
+    let mut parts = core.split('.');
+    let (Some(maj_s), Some(min_s), Some(pat_s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Some(maj), Some(min), Some(pat)) = (
+        parse_u64_digits(maj_s),
+        parse_u64_digits(min_s),
+        parse_u64_digits(pat_s),
+    ) else {
+        return false;
+    };
+    (maj, min, pat) >= (1, 3, 0)
+}
+
 /// Compile all active listener configs that `node_id` must serve.
+#[allow(dead_code)]
 pub fn compile_node_listeners(
     node_id: i64,
+    nodes: &[Node],
+    rules: &[ForwardRule],
+) -> Vec<ListenerConfig> {
+    compile_node_listeners_for_version(node_id, "1.3.0", nodes, rules)
+}
+
+/// Compile active listener configs for `node_id`, downgrading `Smart` to
+/// `Failover` when the target node agent version does not yet support Smart LB.
+pub fn compile_node_listeners_for_version(
+    node_id: i64,
+    node_version: &str,
     nodes: &[Node],
     rules: &[ForwardRule],
 ) -> Vec<ListenerConfig> {
@@ -365,6 +407,14 @@ pub fn compile_node_listeners(
                         trusted.clone(),
                     );
                 }
+            }
+        }
+    }
+
+    if !node_supports_smart_lb(node_version) {
+        for listener in &mut listeners {
+            if listener.load_balance_strategy == LoadBalanceStrategy::Smart {
+                listener.load_balance_strategy = LoadBalanceStrategy::Failover;
             }
         }
     }
@@ -832,5 +882,171 @@ mod tests {
         assert!(n3[0].proxy_protocol.accept);
         assert_eq!(n3[0].proxy_protocol.trusted, vec!["2.2.2.2"]);
         assert_eq!(n3[0].proxy_protocol.send, ProxyProtocolVersion::V1);
+    }
+
+    #[test]
+    fn node_supports_smart_lb_parses_semver_edges() {
+        for ver in [
+            "1.3.0",
+            "v1.3.0",
+            "V1.3.1",
+            "1.3.0-rc1",
+            "1.3.0+build.42",
+            "1.10.0",
+            "2.0.0",
+        ] {
+            assert!(node_supports_smart_lb(ver), "expected {ver} to support smart LB");
+        }
+        for ver in [
+            "",
+            "   ",
+            "dev",
+            "1.2",
+            "1.2.0",
+            "1.2.9",
+            "v1.2.9",
+            "0.9.9",
+            "1.3.0.1",
+            "1.3.x",
+            "+1.3.0",
+        ] {
+            assert!(
+                !node_supports_smart_lb(ver),
+                "expected {ver} NOT to support smart LB"
+            );
+        }
+    }
+
+    #[test]
+    fn compile_node_listeners_for_version_downgrades_smart_for_older_nodes() {
+        let nodes = vec![
+            sample_node(1, NodeRole::Entry, "1.1.1.1", "10.10.0.1"),
+            sample_node(2, NodeRole::Exit, "2.2.2.2", "10.10.0.2"),
+        ];
+        let mut smart_rule = sample_rule(301, RuleMode::IxChain);
+        smart_rule.protocol = Protocol::Tcp;
+        smart_rule.ix_load_balance_strategy = LoadBalanceStrategy::Smart;
+        smart_rule.load_balance_strategy = LoadBalanceStrategy::Smart;
+
+        let mut rr_rule = sample_rule(302, RuleMode::Direct);
+        rr_rule.protocol = Protocol::Tcp;
+        rr_rule.listen_port = 20005;
+        rr_rule.exit_node_id = None;
+        rr_rule.ix_port = None;
+        rr_rule.load_balance_strategy = LoadBalanceStrategy::RoundRobin;
+
+        let legacy = compile_node_listeners_for_version(
+            1,
+            "1.2.0",
+            &nodes,
+            &[smart_rule.clone(), rr_rule.clone()],
+        );
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(legacy[0].load_balance_strategy, LoadBalanceStrategy::Failover);
+        assert_eq!(legacy[1].load_balance_strategy, LoadBalanceStrategy::RoundRobin);
+
+        let unknown = compile_node_listeners_for_version(2, "", &nodes, &[smart_rule.clone()]);
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].load_balance_strategy, LoadBalanceStrategy::Failover);
+
+        let upgraded =
+            compile_node_listeners_for_version(1, "1.3.0", &nodes, &[smart_rule.clone(), rr_rule]);
+        assert_eq!(upgraded[0].load_balance_strategy, LoadBalanceStrategy::Smart);
+        assert_eq!(
+            upgraded[1].load_balance_strategy,
+            LoadBalanceStrategy::RoundRobin
+        );
+
+        let upgraded_exit = compile_node_listeners_for_version(2, "v1.3.0", &nodes, &[smart_rule]);
+        assert_eq!(
+            upgraded_exit[0].load_balance_strategy,
+            LoadBalanceStrategy::Smart
+        );
+    }
+
+    #[test]
+    fn compiles_full_8_hop_ix_chain_with_six_egress_stages_and_pp_v2_trust() {
+        let nodes = vec![
+            sample_node(1, NodeRole::Entry, "1.1.1.1", "10.0.0.1"),
+            sample_node(2, NodeRole::Exit, "2.2.2.2", "10.0.0.2"),
+            sample_node(3, NodeRole::Egress, "3.3.3.3", ""),
+            sample_node(4, NodeRole::Egress, "4.4.4.4", ""),
+            sample_node(5, NodeRole::Egress, "5.5.5.5", ""),
+            sample_node(6, NodeRole::Egress, "6.6.6.6", ""),
+            sample_node(7, NodeRole::Egress, "7.7.7.7", ""),
+            sample_node(8, NodeRole::Egress, "8.8.8.8", ""),
+        ];
+
+        let mut rule = sample_rule(800, RuleMode::IxChain);
+        rule.protocol = Protocol::Tcp;
+        rule.entry_outbound_ip = Some("10.0.0.1".into());
+        rule.exit_outbound_ip = Some("2.2.2.2".into());
+        rule.ix_load_balance_strategy = LoadBalanceStrategy::Smart;
+        rule.ix_proxy_protocol = true;
+        rule.load_balance_strategy = LoadBalanceStrategy::Smart;
+        rule.proxy_protocol_send = ProxyProtocolVersion::V2;
+        rule.egress_stages = (3i64..=8i64)
+            .map(|nid| RuleHopStage {
+                nodes: vec![RuleHopEndpoint {
+                    node_id: nid,
+                    port: 20000 + nid as u16,
+                    outbound_ip: Some(format!("{nid}.{nid}.{nid}.{nid}")),
+                    enabled: true,
+                }],
+                load_balance_strategy: LoadBalanceStrategy::Smart,
+                proxy_protocol: true,
+            })
+            .collect();
+
+        let n1 = compile_node_listeners(1, &nodes, &[rule.clone()]);
+        assert_eq!(n1[0].port, 20001);
+        assert_eq!(n1[0].targets, vec!["10.0.0.2:20002"]);
+        assert_eq!(n1[0].load_balance_strategy, LoadBalanceStrategy::Smart);
+        assert!(!n1[0].proxy_protocol.accept);
+        assert_eq!(n1[0].proxy_protocol.send, ProxyProtocolVersion::V2);
+
+        let n2 = compile_node_listeners(2, &nodes, &[rule.clone()]);
+        assert_eq!(n2[0].port, 20002);
+        assert_eq!(n2[0].targets, vec!["3.3.3.3:20003"]);
+        assert!(n2[0].proxy_protocol.accept);
+        assert_eq!(n2[0].proxy_protocol.trusted, vec!["10.0.0.1", "1.1.1.1"]);
+        assert_eq!(n2[0].proxy_protocol.send, ProxyProtocolVersion::V2);
+
+        for nid in 3i64..=7i64 {
+            let listeners = compile_node_listeners(nid, &nodes, &[rule.clone()]);
+            assert_eq!(listeners.len(), 1);
+            assert_eq!(listeners[0].port, 20000 + nid as u16);
+            let next_id = nid + 1;
+            assert_eq!(
+                listeners[0].targets,
+                vec![format!("{next_id}.{next_id}.{next_id}.{next_id}:{}", 20000 + next_id)]
+            );
+            assert_eq!(listeners[0].load_balance_strategy, LoadBalanceStrategy::Smart);
+            assert!(listeners[0].proxy_protocol.accept);
+            assert_eq!(listeners[0].proxy_protocol.send, ProxyProtocolVersion::V2);
+            let prev = nid - 1;
+            if prev == 2 {
+                assert_eq!(
+                    listeners[0].proxy_protocol.trusted,
+                    vec!["2.2.2.2", "10.0.0.2"]
+                );
+            } else {
+                assert_eq!(
+                    listeners[0].proxy_protocol.trusted,
+                    vec![format!("{prev}.{prev}.{prev}.{prev}")]
+                );
+            }
+        }
+
+        let n8 = compile_node_listeners(8, &nodes, &[rule]);
+        assert_eq!(n8[0].port, 20008);
+        assert_eq!(
+            n8[0].targets,
+            vec!["198.51.100.10:443", "198.51.100.11:443"]
+        );
+        assert_eq!(n8[0].load_balance_strategy, LoadBalanceStrategy::Smart);
+        assert!(n8[0].proxy_protocol.accept);
+        assert_eq!(n8[0].proxy_protocol.trusted, vec!["7.7.7.7"]);
+        assert_eq!(n8[0].proxy_protocol.send, ProxyProtocolVersion::V2);
     }
 }
