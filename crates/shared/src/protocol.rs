@@ -132,6 +132,40 @@ pub struct RuleLatencyReport {
     pub loss_pct: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HopLatencyReport {
+    pub rule_id: i64,
+    pub node_id: i64,
+    pub target: String,
+    pub last_ms: Option<f32>,
+    pub avg_ms: Option<f32>,
+    pub samples: u16,
+    pub loss_pct: f32,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HopLatencyPoint {
+    pub ts: i64,
+    pub rtt_ms: Option<f32>,
+    pub loss_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HopLatencyHistorySeries {
+    pub rule_id: i64,
+    pub node_id: i64,
+    pub target: String,
+    pub points: Vec<HopLatencyPoint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyHistoryResponse {
+    pub generated_at: i64,
+    pub window_secs: u64,
+    pub series: Vec<HopLatencyHistorySeries>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HealthLevel {
@@ -577,6 +611,8 @@ pub struct OverviewResponse {
     #[serde(default)]
     pub rule_latencies: Vec<RuleLatencyReport>,
     #[serde(default)]
+    pub hop_latencies: Vec<HopLatencyReport>,
+    #[serde(default)]
     pub current_revision: u64,
 }
 
@@ -766,5 +802,68 @@ mod tests {
         assert_eq!(clear_all.exit_node_id, Some(None));
         assert_eq!(clear_all.ix_port, Some(None));
         assert_eq!(clear_all.exit_outbound_ip, Some(None));
+    }
+
+    #[test]
+    fn hop_latency_and_overview_serde_backward_compatible() {
+        let legacy_json = r#"{
+            "total_nodes": 1,
+            "online_nodes": 1,
+            "entry_nodes": 1,
+            "exit_nodes": 0,
+            "total_rules": 0,
+            "active_rules": 0,
+            "ix_chain_rules": 0,
+            "active_connections": 0,
+            "total_upload_bytes": 0,
+            "total_download_bytes": 0,
+            "nodes": [],
+            "rules": []
+        }"#;
+        let legacy: OverviewResponse =
+            serde_json::from_str(legacy_json).expect("legacy OverviewResponse JSON");
+        assert!(legacy.hop_latencies.is_empty());
+        assert!(legacy.rule_latencies.is_empty());
+
+        let resp = LatencyHistoryResponse {
+            generated_at: 1_700_000_000,
+            window_secs: 1_800,
+            series: vec![HopLatencyHistorySeries {
+                rule_id: 7,
+                node_id: 2,
+                target: "10.0.0.2:443".into(),
+                points: vec![
+                    HopLatencyPoint {
+                        ts: 1_699_999_990,
+                        rtt_ms: Some(12.4),
+                        loss_pct: 0.0,
+                    },
+                    HopLatencyPoint {
+                        ts: 1_700_000_000,
+                        rtt_ms: None,
+                        loss_pct: 5.0,
+                    },
+                ],
+            }],
+        };
+        let encoded = serde_json::to_string(&resp).expect("serialize LatencyHistoryResponse");
+        let decoded: LatencyHistoryResponse =
+            serde_json::from_str(&encoded).expect("deserialize LatencyHistoryResponse");
+        assert_eq!(decoded, resp);
+
+        let hop = HopLatencyReport {
+            rule_id: 7,
+            node_id: 2,
+            target: "10.0.0.2:443".into(),
+            last_ms: Some(12.4),
+            avg_ms: Some(13.1),
+            samples: 12,
+            loss_pct: 0.0,
+            updated_at: 1_700_000_000,
+        };
+        let hop_json = serde_json::to_string(&hop).expect("serialize HopLatencyReport");
+        let hop_decoded: HopLatencyReport =
+            serde_json::from_str(&hop_json).expect("deserialize HopLatencyReport");
+        assert_eq!(hop_decoded, hop);
     }
 }

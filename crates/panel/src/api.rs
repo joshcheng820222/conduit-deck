@@ -19,8 +19,8 @@ use conduit_deck_shared::models::{
 use conduit_deck_shared::protocol::{
     BatchCreateRulesRequest, BatchCreateRulesResponse, BatchDiagnoseRequest, BatchRuleAction,
     BatchRuleOperationRequest, BatchRuleOperationResponse, ChangePasswordRequest,
-    CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec, LiveTrafficResponse,
-    LoginRequest, LoginResponse, LookingGlassRequest, LookingGlassResponse,
+    CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec, LatencyHistoryResponse,
+    LiveTrafficResponse, LoginRequest, LoginResponse, LookingGlassRequest, LookingGlassResponse,
     LookingGlassResultItem, McpSettingsView, NodeConfigResponse, NodeStatusReport, NodeView,
     OverviewResponse, SiteSettingsView, TelegramSettingsView, TestTelegramRequest,
     UpdateMcpSettingsRequest, UpdateNodeRequest, UpdateRuleRequest, UpdateSiteSettingsRequest,
@@ -250,6 +250,7 @@ pub fn build_router(
         .route("/auth/password", post(change_password))
         .route("/overview", get(overview))
         .route("/traffic/live", get(live_traffic))
+        .route("/latency/history", get(latency_history))
         .route(
             "/settings/site",
             get(get_site_settings).put(update_site_settings),
@@ -457,6 +458,7 @@ pub(crate) async fn build_overview_response(state: &AppState) -> Result<Overview
     let total_upload_bytes: i64 = rules.iter().map(|r| r.upload_bytes).sum();
     let total_download_bytes: i64 = rules.iter().map(|r| r.download_bytes).sum();
     let rule_latencies = state.telemetry.snapshot_latencies().await;
+    let hop_latencies = state.telemetry.snapshot_hop_latencies().await;
 
     Ok(OverviewResponse {
         total_nodes,
@@ -472,6 +474,7 @@ pub(crate) async fn build_overview_response(state: &AppState) -> Result<Overview
         nodes,
         rules,
         rule_latencies,
+        hop_latencies,
         current_revision: state.current_revision(),
     })
 }
@@ -488,6 +491,27 @@ async fn live_traffic(
     State(state): State<AppState>,
 ) -> Json<LiveTrafficResponse> {
     Json(state.telemetry.snapshot().await)
+}
+
+#[derive(Debug, Deserialize)]
+struct LatencyHistoryQuery {
+    window_secs: Option<u64>,
+    rule_id: Option<i64>,
+    node_id: Option<i64>,
+}
+
+async fn latency_history(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(query): Query<LatencyHistoryQuery>,
+) -> Json<LatencyHistoryResponse> {
+    let window_secs = query.window_secs.unwrap_or(1800);
+    Json(
+        state
+            .telemetry
+            .snapshot_latency_history(window_secs, query.rule_id, query.node_id)
+            .await,
+    )
 }
 
 fn validate_site_settings(req: UpdateSiteSettingsRequest) -> Result<SiteSettingsView, AppError> {
@@ -3245,15 +3269,33 @@ async fn node_report(
     }
     if !report.rule_latencies.is_empty() {
         let rules = state.db.list_rules().await?;
-        let entry_rule_ids: HashSet<i64> = rules
-            .into_iter()
-            .filter(|r| r.entry_node_id == node.id && r.protocol != Protocol::Udp)
-            .map(|r| r.id)
-            .collect();
-        state
-            .telemetry
-            .record_rule_latencies(&report.rule_latencies, &entry_rule_ids)
-            .await;
+        let mut entry_rule_ids = HashSet::new();
+        let mut participating_rule_ids = HashSet::new();
+        for r in rules {
+            if r.protocol == Protocol::Udp {
+                continue;
+            }
+            if r.entry_node_id == node.id {
+                entry_rule_ids.insert(r.id);
+                participating_rule_ids.insert(r.id);
+            } else if (r.mode == RuleMode::IxChain && r.exit_node_id == Some(node.id))
+                || r.egress_node_id == Some(node.id)
+            {
+                participating_rule_ids.insert(r.id);
+            }
+        }
+        if !entry_rule_ids.is_empty() {
+            state
+                .telemetry
+                .record_rule_latencies(&report.rule_latencies, &entry_rule_ids)
+                .await;
+        }
+        if !participating_rule_ids.is_empty() {
+            state
+                .telemetry
+                .record_hop_latencies(node.id, &report.rule_latencies, &participating_rule_ids)
+                .await;
+        }
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -4113,5 +4155,252 @@ mod tests {
         let preserved = db.get_telegram_settings().await.unwrap();
         assert_eq!(preserved.sent_report_slots, vec!["2026-12-06@07:00"]);
         assert_eq!(preserved.last_report_total_bytes, Some(987_654));
+    }
+
+    #[tokio::test]
+    async fn node_report_records_multi_hop_latencies_and_latency_history_handler_filters() {
+        use conduit_deck_shared::models::{LoadBalanceStrategy, ProxyProtocolVersion, RuleGroup};
+        use conduit_deck_shared::protocol::RuleLatencyReport;
+
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let notifier = TelegramNotifier::new(db.clone());
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier,
+        };
+
+        let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str| CreateNodeRequest {
+            name: name.to_string(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: pub_ip.to_string(),
+            private_ip: priv_ip.to_string(),
+            region: "HK".to_string(),
+            line_tag: "IX".to_string(),
+            port_range: "10000-60000".to_string(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+        };
+
+        let entry = db
+            .create_node(&mk_node("Entry", NodeRole::Entry, "1.1.1.1", ""), "t-entry")
+            .await
+            .unwrap();
+        let exit = db
+            .create_node(&mk_node("Exit", NodeRole::Exit, "2.2.2.2", "10.0.1.2"), "t-exit")
+            .await
+            .unwrap();
+        let egress = db
+            .create_node(&mk_node("Egress", NodeRole::Egress, "3.3.3.3", ""), "t-egress")
+            .await
+            .unwrap();
+
+        let tcp_rule = db
+            .create_rule(
+                &CreateRuleRequest {
+                    name: "IX-3Hop".into(),
+                    enabled: true,
+                    mode: RuleMode::IxChain,
+                    protocol: Protocol::TcpUdp,
+                    entry_node_id: entry.id,
+                    listen_port: Some(10001),
+                    entry_outbound_ip: None,
+                    exit_node_id: Some(exit.id),
+                    ix_port: Some(20001),
+                    exit_outbound_ip: None,
+                    egress_node_id: Some(egress.id),
+                    egress_port: Some(30001),
+                    egress_outbound_ip: None,
+                    egress_proxy_protocol: false,
+                    targets: vec![RuleTarget {
+                        host: "9.9.9.9".into(),
+                        port: 443,
+                        enabled: true,
+                    }],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    proxy_protocol_send: ProxyProtocolVersion::Off,
+                    ix_proxy_protocol: false,
+                    rule_group: RuleGroup::DedicatedOnly,
+                    remark: String::new(),
+                },
+                10001,
+                Some(20001),
+                Some(30001),
+            )
+            .await
+            .unwrap();
+
+        let udp_rule = db
+            .create_rule(
+                &CreateRuleRequest {
+                    name: "Pure-UDP".into(),
+                    enabled: true,
+                    mode: RuleMode::Direct,
+                    protocol: Protocol::Udp,
+                    entry_node_id: entry.id,
+                    listen_port: Some(10002),
+                    entry_outbound_ip: None,
+                    exit_node_id: None,
+                    ix_port: None,
+                    exit_outbound_ip: None,
+                    egress_node_id: None,
+                    egress_port: None,
+                    egress_outbound_ip: None,
+                    egress_proxy_protocol: false,
+                    targets: vec![RuleTarget {
+                        host: "8.8.4.4".into(),
+                        port: 53,
+                        enabled: true,
+                    }],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    proxy_protocol_send: ProxyProtocolVersion::Off,
+                    ix_proxy_protocol: false,
+                    rule_group: RuleGroup::DnsRelay,
+                    remark: String::new(),
+                },
+                10002,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mk_report = |latencies: Vec<RuleLatencyReport>| NodeStatusReport {
+            node_version: "1.2.0".into(),
+            cpu_usage: 5.0,
+            mem_usage: 20.0,
+            active_connections: 1,
+            uptime_secs: 100,
+            interfaces: vec![],
+            listener_errors: vec![],
+            traffic: vec![],
+            occupied_tcp_ports: vec![],
+            occupied_udp_ports: vec![],
+            rule_latencies: latencies,
+            security_health: None,
+            terminal_disabled: false,
+            applied_revision: Some(1),
+            nic_rx_delta: None,
+            nic_tx_delta: None,
+        };
+
+        let _ = node_report(
+            NodeAuth(entry.clone()),
+            State(state.clone()),
+            Json(mk_report(vec![
+                RuleLatencyReport {
+                    rule_id: tcp_rule.id,
+                    target: "10.0.1.2:20001".into(),
+                    last_ms: Some(11.1),
+                    avg_ms: Some(11.5),
+                    samples: 10,
+                    loss_pct: 0.0,
+                },
+                RuleLatencyReport {
+                    rule_id: udp_rule.id,
+                    target: "8.8.4.4:53".into(),
+                    last_ms: Some(9.0),
+                    avg_ms: Some(9.0),
+                    samples: 10,
+                    loss_pct: 0.0,
+                },
+            ])),
+        )
+        .await
+        .expect("entry node_report");
+
+        let _ = node_report(
+            NodeAuth(exit.clone()),
+            State(state.clone()),
+            Json(mk_report(vec![RuleLatencyReport {
+                rule_id: tcp_rule.id,
+                target: "3.3.3.3:30001".into(),
+                last_ms: Some(25.0),
+                avg_ms: Some(26.2),
+                samples: 10,
+                loss_pct: 0.0,
+            }])),
+        )
+        .await
+        .expect("exit node_report");
+
+        let _ = node_report(
+            NodeAuth(egress.clone()),
+            State(state.clone()),
+            Json(mk_report(vec![RuleLatencyReport {
+                rule_id: tcp_rule.id,
+                target: "9.9.9.9:443".into(),
+                last_ms: Some(4.2),
+                avg_ms: Some(4.4),
+                samples: 10,
+                loss_pct: 0.0,
+            }])),
+        )
+        .await
+        .expect("egress node_report");
+
+        let ov = build_overview_response(&state).await.expect("overview");
+        assert_eq!(ov.rule_latencies.len(), 1);
+        assert_eq!(ov.rule_latencies[0].rule_id, tcp_rule.id);
+        assert_eq!(ov.rule_latencies[0].target, "10.0.1.2:20001");
+
+        assert_eq!(ov.hop_latencies.len(), 3);
+        assert_eq!(
+            ov.hop_latencies
+                .iter()
+                .map(|h| (h.node_id, h.target.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (entry.id, "10.0.1.2:20001"),
+                (exit.id, "3.3.3.3:30001"),
+                (egress.id, "9.9.9.9:443"),
+            ]
+        );
+
+        let hist_all = latency_history(
+            AdminAuth,
+            State(state.clone()),
+            Query(LatencyHistoryQuery {
+                window_secs: Some(600),
+                rule_id: Some(tcp_rule.id),
+                node_id: None,
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(hist_all.series.len(), 3);
+
+        let hist_exit = latency_history(
+            AdminAuth,
+            State(state),
+            Query(LatencyHistoryQuery {
+                window_secs: Some(600),
+                rule_id: Some(tcp_rule.id),
+                node_id: Some(exit.id),
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(hist_exit.series.len(), 1);
+        assert_eq!(hist_exit.series[0].node_id, exit.id);
+        assert_eq!(hist_exit.series[0].target, "3.3.3.3:30001");
     }
 }
