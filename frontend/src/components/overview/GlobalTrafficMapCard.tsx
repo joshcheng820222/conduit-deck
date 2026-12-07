@@ -42,6 +42,11 @@ import {
   worstLatencyStatus,
   type LatencyStatus,
 } from '../../utils/latency';
+import {
+  getEnabledStageNodes,
+  getRuleNodeIds,
+  getRuleStages,
+} from '../../utils/ruleHops';
 import { isLandAt } from '../../utils/worldLandGrid';
 import { Badge } from '../ui';
 
@@ -703,69 +708,90 @@ export function GlobalTrafficMapCard({
     };
 
     for (const rule of rules) {
-      const entryId = rule.entry_node_id;
-      const exitId = rule.mode === 'ix_chain' ? rule.exit_node_id : null;
-      const egressId = rule.egress_node_id;
+      const stages = getRuleStages(rule);
+      const activeByStage = stages
+        .map((st) => ({ st, eps: getEnabledStageNodes(st) }))
+        .filter((s) => s.eps.length > 0);
+      if (activeByStage.length === 0) continue;
 
-      if (exitId && nodeById.has(exitId)) {
-        addDirectedHop(`node:${entryId}`, `node:${exitId}`, rule, entryId, exitId, undefined);
-        if (egressId && nodeById.has(egressId)) {
-          addDirectedHop(`node:${exitId}`, `node:${egressId}`, rule, exitId, egressId, undefined);
+      for (let sIdx = 0; sIdx < activeByStage.length - 1; sIdx += 1) {
+        const fromEps = activeByStage[sIdx].eps;
+        const toEps = activeByStage[sIdx + 1].eps;
+        for (const fromEp of fromEps) {
+          if (!nodeById.has(fromEp.node_id)) continue;
+          for (const toEp of toEps) {
+            if (!nodeById.has(toEp.node_id)) continue;
+            addDirectedHop(
+              `node:${fromEp.node_id}`,
+              `node:${toEp.node_id}`,
+              rule,
+              fromEp.node_id,
+              toEp.node_id,
+              undefined,
+            );
+          }
         }
-      } else if (egressId && nodeById.has(egressId)) {
-        addDirectedHop(`node:${entryId}`, `node:${egressId}`, rule, entryId, egressId, undefined);
       }
 
-      const leafNodeId = egressId ?? exitId ?? entryId;
-      const leafGeo = nodeGeoMap.get(leafNodeId);
-      if (!leafGeo) continue;
-
+      const lastEps = activeByStage[activeByStage.length - 1].eps;
       const seenTargetCitiesForRule = new Set<string>();
-      for (const target of rule.targets) {
-        if (!target.enabled) continue;
-        const targetPlace = resolveGeoFromText(target.host);
-        if (!targetPlace) continue;
-        if (targetPlace.id === leafGeo.placeId) continue;
-        if (
-          Math.abs(targetPlace.lat - leafGeo.lat) <= 0.35 &&
-          Math.abs(targetPlace.lon - leafGeo.lon) <= 0.35
-        ) {
-          continue;
-        }
+      for (const leafEp of lastEps) {
+        const leafGeo = nodeGeoMap.get(leafEp.node_id);
+        if (!leafGeo) continue;
 
-        const tKey = `target:${targetPlace.id}`;
-        const existingTarget = endpointMap.get(tKey);
-        const hostLabel = `${target.host}:${target.port}`;
-        if (!existingTarget) {
-          endpointMap.set(tKey, {
-            key: tKey,
-            kind: 'target',
-            label: `${targetPlace.name}`,
-            cityName: targetPlace.name,
-            enName: targetPlace.enName,
-            flag: targetPlace.flag,
-            lat: targetPlace.lat,
-            lon: targetPlace.lon,
-            online: true,
-            uploadBps: 0,
-            downloadBps: 0,
-            totalBps: 0,
-            targetHosts: [hostLabel],
-          });
-        } else if (existingTarget.targetHosts && !existingTarget.targetHosts.includes(hostLabel)) {
-          existingTarget.targetHosts.push(hostLabel);
-        }
-
-        if (!seenTargetCitiesForRule.has(tKey)) {
-          seenTargetCitiesForRule.add(tKey);
-          const ruleRate = rule.enabled ? ruleRateMap.get(rule.id) : undefined;
-          if (ruleRate) {
-            const tEp = endpointMap.get(tKey)!;
-            tEp.uploadBps += ruleRate.upload_bps;
-            tEp.downloadBps += ruleRate.download_bps;
-            tEp.totalBps = tEp.uploadBps + tEp.downloadBps;
+        for (const target of rule.targets) {
+          if (!target.enabled) continue;
+          const targetPlace = resolveGeoFromText(target.host);
+          if (!targetPlace) continue;
+          if (targetPlace.id === leafGeo.placeId) continue;
+          if (
+            Math.abs(targetPlace.lat - leafGeo.lat) <= 0.35 &&
+            Math.abs(targetPlace.lon - leafGeo.lon) <= 0.35
+          ) {
+            continue;
           }
-          addDirectedHop(`node:${leafNodeId}`, tKey, rule, leafNodeId, undefined, hostLabel);
+
+          const tKey = `target:${targetPlace.id}`;
+          const existingTarget = endpointMap.get(tKey);
+          const hostLabel = `${target.host}:${target.port}`;
+          if (!existingTarget) {
+            endpointMap.set(tKey, {
+              key: tKey,
+              kind: 'target',
+              label: `${targetPlace.name}`,
+              cityName: targetPlace.name,
+              enName: targetPlace.enName,
+              flag: targetPlace.flag,
+              lat: targetPlace.lat,
+              lon: targetPlace.lon,
+              online: true,
+              uploadBps: 0,
+              downloadBps: 0,
+              totalBps: 0,
+              targetHosts: [hostLabel],
+            });
+          } else if (existingTarget.targetHosts && !existingTarget.targetHosts.includes(hostLabel)) {
+            existingTarget.targetHosts.push(hostLabel);
+          }
+
+          if (!seenTargetCitiesForRule.has(tKey)) {
+            seenTargetCitiesForRule.add(tKey);
+            const ruleRate = rule.enabled ? ruleRateMap.get(rule.id) : undefined;
+            if (ruleRate) {
+              const tEp = endpointMap.get(tKey)!;
+              tEp.uploadBps += ruleRate.upload_bps;
+              tEp.downloadBps += ruleRate.download_bps;
+              tEp.totalBps = tEp.uploadBps + tEp.downloadBps;
+            }
+          }
+          addDirectedHop(
+            `node:${leafEp.node_id}`,
+            tKey,
+            rule,
+            leafEp.node_id,
+            undefined,
+            hostLabel,
+          );
         }
       }
     }
@@ -814,27 +840,31 @@ export function GlobalTrafficMapCard({
     if (!selectedNode) return [];
     const nodeById = new Map(nodes.map((n) => [n.id, n]));
     return rules
-      .filter(
-        (r) =>
-          r.entry_node_id === selectedNode.id ||
-          (r.mode === 'ix_chain' && r.exit_node_id === selectedNode.id) ||
-          r.egress_node_id === selectedNode.id,
-      )
+      .filter((r) => getRuleNodeIds(r).includes(selectedNode.id))
       .map((r) => {
         const rate = ruleRateMap.get(r.id);
         const totalBps = (rate?.upload_bps ?? 0) + (rate?.download_bps ?? 0);
-        let nextNodeId: number | undefined;
-        let peerLabel = '';
-        if (r.entry_node_id === selectedNode.id) {
-          nextNodeId =
-            r.mode === 'ix_chain' && r.exit_node_id
-              ? r.exit_node_id
-              : r.egress_node_id ?? undefined;
-          peerLabel = nextNodeId ? `→ ${nodeById.get(nextNodeId)?.name ?? `#${nextNodeId}`}` : '直连目标';
-        } else if (r.mode === 'ix_chain' && r.exit_node_id === selectedNode.id) {
-          nextNodeId = r.egress_node_id ?? undefined;
-          peerLabel = nextNodeId ? `→ ${nodeById.get(nextNodeId)?.name ?? `#${nextNodeId}`}` : 'IX 落地';
-        } else {
+        const stages = getRuleStages(r);
+        const stageIdx = stages.findIndex((st) =>
+          st.nodes.some((ep) => ep.node_id === selectedNode.id),
+        );
+        const curStage = stageIdx >= 0 ? stages[stageIdx] : undefined;
+        const nextStage = stageIdx >= 0 ? stages[stageIdx + 1] : undefined;
+        const nextEps = nextStage ? getEnabledStageNodes(nextStage) : [];
+        const nextNodeId = nextEps[0]?.node_id;
+
+        let peerLabel = '节点落地';
+        if (nextNodeId) {
+          const nextName = nodeById.get(nextNodeId)?.name ?? `#${nextNodeId}`;
+          peerLabel =
+            nextEps.length > 1
+              ? `→ ${nextName} (+${nextEps.length - 1})`
+              : `→ ${nextName}`;
+        } else if (curStage?.kind === 'entry') {
+          peerLabel = '直连目标';
+        } else if (curStage?.kind === 'exit') {
+          peerLabel = 'IX 落地';
+        } else if (curStage?.kind === 'egress1' || curStage?.kind === 'egress2') {
           peerLabel = '出口落地';
         }
         const firstTarget = r.targets.find((t) => t.enabled);

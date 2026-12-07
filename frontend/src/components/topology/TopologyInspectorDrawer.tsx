@@ -19,6 +19,7 @@ import {
   latencyStatusLabel,
   latencyStatusTextColor,
 } from '../../utils/latency';
+import { lbStrategyLabel } from '../../utils/ruleHops';
 import { Badge, Drawer, HealthIndicator } from '../ui';
 import { LatencyHistoryChart } from './LatencyHistoryChart';
 import type { TopoEdge, TopoModel, TopoNode, TopoRoute, TopoSelection } from './types';
@@ -129,6 +130,9 @@ function EdgeInspectorBody({
           <Badge tone="warn">同节点对参考 (规则 #{lat.inferredFromRuleId})</Badge>
         )}
         <Badge tone="neutral">{edge.rules.length} 条规则共用此跳</Badge>
+        {edge.stageStrategy && (
+          <Badge tone="accent">调度 · {lbStrategyLabel(edge.stageStrategy)}</Badge>
+        )}
       </div>
 
       {/* Metrics grid */}
@@ -463,8 +467,8 @@ function NodeInspectorBody({
         <div className="text-[11.5px] font-mono text-[var(--text-muted)]">
           累计节点规则流量统计请以节点列表及监控面板为准 · 节点版本 {nv.node_version || '未知'} ·{' '}
           {formatBytes(
-            relatedRoutes.reduce(
-              (acc, rt) => acc + rt.rule.upload_bytes + rt.rule.download_bytes,
+            Array.from(new Map(relatedRoutes.map((rt) => [rt.rule.id, rt.rule])).values()).reduce(
+              (acc, r) => acc + r.upload_bytes + r.download_bytes,
               0,
             ),
           )}

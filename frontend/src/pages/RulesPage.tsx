@@ -41,6 +41,15 @@ import {
   worstHealthLevel,
 } from '../utils/format';
 import {
+  getEgressStages,
+  getEnabledStageNodes,
+  getRuleNodeIds,
+  getRuleStages,
+  lbStrategyLabel,
+  resolveStageHopHost,
+  ruleTopologyBadgeLabel,
+} from '../utils/ruleHops';
+import {
   BatchDiagnoseModal,
   BatchImportDrawer,
   BatchReplaceTargetsModal,
@@ -77,18 +86,6 @@ const RULE_GROUP_RANK: Record<RuleGroup, number> = {
   other: 4,
 };
 
-function resolveEntryHost(node: NodeView | undefined): string {
-  return node?.public_ip?.trim() || node?.private_ip?.trim() || '';
-}
-
-function resolveIxHost(node: NodeView | undefined): string {
-  return node?.private_ip?.trim() || node?.public_ip?.trim() || '';
-}
-
-function resolveEgressHost(node: NodeView | undefined): string {
-  return node?.public_ip?.trim() || node?.private_ip?.trim() || '';
-}
-
 function formatEndpoint(host: string, port: number | null | undefined): string {
   const clean = host.trim();
   if (!clean) {
@@ -110,25 +107,24 @@ function protocolMatchesListenerError(ruleProto: Protocol, errProto: string): bo
 
 function computeRuleSyncMeta(
   rule: ForwardRule,
-  entry: NodeView | undefined,
-  exit: NodeView | undefined,
-  egress: NodeView | undefined,
+  nodeMap: Map<number, NodeView>,
   currentRevision?: number,
 ): { tone: BadgeTone; label: string; tooltip: string; hasIssue: boolean } | null {
   if (!rule.enabled) return null;
 
-  const hops: { node: NodeView | undefined; port: number | null; title: string }[] = [
-    { node: entry, port: rule.listen_port, title: '入口' },
-  ];
-  if (rule.mode === 'ix_chain') {
-    hops.push({ node: exit, port: rule.ix_port, title: 'IX 出口' });
-  }
-  if (rule.egress_node_id) {
-    hops.push({ node: egress, port: rule.egress_port, title: '出口' });
+  const hops: { node: NodeView | undefined; port: number; title: string }[] = [];
+  for (const stage of getRuleStages(rule)) {
+    for (const ep of getEnabledStageNodes(stage)) {
+      hops.push({
+        node: nodeMap.get(ep.node_id),
+        port: ep.port,
+        title: stage.label,
+      });
+    }
   }
 
   for (const h of hops) {
-    if (h.node && h.port) {
+    if (h.node && h.port > 0) {
       const err = h.node.listener_errors.find(
         (e) => e.port === h.port && protocolMatchesListenerError(rule.protocol, e.protocol),
       );
@@ -180,23 +176,19 @@ function computeRuleSyncMeta(
 
 function isRuleHavingIssue(
   rule: ForwardRule,
-  entry: NodeView | undefined,
-  exit: NodeView | undefined,
-  egress: NodeView | undefined,
+  nodeMap: Map<number, NodeView>,
   lat: RuleLatencyReport | undefined,
   currentRevision?: number,
 ): boolean {
   if (!rule.enabled) return false;
-  const sync = computeRuleSyncMeta(rule, entry, exit, egress, currentRevision);
+  const sync = computeRuleSyncMeta(rule, nodeMap, currentRevision);
   if (sync?.hasIssue) return true;
   if (lat && lat.samples > 0 && (lat.avg_ms === null || lat.loss_pct >= 2)) {
     return true;
   }
-  const healths = [
-    entry?.security_health?.level,
-    rule.mode === 'ix_chain' ? exit?.security_health?.level : undefined,
-    rule.egress_node_id ? egress?.security_health?.level : undefined,
-  ];
+  const healths = getRuleStages(rule).flatMap((st) =>
+    getEnabledStageNodes(st).map((ep) => nodeMap.get(ep.node_id)?.security_health?.level),
+  );
   return healths.some((lvl) => lvl === 'warn' || lvl === 'crit');
 }
 
@@ -355,23 +347,18 @@ function renderLatencyCell(lat: RuleLatencyReport | undefined, protocol: Protoco
 
 function renderRuleHealthCell(
   rule: ForwardRule,
-  entry: NodeView | undefined,
-  exit: NodeView | undefined,
-  egress: NodeView | undefined,
+  nodeMap: Map<number, NodeView>,
   lat: RuleLatencyReport | undefined,
 ) {
+  const stages = getRuleStages(rule);
   const pathOnline =
     rule.enabled &&
-    Boolean(entry?.online) &&
-    (rule.mode !== 'ix_chain' || Boolean(exit?.online)) &&
-    (!rule.egress_node_id || Boolean(egress?.online));
+    stages.every((st) =>
+      getEnabledStageNodes(st).every((ep) => Boolean(nodeMap.get(ep.node_id)?.online)),
+    );
   if (!pathOnline) {
     return <span className="text-[var(--text-muted)]">—</span>;
   }
-
-  const entryHealth = entry?.security_health ?? null;
-  const exitHealth = rule.mode === 'ix_chain' ? (exit?.security_health ?? null) : null;
-  const egressHealth = rule.egress_node_id ? (egress?.security_health ?? null) : null;
 
   let latLevel: HealthLevel | null = null;
   let latLine: string | null = null;
@@ -408,88 +395,53 @@ function renderRuleHealthCell(
     }
   }
 
-  if (rule.egress_node_id) {
-    if (!egressHealth && latLevel === null) {
-      return (
-        <HealthIndicator
-          state="pending"
-          labelOverride="待测"
-          tooltip="等待出口节点内核遥测与端内延迟采样上报"
-        />
-      );
-    }
-    const lines: string[] = [];
-    if (egressHealth) {
-      lines.push(
-        ...formatNodeHealthMetrics(egressHealth, `出口 ${egress?.name ?? ''}`.trim()),
-      );
-    }
-    if (latLine) {
-      lines.push(latLine);
-    }
-    if (exitHealth && exitHealth.level !== 'ok') {
-      const s = exitHealth.reasons.length > 0 ? exitHealth.reasons.join('；') : '异常';
-      lines.push(
-        `参考·IX 出口 ${exit?.name ?? ''} 当前${exitHealth.level === 'crit' ? '异常' : '警戒'}: ${s}`,
-      );
-    }
-    if (entryHealth && entryHealth.level !== 'ok') {
-      const s = entryHealth.reasons.length > 0 ? entryHealth.reasons.join('；') : '异常';
-      lines.push(
-        `参考·入口 ${entry?.name ?? ''} 当前${entryHealth.level === 'crit' ? '异常' : '警戒'}: ${s}`,
-      );
-    }
-    const combinedLevel = worstHealthLevel(egressHealth?.level, latLevel);
-    return <HealthIndicator state={combinedLevel} tooltip={lines.join('\n')} />;
-  }
+  const lastStage = stages[stages.length - 1];
+  const lastNodes = lastStage
+    ? getEnabledStageNodes(lastStage)
+        .map((ep) => nodeMap.get(ep.node_id))
+        .filter((n): n is NodeView => Boolean(n))
+    : [];
+  const lastHealths = lastNodes
+    .map((n) => ({ node: n, health: n.security_health ?? null }))
+    .filter((x): x is { node: NodeView; health: NonNullable<NodeView['security_health']> } =>
+      Boolean(x.health),
+    );
 
-  if (rule.mode === 'ix_chain') {
-    if (!exitHealth && latLevel === null) {
-      return (
-        <HealthIndicator
-          state="pending"
-          labelOverride="待测"
-          tooltip="等待 IX 出口节点内核遥测与端内延迟采样上报"
-        />
-      );
-    }
-    const lines: string[] = [];
-    if (exitHealth) {
-      lines.push(...formatNodeHealthMetrics(exitHealth, `IX 出口 ${exit?.name ?? ''}`.trim()));
-    }
-    if (latLine) {
-      lines.push(latLine);
-    }
-    if (entryHealth && entryHealth.level !== 'ok') {
-      const entrySummary =
-        entryHealth.reasons.length > 0 ? entryHealth.reasons.join('；') : '异常';
-      lines.push(
-        `参考·入口 ${entry?.name ?? ''} 当前${entryHealth.level === 'crit' ? '异常' : '警戒'}: ${entrySummary}`,
-      );
-    }
-    const combinedLevel = worstHealthLevel(exitHealth?.level, latLevel);
-    return <HealthIndicator state={combinedLevel} tooltip={lines.join('\n')} />;
-  }
-
-  if (!entryHealth && latLevel === null) {
+  if (lastHealths.length === 0 && latLevel === null) {
     return (
       <HealthIndicator
         state="pending"
         labelOverride="待测"
-        tooltip="等待节点内核安全遥测与端内延迟采样上报"
+        tooltip={`等待${lastStage?.label ?? '节点'}内核遥测与端内延迟采样上报`}
       />
     );
   }
 
   const lines: string[] = [];
-  if (entryHealth) {
-    lines.push(...formatNodeHealthMetrics(entryHealth, entry?.name?.trim()));
+  let combinedLevel: HealthLevel = latLevel ?? 'ok';
+  for (const { node, health } of lastHealths) {
+    combinedLevel = worstHealthLevel(combinedLevel, health.level);
+    lines.push(...formatNodeHealthMetrics(health, `${lastStage.label} ${node.name}`.trim()));
   }
   if (latLine) {
     lines.push(latLine);
   }
 
-  const combinedLevel = worstHealthLevel(entryHealth?.level, latLevel);
+  // Upstream stages non-ok health shown as reference
+  for (let i = stages.length - 2; i >= 0; i -= 1) {
+    const st = stages[i];
+    for (const ep of getEnabledStageNodes(st)) {
+      const n = nodeMap.get(ep.node_id);
+      const h = n?.security_health;
+      if (h && h.level !== 'ok') {
+        const s = h.reasons.length > 0 ? h.reasons.join('；') : '异常';
+        lines.push(
+          `参考·${st.label} ${n?.name ?? ''} 当前${h.level === 'crit' ? '异常' : '警戒'}: ${s}`,
+        );
+      }
+    }
+  }
+
   return <HealthIndicator state={combinedLevel} tooltip={lines.join('\n')} />;
 }
 
@@ -674,14 +626,7 @@ export function RulesPage({
   const issueCount = useMemo(
     () =>
       rules.filter((r) =>
-        isRuleHavingIssue(
-          r,
-          nodeMap.get(r.entry_node_id),
-          r.exit_node_id ? nodeMap.get(r.exit_node_id) : undefined,
-          r.egress_node_id ? nodeMap.get(r.egress_node_id) : undefined,
-          latencyMap.get(r.id),
-          currentRevision,
-        ),
+        isRuleHavingIssue(r, nodeMap, latencyMap.get(r.id), currentRevision),
       ).length,
     [rules, nodeMap, latencyMap, currentRevision],
   );
@@ -694,56 +639,36 @@ export function RulesPage({
       if (modeFilter !== 'all' && r.mode !== modeFilter) return false;
       const g = r.rule_group || 'other';
       if (groupFilter !== 'all' && g !== groupFilter) return false;
-      if (
-        filterNid !== null &&
-        r.entry_node_id !== filterNid &&
-        r.exit_node_id !== filterNid &&
-        r.egress_node_id !== filterNid
-      ) {
+      if (filterNid !== null && !getRuleNodeIds(r).includes(filterNid)) {
         return false;
       }
-
-      const entryNode = nodeMap.get(r.entry_node_id);
-      const exitNode = r.exit_node_id ? nodeMap.get(r.exit_node_id) : undefined;
-      const egressNode = r.egress_node_id ? nodeMap.get(r.egress_node_id) : undefined;
 
       if (statusFilter === 'enabled' && !r.enabled) return false;
       if (statusFilter === 'disabled' && r.enabled) return false;
       if (
         statusFilter === 'issue' &&
-        !isRuleHavingIssue(
-          r,
-          entryNode,
-          exitNode,
-          egressNode,
-          latencyMap.get(r.id),
-          currentRevision,
-        )
+        !isRuleHavingIssue(r, nodeMap, latencyMap.get(r.id), currentRevision)
       ) {
         return false;
       }
 
       if (!q) return true;
-      const entryName = entryNode?.name ?? '';
-      const exitName = exitNode?.name ?? '';
-      const egressName = egressNode?.name ?? '';
-      const entryHost = resolveEntryHost(entryNode);
-      const exitHost = resolveIxHost(exitNode);
-      const egressHost = resolveEgressHost(egressNode);
+      const stageSearchText = getRuleStages(r)
+        .flatMap((st) =>
+          st.nodes.map((ep) => {
+            const n = nodeMap.get(ep.node_id);
+            const host = resolveStageHopHost(st.kind, n);
+            return `${n?.name ?? ''} ${host} ${ep.port || ''} ${ep.outbound_ip ?? ''}`;
+          }),
+        )
+        .join(' ')
+        .toLowerCase();
       const targetsStr = r.targets.map((t) => `${t.host}:${t.port}`).join(' ');
       return (
         r.name.toLowerCase().includes(q) ||
         r.remark.toLowerCase().includes(q) ||
         ruleGroupLabel(g).toLowerCase().includes(q) ||
-        entryName.toLowerCase().includes(q) ||
-        exitName.toLowerCase().includes(q) ||
-        egressName.toLowerCase().includes(q) ||
-        entryHost.toLowerCase().includes(q) ||
-        exitHost.toLowerCase().includes(q) ||
-        egressHost.toLowerCase().includes(q) ||
-        String(r.listen_port).includes(q) ||
-        (r.ix_port ? String(r.ix_port).includes(q) : false) ||
-        (r.egress_port ? String(r.egress_port).includes(q) : false) ||
+        stageSearchText.includes(q) ||
         targetsStr.toLowerCase().includes(q)
       );
     });
@@ -844,6 +769,10 @@ export function RulesPage({
       egress_port: r.egress_port,
       egress_outbound_ip: r.egress_outbound_ip,
       egress_proxy_protocol: r.egress_proxy_protocol,
+      entry_hops: r.entry_hops,
+      exit_hops: r.exit_hops,
+      ix_load_balance_strategy: r.ix_load_balance_strategy,
+      egress_stages: r.egress_stages,
       targets: r.targets,
       load_balance_strategy: r.load_balance_strategy,
       proxy_protocol_send: r.proxy_protocol_send,
@@ -1338,25 +1267,14 @@ export function RulesPage({
                       </tr>
                     )}
                     {section.items.map((rule) => {
-                      const entry = nodeMap.get(rule.entry_node_id);
-                      const exit = rule.exit_node_id
-                        ? nodeMap.get(rule.exit_node_id)
-                        : undefined;
-                      const egress = rule.egress_node_id
-                        ? nodeMap.get(rule.egress_node_id)
-                        : undefined;
+                      const stages = getRuleStages(rule);
+                      const egressStages = getEgressStages(rule);
                       const enabledTargets = rule.targets.filter((t) => t.enabled);
-
-                      const entryHost = resolveEntryHost(entry);
-                      const exitHost = resolveIxHost(exit);
-                      const egressHost = resolveEgressHost(egress);
 
                       const checked = validSelectedIds.has(rule.id);
                       const syncMeta = computeRuleSyncMeta(
                         rule,
-                        entry,
-                        exit,
-                        egress,
+                        nodeMap,
                         currentRevision,
                       );
 
@@ -1395,13 +1313,7 @@ export function RulesPage({
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-1.5">
                               <Badge tone={rule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
-                                {rule.mode === 'ix_chain'
-                                  ? rule.egress_node_id
-                                    ? 'IX + 出口三跳'
-                                    : 'IX 专线'
-                                  : rule.egress_node_id
-                                    ? '通用 + 出口'
-                                    : '直连'}
+                                {ruleTopologyBadgeLabel(rule)}
                               </Badge>
                               <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
                               {rule.remark && (
@@ -1421,8 +1333,12 @@ export function RulesPage({
                               {rule.ix_proxy_protocol && (
                                 <Badge tone="ok">内网 PP v2</Badge>
                               )}
-                              {rule.egress_proxy_protocol && (
-                                <Badge tone="ok">出口 PP v2</Badge>
+                              {egressStages.map((st, idx) =>
+                                st.proxy_protocol ? (
+                                  <Badge key={`eg-pp-${idx}`} tone="ok">
+                                    {egressStages.length > 1 ? `出口${idx + 1} PP v2` : '出口 PP v2'}
+                                  </Badge>
+                                ) : null,
                               )}
                               {rule.proxy_protocol_send !== 'off' && (
                                 <Badge tone="warn">落地 PP {rule.proxy_protocol_send}</Badge>
@@ -1432,54 +1348,73 @@ export function RulesPage({
 
                           <td className="px-4 py-3 align-top font-mono text-[12px]">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <HopEndpointBox
-                                tone="neutral"
-                                nodeName={entry?.name ?? `#${rule.entry_node_id}`}
-                                port={rule.listen_port}
-                                host={entryHost}
-                                outboundIp={rule.entry_outbound_ip}
-                                outboundPrefix="出:"
-                                copied={copiedKey === `entry-${rule.id}`}
-                                onCopy={(ep) => handleCopyEndpoint(`entry-${rule.id}`, ep)}
-                              />
-
-                              {rule.mode === 'ix_chain' && exit && (
-                                <>
-                                  <ArrowRight
-                                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                                    strokeWidth={1.75}
-                                  />
-                                  <HopEndpointBox
-                                    tone="accent"
-                                    nodeName={exit.name}
-                                    port={rule.ix_port}
-                                    host={exitHost}
-                                    outboundIp={rule.exit_outbound_ip}
-                                    outboundPrefix="出:"
-                                    copied={copiedKey === `exit-${rule.id}`}
-                                    onCopy={(ep) => handleCopyEndpoint(`exit-${rule.id}`, ep)}
-                                  />
-                                </>
-                              )}
-
-                              {egress && (
-                                <>
-                                  <ArrowRight
-                                    className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                                    strokeWidth={1.75}
-                                  />
-                                  <HopEndpointBox
-                                    tone="ok"
-                                    nodeName={egress.name}
-                                    port={rule.egress_port}
-                                    host={egressHost}
-                                    outboundIp={rule.egress_outbound_ip}
-                                    outboundPrefix="出:"
-                                    copied={copiedKey === `egress-${rule.id}`}
-                                    onCopy={(ep) => handleCopyEndpoint(`egress-${rule.id}`, ep)}
-                                  />
-                                </>
-                              )}
+                              {stages.map((stage, stageIdx) => {
+                                const activeEps = getEnabledStageNodes(stage);
+                                const primaryEp = activeEps[0] ?? stage.nodes[0];
+                                if (!primaryEp) return null;
+                                const primaryNode = nodeMap.get(primaryEp.node_id);
+                                const primaryHost = resolveStageHopHost(stage.kind, primaryNode);
+                                const boxTone =
+                                  stage.kind === 'exit'
+                                    ? 'accent'
+                                    : stage.kind === 'egress1' || stage.kind === 'egress2'
+                                      ? 'ok'
+                                      : 'neutral';
+                                const extraNodes = stage.nodes.slice(1);
+                                const stageTooltip = stage.nodes
+                                  .map((ep, i) => {
+                                    const n = nodeMap.get(ep.node_id);
+                                    const h = resolveStageHopHost(stage.kind, n);
+                                    const ipInfo = ep.outbound_ip ? ` 出:${ep.outbound_ip}` : '';
+                                    const off = ep.enabled ? '' : ' [已停用]';
+                                    return `#${i + 1} ${n?.name ?? `#${ep.node_id}`} (${formatEndpoint(h, ep.port)}${ipInfo})${off}`;
+                                  })
+                                  .join('\n');
+                                return (
+                                  <Fragment key={`${stage.kind}-${stageIdx}`}>
+                                    {stageIdx > 0 && (
+                                      <div className="inline-flex items-center gap-1">
+                                        <ArrowRight
+                                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                                          strokeWidth={1.75}
+                                        />
+                                        {stage.nodes.length > 1 && (
+                                          <Badge tone="neutral">
+                                            {lbStrategyLabel(stage.strategy)}
+                                          </Badge>
+                                        )}
+                                      </div>
+                                    )}
+                                    <div className="inline-flex items-center gap-1">
+                                      <HopEndpointBox
+                                        tone={boxTone}
+                                        nodeName={primaryNode?.name ?? `#${primaryEp.node_id}`}
+                                        port={primaryEp.port}
+                                        host={primaryHost}
+                                        outboundIp={primaryEp.outbound_ip}
+                                        outboundPrefix="出:"
+                                        copied={copiedKey === `${stage.kind}-${rule.id}`}
+                                        onCopy={(ep) =>
+                                          handleCopyEndpoint(`${stage.kind}-${rule.id}`, ep)
+                                        }
+                                      />
+                                      {extraNodes.length > 0 && (
+                                        <span
+                                          title={stageTooltip}
+                                          style={{
+                                            backgroundColor: 'var(--bg-muted)',
+                                            borderColor: 'var(--border)',
+                                          }}
+                                          className="rounded-[2px] border px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] cursor-help"
+                                        >
+                                          +{extraNodes.length}
+                                          {stage.kind === 'entry' ? ' 并行' : ''}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </Fragment>
+                                );
+                              })}
 
                               <ArrowRight
                                 className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
@@ -1503,13 +1438,7 @@ export function RulesPage({
                           </td>
 
                           <td className="px-4 py-3 align-top text-center whitespace-nowrap">
-                            {renderRuleHealthCell(
-                              rule,
-                              entry,
-                              exit,
-                              egress,
-                              latencyMap.get(rule.id),
-                            )}
+                            {renderRuleHealthCell(rule, nodeMap, latencyMap.get(rule.id))}
                           </td>
 
                           <td className="px-4 py-3 align-top text-right font-mono text-[12px] tabular text-[var(--text-secondary)] whitespace-nowrap">
@@ -1610,13 +1539,7 @@ export function RulesPage({
                   诊断结果 (#{diagRule.id})
                 </h2>
                 <Badge tone={diagRule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
-                  {diagRule.mode === 'ix_chain'
-                    ? diagRule.egress_node_id
-                      ? 'IX + 出口三跳'
-                      : 'IX 双跳'
-                    : diagRule.egress_node_id
-                      ? '通用 + 出口双跳'
-                      : '单跳直连'}
+                  {ruleTopologyBadgeLabel(diagRule)}
                 </Badge>
                 <span className="truncate text-[12.5px] text-[var(--text-secondary)]">
                   {diagRule.name}
@@ -1644,47 +1567,63 @@ export function RulesPage({
                   {diagError}
                 </div>
               ) : diagResult ? (
-                <>
-                  <div className="space-y-2">
-                    <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                      入口诊断 (Inbound)
-                    </h3>
-                    <DiagHopCard hop={diagResult.inbound} />
-                  </div>
-
-                  {diagResult.outbounds.length > 0 && (
-                    <div className="space-y-2">
-                      <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                        出口诊断 (Outbounds)
-                      </h3>
-                      <div className="space-y-2.5">
-                        {diagResult.outbounds.map((hop) => (
-                          <DiagHopCard
-                            key={`${hop.hop_index}-${hop.node_id}`}
-                            hop={hop}
-                          />
-                        ))}
+                (() => {
+                  const allHops = [diagResult.inbound, ...diagResult.outbounds];
+                  const inboundHops = allHops.filter((h) => h.role === 'inbound');
+                  const relayHops = allHops.filter((h) => h.role !== 'inbound');
+                  return (
+                    <>
+                      <div className="space-y-2">
+                        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                          入口诊断 (Inbound{inboundHops.length > 1 ? ` ×${inboundHops.length}` : ''})
+                        </h3>
+                        <div className="space-y-2.5">
+                          {(inboundHops.length > 0 ? inboundHops : [diagResult.inbound]).map(
+                            (hop) => (
+                              <DiagHopCard
+                                key={`in-${hop.hop_index}-${hop.node_id}`}
+                                hop={hop}
+                              />
+                            ),
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  )}
 
-                  <div className="space-y-2">
-                    <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                      面板反馈 (Backend)
-                    </h3>
-                    <div
-                      style={{
-                        borderColor: 'var(--border)',
-                        backgroundColor: 'var(--bg-surface)',
-                      }}
-                      className="space-y-1 rounded-[4px] border px-4 py-3 font-mono text-[12.5px] text-[var(--text-primary)]"
-                    >
-                      <div>发出任务  {diagResult.backend.sent}</div>
-                      <div>发出失败  {diagResult.backend.failed}</div>
-                      <div>回收任务  {diagResult.backend.received}</div>
-                    </div>
-                  </div>
-                </>
+                      {relayHops.length > 0 && (
+                        <div className="space-y-2">
+                          <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                            出口 / 中转诊断 (Outbounds ×{relayHops.length})
+                          </h3>
+                          <div className="space-y-2.5">
+                            {relayHops.map((hop) => (
+                              <DiagHopCard
+                                key={`out-${hop.hop_index}-${hop.node_id}`}
+                                hop={hop}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="space-y-2">
+                        <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                          面板反馈 (Backend)
+                        </h3>
+                        <div
+                          style={{
+                            borderColor: 'var(--border)',
+                            backgroundColor: 'var(--bg-surface)',
+                          }}
+                          className="space-y-1 rounded-[4px] border px-4 py-3 font-mono text-[12.5px] text-[var(--text-primary)]"
+                        >
+                          <div>发出任务  {diagResult.backend.sent}</div>
+                          <div>发出失败  {diagResult.backend.failed}</div>
+                          <div>回收任务  {diagResult.backend.received}</div>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()
               ) : null}
             </div>
 

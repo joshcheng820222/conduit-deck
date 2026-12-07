@@ -42,6 +42,14 @@ import {
 } from '../utils/latency';
 import { TrafficQuotaRing } from '../components/TrafficQuotaRing';
 import { Badge, EmptyState } from '../components/ui';
+import {
+  getEgressStages,
+  getEnabledStageNodes,
+  getEntryHops,
+  getRuleNodeIds,
+  getRuleStages,
+  ruleTopologyBadgeLabel,
+} from '../utils/ruleHops';
 
 type FlowFilter = 'all' | 'active' | 'ix';
 
@@ -74,7 +82,7 @@ interface PlacedNode {
   node: NodeView;
   x: number;
   y: number;
-  column: 'left' | 'mid' | 'egress';
+  column: 'left' | 'mid' | 'egress1' | 'egress2';
   uploadBps: number;
   downloadBps: number;
 }
@@ -772,28 +780,23 @@ export function TrafficFlowPage({
     [nodes],
   );
 
-  // Enabled rules whose participating nodes are all online.
+  // Enabled rules whose enabled stage endpoints are all online.
   const onlineRules = useMemo(() => {
     return rules.filter((r) => {
       if (!r.enabled) return false;
-      const entry = nodeMap.get(r.entry_node_id);
-      if (!entry?.online) return false;
-      if (r.mode === 'ix_chain') {
-        const exit = r.exit_node_id ? nodeMap.get(r.exit_node_id) : undefined;
-        if (!exit?.online) return false;
-      }
-      if (r.egress_node_id) {
-        const egress = nodeMap.get(r.egress_node_id);
-        if (!egress?.online) return false;
-      }
-      return true;
+      return getRuleStages(r).every((st) =>
+        getEnabledStageNodes(st).every((ep) => Boolean(nodeMap.get(ep.node_id)?.online)),
+      );
     });
   }, [rules, nodeMap]);
 
   const filteredRules = useMemo(() => {
     if (filter === 'ix') {
       return onlineRules.filter(
-        (r) => r.mode === 'ix_chain' || Boolean(r.egress_node_id),
+        (r) =>
+          r.mode === 'ix_chain' ||
+          getEgressStages(r).length > 0 ||
+          getEntryHops(r).length > 1,
       );
     }
     if (filter === 'active') {
@@ -842,56 +845,68 @@ export function TrafficFlowPage({
       for (const n of onlineNodes) visibleNodeSet.add(n.id);
     } else {
       for (const r of filteredRules) {
-        visibleNodeSet.add(r.entry_node_id);
-        if (r.mode === 'ix_chain' && r.exit_node_id) {
-          visibleNodeSet.add(r.exit_node_id);
-        }
-        if (r.egress_node_id) {
-          visibleNodeSet.add(r.egress_node_id);
+        for (const nid of getRuleNodeIds(r)) {
+          visibleNodeSet.add(nid);
         }
       }
     }
 
     const visibleNodes = onlineNodes.filter((n) => visibleNodeSet.has(n.id));
     const ixExitIds = new Set<number>();
-    const egressUsedIds = new Set<number>();
+    const egress1UsedIds = new Set<number>();
+    const egress2UsedIds = new Set<number>();
     const entryUsedIds = new Set<number>();
     for (const r of filteredRules) {
-      entryUsedIds.add(r.entry_node_id);
-      if (r.mode === 'ix_chain' && r.exit_node_id) {
-        ixExitIds.add(r.exit_node_id);
-      }
-      if (r.egress_node_id) {
-        egressUsedIds.add(r.egress_node_id);
+      for (const st of getRuleStages(r)) {
+        for (const ep of getEnabledStageNodes(st)) {
+          if (st.kind === 'entry') entryUsedIds.add(ep.node_id);
+          else if (st.kind === 'exit') ixExitIds.add(ep.node_id);
+          else if (st.kind === 'egress1') egress1UsedIds.add(ep.node_id);
+          else egress2UsedIds.add(ep.node_id);
+        }
       }
     }
 
     const midRaw = visibleNodes.filter(
       (n) =>
         ixExitIds.has(n.id) ||
-        (n.role === 'exit' && !entryUsedIds.has(n.id) && !egressUsedIds.has(n.id)),
+        (n.role === 'exit' &&
+          !entryUsedIds.has(n.id) &&
+          !egress1UsedIds.has(n.id) &&
+          !egress2UsedIds.has(n.id)),
     );
     const midIdSet = new Set(midRaw.map((n) => n.id));
-    const egressRaw = visibleNodes.filter(
+    const egress1Raw = visibleNodes.filter(
       (n) =>
         !midIdSet.has(n.id) &&
-        (egressUsedIds.has(n.id) ||
-          (n.role === 'egress' && !entryUsedIds.has(n.id) && !ixExitIds.has(n.id))),
+        !entryUsedIds.has(n.id) &&
+        (egress1UsedIds.has(n.id) ||
+          (n.role === 'egress' && !ixExitIds.has(n.id) && !egress2UsedIds.has(n.id))),
     );
-    const egressIdSet = new Set(egressRaw.map((n) => n.id));
+    const egress1IdSet = new Set(egress1Raw.map((n) => n.id));
+    const egress2Raw = visibleNodes.filter(
+      (n) =>
+        !midIdSet.has(n.id) &&
+        !entryUsedIds.has(n.id) &&
+        !egress1IdSet.has(n.id) &&
+        egress2UsedIds.has(n.id),
+    );
+    const egress2IdSet = new Set(egress2Raw.map((n) => n.id));
     const leftRaw = visibleNodes.filter(
-      (n) => !midIdSet.has(n.id) && !egressIdSet.has(n.id),
+      (n) => !midIdSet.has(n.id) && !egress1IdSet.has(n.id) && !egress2IdSet.has(n.id),
     );
 
     // Order left column: multi-hop entry nodes at top, 1-hop direct-only/idle below
     // so 1-hop direct edges sit cleanly beneath intermediate column cards.
     const multiHopEntryIdSet = new Set(
       filteredRules
-        .filter((r) => r.mode === 'ix_chain' || Boolean(r.egress_node_id))
-        .map((r) => r.entry_node_id),
+        .filter((r) => r.mode === 'ix_chain' || getEgressStages(r).length > 0)
+        .flatMap((r) => getEntryHops(r).map((h) => h.node_id)),
     );
     const ixEntryIdSet = new Set(
-      filteredRules.filter((r) => r.mode === 'ix_chain').map((r) => r.entry_node_id),
+      filteredRules
+        .filter((r) => r.mode === 'ix_chain')
+        .flatMap((r) => getEntryHops(r).map((h) => h.node_id)),
     );
     const leftOrdered = [...leftRaw].sort((a, b) => {
       const aTier = ixEntryIdSet.has(a.id) ? 0 : multiHopEntryIdSet.has(a.id) ? 1 : 2;
@@ -901,77 +916,72 @@ export function TrafficFlowPage({
     });
 
     const hasMiddle = midRaw.length > 0;
-    const hasEgress = egressRaw.length > 0;
-    const colCount = 2 + (hasMiddle ? 1 : 0) + (hasEgress ? 1 : 0);
-    const cardW = colCount >= 4 ? 236 : colCount === 3 ? 248 : 268;
+    const hasEgress1 = egress1Raw.length > 0;
+    const hasEgress2 = egress2Raw.length > 0;
+    const colCount = 2 + (hasMiddle ? 1 : 0) + (hasEgress1 ? 1 : 0) + (hasEgress2 ? 1 : 0);
+    const cardW = colCount >= 5 ? 208 : colCount >= 4 ? 232 : colCount === 3 ? 248 : 268;
     const cardH = 104;
-    const targetW = colCount >= 4 ? 212 : colCount === 3 ? 224 : 244;
+    const targetW = colCount >= 5 ? 192 : colCount >= 4 ? 210 : colCount === 3 ? 224 : 244;
     const targetH = 74;
     const rowGap = 22;
     const topPad = 46;
     const bottomPad = 34;
 
-    const minWidth = colCount >= 4 ? 1320 : colCount === 3 ? 1080 : 860;
-    const maxCanvas = colCount >= 4 ? 1680 : 1440;
+    const minWidth = colCount >= 5 ? 1480 : colCount >= 4 ? 1320 : colCount === 3 ? 1080 : 860;
+    const maxCanvas = colCount >= 5 ? 1820 : colCount >= 4 ? 1680 : 1440;
     const svgWidth = Math.max(minWidth, Math.min(Math.round(canvasWidth), maxCanvas));
     const xLeft = 28;
     const xRight = svgWidth - targetW - 28;
+    const interCols: ('mid' | 'egress1' | 'egress2')[] = [];
+    if (hasMiddle) interCols.push('mid');
+    if (hasEgress1) interCols.push('egress1');
+    if (hasEgress2) interCols.push('egress2');
+
     let xMid = xLeft;
-    let xEgress = xLeft;
-    if (hasMiddle && hasEgress) {
-      const colGap = (svgWidth - 56 - 3 * cardW - targetW) / 3;
-      xMid = Math.round(xLeft + cardW + colGap);
-      xEgress = Math.round(xMid + cardW + colGap);
-    } else if (hasMiddle) {
-      xMid = Math.round((xLeft + cardW + xRight - cardW) / 2);
-      xEgress = xMid;
-    } else if (hasEgress) {
-      xEgress = Math.round((xLeft + cardW + xRight - cardW) / 2);
-      xMid = xEgress;
+    let xEgress1 = xLeft;
+    let xEgress2 = xLeft;
+    if (interCols.length > 0) {
+      const nodeColsTotal = interCols.length + 1;
+      const colGap = (svgWidth - 56 - nodeColsTotal * cardW - targetW) / nodeColsTotal;
+      interCols.forEach((ck, idx) => {
+        const cx = Math.round(xLeft + (idx + 1) * (cardW + colGap));
+        if (ck === 'mid') xMid = cx;
+        else if (ck === 'egress1') xEgress1 = cx;
+        else xEgress2 = cx;
+      });
     }
 
     const placedNodes = new Map<number, PlacedNode>();
 
-    // Place IX middle column nodes
-    const midSorted = [...midRaw].sort((a, b) => a.id - b.id);
-    midSorted.forEach((n, idx) => {
-      const rate = nodeRateMap.get(n.id) ?? { upload_bps: 0, download_bps: 0 };
-      placedNodes.set(n.id, {
-        node: n,
-        x: xMid,
-        y: topPad + idx * (cardH + rowGap),
-        column: 'mid',
-        uploadBps: rate.upload_bps,
-        downloadBps: rate.download_bps,
+    // Place intermediate columns
+    const placeColumn = (
+      items: NodeView[],
+      col: 'mid' | 'egress1' | 'egress2',
+      xCoord: number,
+    ): number => {
+      const sorted = [...items].sort((a, b) => a.id - b.id);
+      sorted.forEach((n, idx) => {
+        const rate = nodeRateMap.get(n.id) ?? { upload_bps: 0, download_bps: 0 };
+        placedNodes.set(n.id, {
+          node: n,
+          x: xCoord,
+          y: topPad + idx * (cardH + rowGap),
+          column: col,
+          uploadBps: rate.upload_bps,
+          downloadBps: rate.download_bps,
+        });
       });
-    });
-
-    const midBottomY =
-      midSorted.length > 0
-        ? topPad + midSorted.length * (cardH + rowGap) - rowGap
+      return sorted.length > 0
+        ? topPad + sorted.length * (cardH + rowGap) - rowGap
         : topPad;
+    };
 
-    // Place standalone egress column nodes
-    const egressSorted = [...egressRaw].sort((a, b) => a.id - b.id);
-    egressSorted.forEach((n, idx) => {
-      const rate = nodeRateMap.get(n.id) ?? { upload_bps: 0, download_bps: 0 };
-      placedNodes.set(n.id, {
-        node: n,
-        x: xEgress,
-        y: topPad + idx * (cardH + rowGap),
-        column: 'egress',
-        uploadBps: rate.upload_bps,
-        downloadBps: rate.download_bps,
-      });
-    });
+    const midBottomY = placeColumn(midRaw, 'mid', xMid);
+    const egress1BottomY = placeColumn(egress1Raw, 'egress1', xEgress1);
+    const egress2BottomY = placeColumn(egress2Raw, 'egress2', xEgress2);
 
-    const egressBottomY =
-      egressSorted.length > 0
-        ? topPad + egressSorted.length * (cardH + rowGap) - rowGap
-        : topPad;
-
-    const intermediateBottomY = Math.max(midBottomY, egressBottomY);
-    const hasIntermediate = hasMiddle || hasEgress;
+    const intermediateBottomY = Math.max(midBottomY, egress1BottomY, egress2BottomY);
+    const hasIntermediate = hasMiddle || hasEgress1 || hasEgress2;
 
     // Place left column nodes cleanly without 1-hop direct rules overlapping intermediate cards
     let leftCursorY = topPad;
@@ -994,7 +1004,7 @@ export function TrafficFlowPage({
       leftCursorY += cardH + rowGap;
     });
 
-    // Deduplicate landing targets (isolate loopback 127.0.0.1 per rule's final landing machine)
+    // Deduplicate landing targets (isolate loopback 127.0.0.1 per final landing machine)
     const targetMap = new Map<
       string,
       Omit<TargetBox, 'x' | 'y'> & { ixOrder: number; anchorY: number }
@@ -1006,43 +1016,45 @@ export function TrafficFlowPage({
         upload_bps: 0,
         download_bps: 0,
       };
-      const sourceNodeId =
-        rule.egress_node_id ??
-        (rule.mode === 'ix_chain' && rule.exit_node_id
-          ? rule.exit_node_id
-          : rule.entry_node_id);
-      const sourceNode = placedNodes.get(sourceNodeId);
-      const sourceName = sourceNode?.node.name ?? `#${sourceNodeId}`;
-      const isMultiHop = rule.mode === 'ix_chain' || Boolean(rule.egress_node_id);
+      const stages = getRuleStages(rule);
+      const lastStage = stages[stages.length - 1];
+      const leafEps = lastStage ? getEnabledStageNodes(lastStage) : [];
+      const isMultiHop = stages.length > 1;
+      const ruleTotalBps = rate.upload_bps + rate.download_bps;
+      const ruleTotalBytes = rule.upload_bytes + rule.download_bytes;
 
-      for (const target of rule.targets.filter((t) => t.enabled)) {
-        const loopback = isLoopbackHost(target.host);
-        const key = loopback
-          ? `local:${sourceNodeId}:${target.host}:${target.port}`
-          : `ext:${target.host}:${target.port}`;
-        const existing = targetMap.get(key);
-        const ruleTotalBps = rate.upload_bps + rate.download_bps;
-        const ruleTotalBytes = rule.upload_bytes + rule.download_bytes;
-        const anchorY = sourceNode ? sourceNode.y + cardH / 2 - targetH / 2 : topPad;
+      for (const leafEp of leafEps) {
+        const sourceNode = placedNodes.get(leafEp.node_id);
+        const sourceName = sourceNode?.node.name ?? `#${leafEp.node_id}`;
+        for (const target of rule.targets.filter((t) => t.enabled)) {
+          const loopback = isLoopbackHost(target.host);
+          const key = loopback
+            ? `local:${leafEp.node_id}:${target.host}:${target.port}`
+            : `ext:${target.host}:${target.port}`;
+          const existing = targetMap.get(key);
+          const anchorY = sourceNode ? sourceNode.y + cardH / 2 - targetH / 2 : topPad;
 
-        if (existing) {
-          existing.ruleIds.push(rule.id);
-          existing.totalBps += ruleTotalBps;
-          existing.totalBytes += ruleTotalBytes;
-          if (isMultiHop) existing.ixOrder = 0;
-        } else {
-          targetMap.set(key, {
-            key,
-            host: target.host,
-            port: target.port,
-            subLabel: loopback ? `${truncateText(sourceName, 14)} · 本机服务` : lbLabel(rule.load_balance_strategy),
-            ruleIds: [rule.id],
-            lbText: lbLabel(rule.load_balance_strategy),
-            totalBps: ruleTotalBps,
-            totalBytes: ruleTotalBytes,
-            ixOrder: isMultiHop ? 0 : 1,
-            anchorY,
-          });
+          if (existing) {
+            if (!existing.ruleIds.includes(rule.id)) {
+              existing.ruleIds.push(rule.id);
+              existing.totalBps += ruleTotalBps;
+              existing.totalBytes += ruleTotalBytes;
+            }
+            if (isMultiHop) existing.ixOrder = 0;
+          } else {
+            targetMap.set(key, {
+              key,
+              host: target.host,
+              port: target.port,
+              subLabel: loopback ? `${truncateText(sourceName, 14)} · 本机服务` : lbLabel(rule.load_balance_strategy),
+              ruleIds: [rule.id],
+              lbText: lbLabel(rule.load_balance_strategy),
+              totalBps: ruleTotalBps,
+              totalBytes: ruleTotalBytes,
+              ixOrder: isMultiHop ? 0 : 1,
+              anchorY,
+            });
+          }
         }
       }
     }
@@ -1103,6 +1115,13 @@ export function TrafficFlowPage({
       clearYBelow?: number;
     }
 
+    const colOrderRank: Record<PlacedNode['column'], number> = {
+      left: 0,
+      mid: 1,
+      egress1: 2,
+      egress2: 3,
+    };
+
     const rawEdges: RawEdge[] = [];
     for (const rule of filteredRules) {
       const rate = ruleRateMap.get(rule.id) ?? {
@@ -1110,224 +1129,98 @@ export function TrafficFlowPage({
         upload_bps: 0,
         download_bps: 0,
       };
-      const entryPlaced = placedNodes.get(rule.entry_node_id);
-      if (!entryPlaced) continue;
-      const egressPlaced = rule.egress_node_id
-        ? placedNodes.get(rule.egress_node_id)
-        : undefined;
+      const activeByStage = getRuleStages(rule)
+        .map((stage) => ({
+          stage,
+          eps: getEnabledStageNodes(stage),
+        }))
+        .filter((s) => s.eps.length > 0);
+      if (activeByStage.length === 0) continue;
 
-      if (rule.mode === 'ix_chain' && rule.exit_node_id) {
-        const exitPlaced = placedNodes.get(rule.exit_node_id);
-        if (!exitPlaced) continue;
-
-        rawEdges.push({
-          key: `hop1-${rule.id}`,
-          pairKey: `n:${entryPlaced.node.id}->n:${exitPlaced.node.id}`,
-          rule,
-          fromNodeId: entryPlaced.node.id,
-          toNodeId: exitPlaced.node.id,
-          x1: entryPlaced.x + cardW,
-          y1: entryPlaced.y + cardH / 2,
-          x2: exitPlaced.x,
-          y2: exitPlaced.y + cardH / 2,
-          portLabel: `:${rule.listen_port} → :${rule.ix_port ?? '—'}`,
-          rate,
-          latency: resolveHopLatency({
-            hopLatencies,
-            hopIndex,
-            rules,
-            rule,
-            fromNodeId: entryPlaced.node.id,
-            toNodeId: exitPlaced.node.id,
-          }),
-          tone: 'accent',
-        });
-
-        if (egressPlaced) {
-          rawEdges.push({
-            key: `hop2-${rule.id}`,
-            pairKey: `n:${exitPlaced.node.id}->n:${egressPlaced.node.id}`,
-            rule,
-            fromNodeId: exitPlaced.node.id,
-            toNodeId: egressPlaced.node.id,
-            x1: exitPlaced.x + cardW,
-            y1: exitPlaced.y + cardH / 2,
-            x2: egressPlaced.x,
-            y2: egressPlaced.y + cardH / 2,
-            portLabel: `:${rule.ix_port ?? '—'} → :${rule.egress_port ?? '—'}`,
-            rate,
-            latency: resolveHopLatency({
-              hopLatencies,
-              hopIndex,
-              rules,
-              rule,
-              fromNodeId: exitPlaced.node.id,
-              toNodeId: egressPlaced.node.id,
-            }),
-            tone: 'ok',
-          });
-
-          for (const t of rule.targets.filter((item) => item.enabled)) {
-            const loopback = isLoopbackHost(t.host);
-            const targetKey = loopback
-              ? `local:${egressPlaced.node.id}:${t.host}:${t.port}`
-              : `ext:${t.host}:${t.port}`;
-            const targetPlaced = placedTargets.get(targetKey);
-            if (!targetPlaced) continue;
-
+      for (let sIdx = 0; sIdx < activeByStage.length - 1; sIdx += 1) {
+        const fromStage = activeByStage[sIdx];
+        const toStage = activeByStage[sIdx + 1];
+        for (const fromEp of fromStage.eps) {
+          const fromPlaced = placedNodes.get(fromEp.node_id);
+          if (!fromPlaced) continue;
+          for (const toEp of toStage.eps) {
+            const toPlaced = placedNodes.get(toEp.node_id);
+            if (!toPlaced) continue;
+            const skipsColumn =
+              colOrderRank[toPlaced.column] - colOrderRank[fromPlaced.column] > 1;
             rawEdges.push({
-              key: `hop3-${rule.id}-${targetKey}`,
-              pairKey: `n:${egressPlaced.node.id}->t:${targetKey}`,
+              key: `hop-${rule.id}-s${sIdx}-${fromEp.node_id}-${toEp.node_id}`,
+              pairKey: `n:${fromEp.node_id}->n:${toEp.node_id}`,
               rule,
-              fromNodeId: egressPlaced.node.id,
-              toTargetKey: targetKey,
-              x1: egressPlaced.x + cardW,
-              y1: egressPlaced.y + cardH / 2,
-              x2: targetPlaced.x,
-              y2: targetPlaced.y + targetH / 2,
-              portLabel: `:${t.port}`,
+              fromNodeId: fromEp.node_id,
+              toNodeId: toEp.node_id,
+              x1: fromPlaced.x + cardW,
+              y1: fromPlaced.y + cardH / 2,
+              x2: toPlaced.x,
+              y2: toPlaced.y + cardH / 2,
+              portLabel: `:${fromEp.port} → :${toEp.port || '—'}`,
               rate,
               latency: resolveHopLatency({
                 hopLatencies,
                 hopIndex,
                 rules,
                 rule,
-                fromNodeId: egressPlaced.node.id,
-                target: `${t.host}:${t.port}`,
+                fromNodeId: fromEp.node_id,
+                toNodeId: toEp.node_id,
               }),
-              tone: 'ok',
-            });
-          }
-        } else {
-          for (const t of rule.targets.filter((item) => item.enabled)) {
-            const loopback = isLoopbackHost(t.host);
-            const targetKey = loopback
-              ? `local:${exitPlaced.node.id}:${t.host}:${t.port}`
-              : `ext:${t.host}:${t.port}`;
-            const targetPlaced = placedTargets.get(targetKey);
-            if (!targetPlaced) continue;
-
-            rawEdges.push({
-              key: `hop2-${rule.id}-${targetKey}`,
-              pairKey: `n:${exitPlaced.node.id}->t:${targetKey}`,
-              rule,
-              fromNodeId: exitPlaced.node.id,
-              toTargetKey: targetKey,
-              x1: exitPlaced.x + cardW,
-              y1: exitPlaced.y + cardH / 2,
-              x2: targetPlaced.x,
-              y2: targetPlaced.y + targetH / 2,
-              portLabel: `:${t.port}`,
-              rate,
-              latency: resolveHopLatency({
-                hopLatencies,
-                hopIndex,
-                rules,
-                rule,
-                fromNodeId: exitPlaced.node.id,
-                target: `${t.host}:${t.port}`,
-              }),
-              tone: 'ok',
+              tone: sIdx === 0 ? 'accent' : 'ok',
               clearYBelow:
-                hasEgress &&
-                Math.min(exitPlaced.y, targetPlaced.y) < egressBottomY + 10
-                  ? egressBottomY + 26
+                skipsColumn &&
+                hasIntermediate &&
+                Math.min(fromPlaced.y, toPlaced.y) < intermediateBottomY + 10
+                  ? intermediateBottomY + 26
                   : undefined,
             });
           }
         }
-      } else if (egressPlaced) {
-        rawEdges.push({
-          key: `hop1-${rule.id}`,
-          pairKey: `n:${entryPlaced.node.id}->n:${egressPlaced.node.id}`,
-          rule,
-          fromNodeId: entryPlaced.node.id,
-          toNodeId: egressPlaced.node.id,
-          x1: entryPlaced.x + cardW,
-          y1: entryPlaced.y + cardH / 2,
-          x2: egressPlaced.x,
-          y2: egressPlaced.y + cardH / 2,
-          portLabel: `:${rule.listen_port} → :${rule.egress_port ?? '—'}`,
-          rate,
-          latency: resolveHopLatency({
-            hopLatencies,
-            hopIndex,
-            rules,
-            rule,
-            fromNodeId: entryPlaced.node.id,
-            toNodeId: egressPlaced.node.id,
-          }),
-          tone: 'accent',
-          clearYBelow:
-            hasMiddle &&
-            Math.min(entryPlaced.y, egressPlaced.y) < midBottomY + 10
-              ? midBottomY + 26
-              : undefined,
-        });
+      }
 
+      const lastStage = activeByStage[activeByStage.length - 1];
+      for (const leafEp of lastStage.eps) {
+        const leafPlaced = placedNodes.get(leafEp.node_id);
+        if (!leafPlaced) continue;
+        const leafHasLaterCols =
+          (leafPlaced.column === 'left' && hasIntermediate) ||
+          (leafPlaced.column === 'mid' && (hasEgress1 || hasEgress2)) ||
+          (leafPlaced.column === 'egress1' && hasEgress2);
         for (const t of rule.targets.filter((item) => item.enabled)) {
           const loopback = isLoopbackHost(t.host);
           const targetKey = loopback
-            ? `local:${egressPlaced.node.id}:${t.host}:${t.port}`
+            ? `local:${leafEp.node_id}:${t.host}:${t.port}`
             : `ext:${t.host}:${t.port}`;
           const targetPlaced = placedTargets.get(targetKey);
           if (!targetPlaced) continue;
 
           rawEdges.push({
-            key: `hop2-${rule.id}-${targetKey}`,
-            pairKey: `n:${egressPlaced.node.id}->t:${targetKey}`,
+            key: `leaf-${rule.id}-${leafEp.node_id}-${targetKey}`,
+            pairKey: `n:${leafEp.node_id}->t:${targetKey}`,
             rule,
-            fromNodeId: egressPlaced.node.id,
+            fromNodeId: leafEp.node_id,
             toTargetKey: targetKey,
-            x1: egressPlaced.x + cardW,
-            y1: egressPlaced.y + cardH / 2,
+            x1: leafPlaced.x + cardW,
+            y1: leafPlaced.y + cardH / 2,
             x2: targetPlaced.x,
             y2: targetPlaced.y + targetH / 2,
-            portLabel: `:${t.port}`,
+            portLabel:
+              activeByStage.length === 1 ? `:${leafEp.port}` : `:${t.port}`,
             rate,
             latency: resolveHopLatency({
               hopLatencies,
               hopIndex,
               rules,
               rule,
-              fromNodeId: egressPlaced.node.id,
+              fromNodeId: leafEp.node_id,
               target: `${t.host}:${t.port}`,
             }),
-            tone: 'ok',
-          });
-        }
-      } else {
-        for (const t of rule.targets.filter((item) => item.enabled)) {
-          const loopback = isLoopbackHost(t.host);
-          const targetKey = loopback
-            ? `local:${entryPlaced.node.id}:${t.host}:${t.port}`
-            : `ext:${t.host}:${t.port}`;
-          const targetPlaced = placedTargets.get(targetKey);
-          if (!targetPlaced) continue;
-
-          rawEdges.push({
-            key: `direct-${rule.id}-${targetKey}`,
-            pairKey: `n:${entryPlaced.node.id}->t:${targetKey}`,
-            rule,
-            fromNodeId: entryPlaced.node.id,
-            toTargetKey: targetKey,
-            x1: entryPlaced.x + cardW,
-            y1: entryPlaced.y + cardH / 2,
-            x2: targetPlaced.x,
-            y2: targetPlaced.y + targetH / 2,
-            portLabel: `:${rule.listen_port}`,
-            rate,
-            latency: resolveHopLatency({
-              hopLatencies,
-              hopIndex,
-              rules,
-              rule,
-              fromNodeId: entryPlaced.node.id,
-              target: `${t.host}:${t.port}`,
-            }),
-            tone: 'accent',
+            tone: activeByStage.length === 1 ? 'accent' : 'ok',
             clearYBelow:
-              hasIntermediate && entryPlaced.y < intermediateBottomY + 10
+              leafHasLaterCols &&
+              Math.min(leafPlaced.y, targetPlaced.y) < intermediateBottomY + 10
                 ? intermediateBottomY + 26
                 : undefined,
           });
@@ -1386,14 +1279,16 @@ export function TrafficFlowPage({
       width: svgWidth,
       height: Math.max(240, Math.ceil(maxBottom)),
       hasMiddle,
-      hasEgress,
+      hasEgress1,
+      hasEgress2,
       cardW,
       cardH,
       targetW,
       targetH,
       xLeft,
       xMid,
-      xEgress,
+      xEgress1,
+      xEgress2,
       xRight,
       nodes: Array.from(placedNodes.values()),
       targets: Array.from(placedTargets.values()),
@@ -1420,38 +1315,25 @@ export function TrafficFlowPage({
       const firstTarget = r.targets.find((t) => t.enabled);
       const targetStr = firstTarget ? `${firstTarget.host}:${firstTarget.port}` : undefined;
       const hops: ResolvedHopLatency[] = [];
-      if (r.mode === 'ix_chain' && r.exit_node_id) {
-        hops.push(
-          resolveHopLatency({
-            hopLatencies,
-            hopIndex,
-            rules,
-            rule: r,
-            fromNodeId: r.entry_node_id,
-            toNodeId: r.exit_node_id,
-          }),
-        );
-        if (r.egress_node_id) {
-          hops.push(
-            resolveHopLatency({
-              hopLatencies,
-              hopIndex,
-              rules,
-              rule: r,
-              fromNodeId: r.exit_node_id,
-              toNodeId: r.egress_node_id,
-            }),
-          );
-          hops.push(
-            resolveHopLatency({
-              hopLatencies,
-              hopIndex,
-              rules,
-              rule: r,
-              fromNodeId: r.egress_node_id,
-              target: targetStr,
-            }),
-          );
+      const stages = getRuleStages(r);
+      for (let sIdx = 0; sIdx < stages.length; sIdx += 1) {
+        const primaryFrom = getEnabledStageNodes(stages[sIdx])[0];
+        if (!primaryFrom) continue;
+        const nextStage = stages[sIdx + 1];
+        if (nextStage) {
+          const primaryTo = getEnabledStageNodes(nextStage)[0];
+          if (primaryTo) {
+            hops.push(
+              resolveHopLatency({
+                hopLatencies,
+                hopIndex,
+                rules,
+                rule: r,
+                fromNodeId: primaryFrom.node_id,
+                toNodeId: primaryTo.node_id,
+              }),
+            );
+          }
         } else {
           hops.push(
             resolveHopLatency({
@@ -1459,43 +1341,11 @@ export function TrafficFlowPage({
               hopIndex,
               rules,
               rule: r,
-              fromNodeId: r.exit_node_id,
+              fromNodeId: primaryFrom.node_id,
               target: targetStr,
             }),
           );
         }
-      } else if (r.egress_node_id) {
-        hops.push(
-          resolveHopLatency({
-            hopLatencies,
-            hopIndex,
-            rules,
-            rule: r,
-            fromNodeId: r.entry_node_id,
-            toNodeId: r.egress_node_id,
-          }),
-        );
-        hops.push(
-          resolveHopLatency({
-            hopLatencies,
-            hopIndex,
-            rules,
-            rule: r,
-            fromNodeId: r.egress_node_id,
-            target: targetStr,
-          }),
-        );
-      } else {
-        hops.push(
-          resolveHopLatency({
-            hopLatencies,
-            hopIndex,
-            rules,
-            rule: r,
-            fromNodeId: r.entry_node_id,
-            target: targetStr,
-          }),
-        );
       }
       const allKnown = hops.length > 0 && hops.every((h) => h.displayMs !== null && h.status !== 'unknown');
       const totalMs = allKnown
@@ -1775,15 +1625,27 @@ export function TrafficFlowPage({
                   IX 出口节点 ({graph.nodes.filter((n) => n.column === 'mid').length})
                 </text>
               )}
-              {graph.hasEgress && (
+              {graph.hasEgress1 && (
                 <text
-                  x={graph.xEgress}
+                  x={graph.xEgress1}
                   y={26}
                   fill="var(--text-muted)"
                   fontSize={11.5}
                   fontWeight={600}
                 >
-                  出口节点 ({graph.nodes.filter((n) => n.column === 'egress').length})
+                  {graph.hasEgress2 ? '出口 1 节点' : '出口节点'} (
+                  {graph.nodes.filter((n) => n.column === 'egress1').length})
+                </text>
+              )}
+              {graph.hasEgress2 && (
+                <text
+                  x={graph.xEgress2}
+                  y={26}
+                  fill="var(--text-muted)"
+                  fontSize={11.5}
+                  fontWeight={600}
+                >
+                  出口 2 节点 ({graph.nodes.filter((n) => n.column === 'egress2').length})
                 </text>
               )}
               <text
@@ -1953,7 +1815,8 @@ export function TrafficFlowPage({
                 const active = placed.uploadBps > 0 || placed.downloadBps > 0;
                 const isHovered = hoveredNodeId === n.id;
                 const isIxCol = placed.column === 'mid';
-                const isEgressCol = placed.column === 'egress';
+                const isEgressCol =
+                  placed.column === 'egress1' || placed.column === 'egress2';
                 const accentColor =
                   isIxCol || isEgressCol ? 'var(--ok)' : 'var(--accent)';
                 const ipLabel =
@@ -2157,14 +2020,19 @@ export function TrafficFlowPage({
               <span className="font-semibold text-[var(--text-primary)]">
                 {hoveredRule.name}
               </span>
+              <Badge tone={hoveredRule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
+                {ruleTopologyBadgeLabel(hoveredRule)}
+              </Badge>
               <Badge tone="neutral">{protocolLabel(hoveredRule.protocol)}</Badge>
               <span className="font-mono text-[var(--text-secondary)]">
-                入口出站 {hoveredRule.entry_outbound_ip ?? '默认'}
-                {hoveredRule.mode === 'ix_chain' &&
-                  ` · IX 出口 ${hoveredRule.exit_outbound_ip ?? '默认'}`}
-                {hoveredRule.egress_node_id
-                  ? ` · 出口出站 ${hoveredRule.egress_outbound_ip ?? '默认'}`
-                  : ''}
+                {getRuleStages(hoveredRule)
+                  .map((st) => {
+                    const ep = getEnabledStageNodes(st)[0] ?? st.nodes[0];
+                    const nName = nodeMap.get(ep?.node_id ?? 0)?.name ?? `#${ep?.node_id ?? 0}`;
+                    const multi = st.nodes.length > 1 ? `×${st.nodes.length}` : '';
+                    return `${st.label}:${nName}${multi}(出 ${ep?.outbound_ip ?? '默认'})`;
+                  })
+                  .join(' · ')}
               </span>
               {(() => {
                 const bd = ruleHopBreakdown.get(hoveredRule.id);
@@ -2372,18 +2240,22 @@ export function TrafficFlowPage({
                     const rate = ruleRateMap.get(r.id);
                     const down = rate?.download_bps ?? 0;
                     const up = rate?.upload_bps ?? 0;
-                    const entry = nodeMap.get(r.entry_node_id);
-                    const exit = r.exit_node_id ? nodeMap.get(r.exit_node_id) : undefined;
-                    const egress = r.egress_node_id
-                      ? nodeMap.get(r.egress_node_id)
-                      : undefined;
-                    const routeParts = [entry?.name ?? `#${r.entry_node_id}`];
-                    if (r.mode === 'ix_chain' && exit) routeParts.push(exit.name);
-                    if (egress) routeParts.push(egress.name);
+                    const stages = getRuleStages(r);
+                    const routeParts = stages.map((st) => {
+                      const primary = getEnabledStageNodes(st)[0] ?? st.nodes[0];
+                      const name =
+                        nodeMap.get(primary?.node_id ?? 0)?.name ??
+                        `#${primary?.node_id ?? 0}`;
+                      return st.nodes.length > 1
+                        ? `${name} (+${st.nodes.length - 1})`
+                        : name;
+                    });
                     const routeText =
                       routeParts.length > 1
                         ? routeParts.join(' → ')
                         : `${routeParts[0]} 直连`;
+                    const primaryEntryPort =
+                      getEntryHops(r)[0]?.port ?? r.listen_port;
                     const bd = ruleHopBreakdown.get(r.id);
 
                     return (
@@ -2398,7 +2270,7 @@ export function TrafficFlowPage({
                           </div>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
                             <span>
-                              {routeText} · :{r.listen_port}
+                              {routeText} · :{primaryEntryPort}
                             </span>
                             {bd && bd.totalMs !== null && (
                               <span

@@ -1,3 +1,4 @@
+import { Fragment } from 'react';
 import { ArrowRight } from 'lucide-react';
 import type { ForwardRule, HopLatencyReport, NodeView } from '../../api/types';
 import { formatBytes, lbLabel, protocolLabel } from '../../utils/format';
@@ -12,6 +13,14 @@ import {
   worstLatencyStatus,
   type ResolvedHopLatency,
 } from '../../utils/latency';
+import {
+  getEgressStages,
+  getEnabledStageNodes,
+  getRuleStages,
+  lbStrategyLabel,
+  resolveStageHopHost,
+  ruleTopologyBadgeLabel,
+} from '../../utils/ruleHops';
 import { Badge, type BadgeTone } from '../ui';
 
 interface TopologyAuditListProps {
@@ -95,63 +104,46 @@ export function TopologyAuditList({
 
           <div className="rd-surface divide-y divide-[var(--border)]">
             {ixRules.map((rule) => {
-              const entry = nodeMap.get(rule.entry_node_id);
-              const exit = rule.exit_node_id ? nodeMap.get(rule.exit_node_id) : undefined;
-              const egress = rule.egress_node_id
-                ? nodeMap.get(rule.egress_node_id)
-                : undefined;
-              const ixHopIp =
-                exit?.private_ip?.trim() || exit?.public_ip?.trim() || '未填地址';
-              const egressHopIp =
-                egress?.public_ip?.trim() || egress?.private_ip?.trim() || '未填地址';
+              const stages = getRuleStages(rule);
+              const egressStages = getEgressStages(rule);
               const activeTargets = rule.targets.filter((t) => t.enabled);
               const firstTarget = activeTargets[0];
 
-              const latEntryExit = resolveHopLatency({
-                hopLatencies,
-                hopIndex,
-                rules: allRules,
-                rule,
-                fromNodeId: rule.entry_node_id,
-                toNodeId: rule.exit_node_id ?? undefined,
-              });
-
-              const latExitNext = rule.exit_node_id
-                ? egress && rule.egress_node_id
-                  ? resolveHopLatency({
+              const hopLatList: ResolvedHopLatency[] = [];
+              for (let sIdx = 0; sIdx < stages.length; sIdx += 1) {
+                const st = stages[sIdx];
+                const primaryFrom = getEnabledStageNodes(st)[0];
+                if (!primaryFrom) continue;
+                const nextSt = stages[sIdx + 1];
+                if (nextSt) {
+                  const primaryTo = getEnabledStageNodes(nextSt)[0];
+                  if (primaryTo) {
+                    hopLatList.push(
+                      resolveHopLatency({
+                        hopLatencies,
+                        hopIndex,
+                        rules: allRules,
+                        rule,
+                        fromNodeId: primaryFrom.node_id,
+                        toNodeId: primaryTo.node_id,
+                      }),
+                    );
+                  }
+                } else {
+                  hopLatList.push(
+                    resolveHopLatency({
                       hopLatencies,
                       hopIndex,
                       rules: allRules,
                       rule,
-                      fromNodeId: rule.exit_node_id,
-                      toNodeId: rule.egress_node_id,
-                    })
-                  : resolveHopLatency({
-                      hopLatencies,
-                      hopIndex,
-                      rules: allRules,
-                      rule,
-                      fromNodeId: rule.exit_node_id,
+                      fromNodeId: primaryFrom.node_id,
                       target: firstTarget ? `${firstTarget.host}:${firstTarget.port}` : undefined,
-                    })
-                : undefined;
+                    }),
+                  );
+                }
+              }
 
-              const latEgressTarget =
-                egress && rule.egress_node_id
-                  ? resolveHopLatency({
-                      hopLatencies,
-                      hopIndex,
-                      rules: allRules,
-                      rule,
-                      fromNodeId: rule.egress_node_id,
-                      target: firstTarget ? `${firstTarget.host}:${firstTarget.port}` : undefined,
-                    })
-                  : undefined;
-
-              const hopList = [latEntryExit, latExitNext, latEgressTarget].filter(
-                (x): x is ResolvedHopLatency => Boolean(x),
-              );
-              const totalBadge = summarizeEndToEnd(hopList);
+              const totalBadge = summarizeEndToEnd(hopLatList);
 
               return (
                 <div
@@ -160,7 +152,7 @@ export function TopologyAuditList({
                   className="flex flex-wrap lg:flex-nowrap items-center gap-2.5 px-4 py-3.5 hover:bg-[var(--bg-muted)]/60 cursor-pointer transition-colors"
                 >
                   {/* Rule meta */}
-                  <div className="w-full lg:w-[205px] shrink-0 min-w-0">
+                  <div className="w-full lg:w-[215px] shrink-0 min-w-0">
                     <div className="flex items-center gap-2">
                       <span
                         className="h-2 w-2 shrink-0 rounded-full"
@@ -175,107 +167,106 @@ export function TopologyAuditList({
                       </span>
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-1 pl-4">
+                      <Badge tone="accent">{ruleTopologyBadgeLabel(rule)}</Badge>
                       <Badge tone="neutral">{protocolLabel(rule.protocol)}</Badge>
                       <Badge tone={totalBadge.tone} className="font-mono">
                         {totalBadge.text}
                       </Badge>
                       {rule.ix_proxy_protocol && <Badge tone="ok">内网 PP v2</Badge>}
-                      {rule.egress_proxy_protocol && <Badge tone="ok">出口 PP v2</Badge>}
-                    </div>
-                  </div>
-
-                  {/* Hop 1: Entry */}
-                  <div className="min-w-[185px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
-                    <div className="flex items-center justify-between text-[12px]">
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {entry?.name ?? `#${rule.entry_node_id}`}
-                      </span>
-                      <Badge tone={entry?.online ? 'ok' : 'err'}>
-                        {entry?.online ? '在线' : '离线'}
-                      </Badge>
-                    </div>
-                    <div className="mt-1 font-mono text-[12px] text-[var(--text-secondary)]">
-                      监听 {entry?.public_ip || '0.0.0.0'}:{rule.listen_port}
-                    </div>
-                    {rule.entry_outbound_ip && (
-                      <div className="mt-0.5 font-mono text-[11.5px] text-[var(--text-muted)]">
-                        专线出站源 IP: {rule.entry_outbound_ip}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="flex lg:flex-col items-center justify-center gap-1 shrink-0">
-                    <ArrowRight
-                      className="h-4 w-4 text-[var(--text-muted)]"
-                      strokeWidth={1.75}
-                    />
-                    <HopLatencyPill latency={latEntryExit} />
-                  </div>
-
-                  {/* Hop 2: IX Exit */}
-                  <div className="min-w-[185px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--accent-soft)]/50 px-3 py-2">
-                    <div className="flex items-center justify-between text-[12px]">
-                      <span className="font-medium text-[var(--text-primary)]">
-                        {exit?.name ?? `#${rule.exit_node_id}`}
-                      </span>
-                      <Badge tone={exit?.online ? 'ok' : 'err'}>
-                        {exit?.online ? '在线' : '离线'}
-                      </Badge>
-                    </div>
-                    <div className="mt-1 font-mono text-[12px] text-[var(--accent-soft-fg)]">
-                      中继 {ixHopIp}:{rule.ix_port}
-                    </div>
-                    <div className="mt-0.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
-                      出站源 IP: {rule.exit_outbound_ip ?? '系统默认路由'}
-                    </div>
-                  </div>
-
-                  {/* Optional Hop 3: Controlled Egress */}
-                  {egress && (
-                    <>
-                      {latExitNext && (
-                        <div className="flex lg:flex-col items-center justify-center gap-1 shrink-0">
-                          <ArrowRight
-                            className="h-4 w-4 text-[var(--text-muted)]"
-                            strokeWidth={1.75}
-                          />
-                          <HopLatencyPill latency={latExitNext} />
-                        </div>
+                      {egressStages.some((st) => st.proxy_protocol) && (
+                        <Badge tone="ok">出口 PP v2</Badge>
                       )}
-                      <div className="min-w-[185px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--ok-soft)]/50 px-3 py-2">
-                        <div className="flex items-center justify-between text-[12px]">
-                          <span className="font-medium text-[var(--text-primary)]">
-                            {egress.name}
-                          </span>
-                          <Badge tone={egress.online ? 'ok' : 'err'}>
-                            {egress.online ? '在线' : '离线'}
-                          </Badge>
-                        </div>
+                    </div>
+                  </div>
+
+                  {/* Multi-stage Hop Cards */}
+                  {stages.map((stage, stageIdx) => {
+                    const activeEps = getEnabledStageNodes(stage);
+                    const primaryEp = activeEps[0] ?? stage.nodes[0];
+                    if (!primaryEp) return null;
+                    const primaryNode = nodeMap.get(primaryEp.node_id);
+                    const host = resolveStageHopHost(stage.kind, primaryNode) || '未填地址';
+                    const boxBg =
+                      stage.kind === 'exit'
+                        ? 'bg-[var(--accent-soft)]/50'
+                        : stage.kind === 'egress1' || stage.kind === 'egress2'
+                          ? 'bg-[var(--ok-soft)]/50'
+                          : 'bg-[var(--bg-canvas)]';
+                    const addrClass =
+                      stage.kind === 'exit'
+                        ? 'text-[var(--accent-soft-fg)]'
+                        : stage.kind === 'egress1' || stage.kind === 'egress2'
+                          ? 'text-[var(--ok-soft-fg)]'
+                          : 'text-[var(--text-secondary)]';
+                    const prefix =
+                      stage.kind === 'entry'
+                        ? '监听'
+                        : stage.kind === 'exit'
+                          ? '中继'
+                          : '出口中继';
+                    const segLat = hopLatList[stageIdx];
+                    const multiNodes = stage.nodes.length > 1;
+                    return (
+                      <Fragment key={`${stage.kind}-${stageIdx}`}>
+                        {stageIdx > 0 && hopLatList[stageIdx - 1] && (
+                          <div className="flex lg:flex-col items-center justify-center gap-1 shrink-0">
+                            <ArrowRight
+                              className="h-4 w-4 text-[var(--text-muted)]"
+                              strokeWidth={1.75}
+                            />
+                            <HopLatencyPill latency={hopLatList[stageIdx - 1]} />
+                            {multiNodes && (
+                              <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                                {lbStrategyLabel(stage.strategy)}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         <div
-                          className="mt-1 font-mono text-[12px]"
-                          style={{ color: 'var(--ok-soft-fg)' }}
+                          className={`min-w-[175px] flex-1 rounded-[3px] border border-[var(--border)] ${boxBg} px-3 py-2`}
                         >
-                          出口中继 {egressHopIp}:{rule.egress_port}
+                          <div className="flex items-center justify-between gap-1 text-[12px]">
+                            <span className="truncate font-medium text-[var(--text-primary)]">
+                              {primaryNode?.name ?? `#${primaryEp.node_id}`}
+                              {multiNodes && (
+                                <span className="ml-1 font-mono text-[10.5px] text-[var(--text-muted)]">
+                                  +{stage.nodes.length - 1}
+                                </span>
+                              )}
+                            </span>
+                            <Badge tone={primaryNode?.online ? 'ok' : 'err'}>
+                              {primaryNode?.online ? '在线' : '离线'}
+                            </Badge>
+                          </div>
+                          <div className={`mt-1 font-mono text-[12px] ${addrClass}`}>
+                            {prefix} {host}:{primaryEp.port}
+                          </div>
+                          <div className="mt-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                            {multiNodes
+                              ? stage.nodes
+                                  .map(
+                                    (ep) =>
+                                      `${nodeMap.get(ep.node_id)?.name ?? `#${ep.node_id}`}:${ep.port}`,
+                                  )
+                                  .join(' / ')
+                              : `出站源 IP: ${primaryEp.outbound_ip ?? '系统默认路由'}`}
+                          </div>
                         </div>
-                        <div className="mt-0.5 font-mono text-[11.5px] text-[var(--text-secondary)]">
-                          出站源 IP: {rule.egress_outbound_ip ?? '系统默认路由'}
-                        </div>
-                      </div>
-                    </>
-                  )}
+                        {stageIdx === stages.length - 1 && segLat && (
+                          <div className="flex lg:flex-col items-center justify-center gap-1 shrink-0">
+                            <ArrowRight
+                              className="h-4 w-4 text-[var(--text-muted)]"
+                              strokeWidth={1.75}
+                            />
+                            <HopLatencyPill latency={segLat} />
+                          </div>
+                        )}
+                      </Fragment>
+                    );
+                  })}
 
                   {/* Final Targets */}
-                  <div className="flex lg:flex-col items-center justify-center gap-1 shrink-0">
-                    <ArrowRight
-                      className="h-4 w-4 text-[var(--text-muted)]"
-                      strokeWidth={1.75}
-                    />
-                    {(latEgressTarget ?? latExitNext) && (
-                      <HopLatencyPill latency={(latEgressTarget ?? latExitNext)!} />
-                    )}
-                  </div>
-
-                  <div className="min-w-[180px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
+                  <div className="min-w-[170px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
                     <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
                       <span>{lbLabel(rule.load_balance_strategy)}</span>
                       <span className="font-mono tabular">
@@ -305,44 +296,45 @@ export function TopologyAuditList({
 
           <div className="rd-surface divide-y divide-[var(--border)]">
             {directRules.map((rule) => {
-              const entry = nodeMap.get(rule.entry_node_id);
-              const egress = rule.egress_node_id
-                ? nodeMap.get(rule.egress_node_id)
-                : undefined;
+              const stages = getRuleStages(rule);
               const activeTargets = rule.targets.filter((t) => t.enabled);
               const firstTarget = activeTargets[0];
 
-              const lat1 = egress
-                ? resolveHopLatency({
-                    hopLatencies,
-                    hopIndex,
-                    rules: allRules,
-                    rule,
-                    fromNodeId: rule.entry_node_id,
-                    toNodeId: egress.id,
-                  })
-                : resolveHopLatency({
-                    hopLatencies,
-                    hopIndex,
-                    rules: allRules,
-                    rule,
-                    fromNodeId: rule.entry_node_id,
-                    target: firstTarget ? `${firstTarget.host}:${firstTarget.port}` : undefined,
-                  });
+              const hopLatList: ResolvedHopLatency[] = [];
+              for (let sIdx = 0; sIdx < stages.length; sIdx += 1) {
+                const st = stages[sIdx];
+                const primaryFrom = getEnabledStageNodes(st)[0];
+                if (!primaryFrom) continue;
+                const nextSt = stages[sIdx + 1];
+                if (nextSt) {
+                  const primaryTo = getEnabledStageNodes(nextSt)[0];
+                  if (primaryTo) {
+                    hopLatList.push(
+                      resolveHopLatency({
+                        hopLatencies,
+                        hopIndex,
+                        rules: allRules,
+                        rule,
+                        fromNodeId: primaryFrom.node_id,
+                        toNodeId: primaryTo.node_id,
+                      }),
+                    );
+                  }
+                } else {
+                  hopLatList.push(
+                    resolveHopLatency({
+                      hopLatencies,
+                      hopIndex,
+                      rules: allRules,
+                      rule,
+                      fromNodeId: primaryFrom.node_id,
+                      target: firstTarget ? `${firstTarget.host}:${firstTarget.port}` : undefined,
+                    }),
+                  );
+                }
+              }
 
-              const lat2 = egress
-                ? resolveHopLatency({
-                    hopLatencies,
-                    hopIndex,
-                    rules: allRules,
-                    rule,
-                    fromNodeId: egress.id,
-                    target: firstTarget ? `${firstTarget.host}:${firstTarget.port}` : undefined,
-                  })
-                : undefined;
-
-              const hopList = lat2 ? [lat1, lat2] : [lat1];
-              const totalBadge = summarizeEndToEnd(hopList);
+              const totalBadge = summarizeEndToEnd(hopLatList);
 
               return (
                 <div
@@ -371,36 +363,47 @@ export function TopologyAuditList({
                   </div>
 
                   <div className="lg:col-span-4 flex flex-wrap items-center gap-1.5 font-mono text-[12px] text-[var(--text-primary)]">
-                    <span>
-                      {entry?.name ?? `#${rule.entry_node_id}`}:{rule.listen_port}
-                      {rule.entry_outbound_ip && (
-                        <span className="ml-1.5 text-[var(--text-muted)]">
-                          [出:{rule.entry_outbound_ip}]
-                        </span>
-                      )}
-                    </span>
-                    {egress && (
-                      <>
-                        <ArrowRight
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                          strokeWidth={1.75}
-                        />
-                        <HopLatencyPill latency={lat1} />
-                        <ArrowRight
-                          className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-                          strokeWidth={1.75}
-                        />
-                        <span
-                          style={{
-                            backgroundColor: 'var(--ok-soft)',
-                            color: 'var(--ok-soft-fg)',
-                          }}
-                          className="rounded-[2px] px-2 py-0.5 font-medium"
-                        >
-                          {egress.name}:{rule.egress_port}
-                        </span>
-                      </>
-                    )}
+                    {stages.map((st, sIdx) => {
+                      const primaryEp = getEnabledStageNodes(st)[0] ?? st.nodes[0];
+                      if (!primaryEp) return null;
+                      const node = nodeMap.get(primaryEp.node_id);
+                      const isEgress = st.kind === 'egress1' || st.kind === 'egress2';
+                      return (
+                        <Fragment key={`${st.kind}-${sIdx}`}>
+                          {sIdx > 0 && hopLatList[sIdx - 1] && (
+                            <>
+                              <ArrowRight
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                                strokeWidth={1.75}
+                              />
+                              <HopLatencyPill latency={hopLatList[sIdx - 1]} />
+                              <ArrowRight
+                                className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
+                                strokeWidth={1.75}
+                              />
+                            </>
+                          )}
+                          <span
+                            style={
+                              isEgress
+                                ? {
+                                    backgroundColor: 'var(--ok-soft)',
+                                    color: 'var(--ok-soft-fg)',
+                                  }
+                                : undefined
+                            }
+                            className={
+                              isEgress
+                                ? 'rounded-[2px] px-2 py-0.5 font-medium'
+                                : undefined
+                            }
+                          >
+                            {node?.name ?? `#${primaryEp.node_id}`}:{primaryEp.port}
+                            {st.nodes.length > 1 && ` (+${st.nodes.length - 1})`}
+                          </span>
+                        </Fragment>
+                      );
+                    })}
                   </div>
 
                   <div className="lg:col-span-5 flex items-center justify-between gap-2 font-mono text-[12px]">
@@ -409,7 +412,9 @@ export function TopologyAuditList({
                         className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
                         strokeWidth={1.75}
                       />
-                      <HopLatencyPill latency={lat2 ?? lat1} />
+                      {hopLatList[hopLatList.length - 1] && (
+                        <HopLatencyPill latency={hopLatList[hopLatList.length - 1]} />
+                      )}
                       <ArrowRight
                         className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
                         strokeWidth={1.75}

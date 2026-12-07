@@ -1,7 +1,7 @@
-import type { ForwardRule, NodeView } from '../../api/types';
+import type { ForwardRule, LoadBalanceStrategy, NodeView } from '../../api/types';
 import type { LatencyStatus, ResolvedHopLatency } from '../../utils/latency';
 
-export type TopoColumnKey = 'entry' | 'exit' | 'egress' | 'target';
+export type TopoColumnKey = 'entry' | 'exit' | 'egress1' | 'egress2' | 'target';
 
 export type TopoCurveStyle = 'smooth' | 'orthogonal';
 
@@ -47,6 +47,7 @@ export interface TopoEdge {
   downloadBps: number;
   portSummary: string;
   tone: 'accent' | 'ok';
+  stageStrategy?: LoadBalanceStrategy;
 }
 
 export interface TopoRouteHop {
@@ -57,6 +58,7 @@ export interface TopoRouteHop {
   toTitle: string;
   portLabel: string;
   latency: ResolvedHopLatency;
+  stageStrategy?: LoadBalanceStrategy;
 }
 
 export interface TopoRoute {

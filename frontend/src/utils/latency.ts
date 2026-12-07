@@ -1,5 +1,6 @@
 import type { ForwardRule, HopLatencyPoint, HopLatencyReport } from '../api/types';
 import type { BadgeTone } from '../components/ui';
+import { getEnabledStageNodes, getRuleStages } from './ruleHops';
 
 export type LatencyStatus = 'good' | 'warn' | 'bad' | 'unknown';
 
@@ -170,15 +171,14 @@ function ruleHasDirectedNodeHop(
   fromNodeId: number,
   toNodeId: number,
 ): boolean {
-  if (rule.mode === 'ix_chain') {
-    if (rule.entry_node_id === fromNodeId && rule.exit_node_id === toNodeId) {
-      return true;
-    }
-    if (rule.exit_node_id === fromNodeId && rule.egress_node_id === toNodeId) {
-      return true;
-    }
-  } else if (rule.mode === 'direct') {
-    if (rule.entry_node_id === fromNodeId && rule.egress_node_id === toNodeId) {
+  const stages = getRuleStages(rule);
+  for (let i = 0; i < stages.length - 1; i++) {
+    const curNodes = getEnabledStageNodes(stages[i]);
+    const nextNodes = getEnabledStageNodes(stages[i + 1]);
+    if (
+      curNodes.some((ep) => ep.node_id === fromNodeId) &&
+      nextNodes.some((ep) => ep.node_id === toNodeId)
+    ) {
       return true;
     }
   }
@@ -186,10 +186,11 @@ function ruleHasDirectedNodeHop(
 }
 
 function ruleTargetsEndpoint(rule: ForwardRule, fromNodeId: number, target: string): boolean {
-  const leafNodeId =
-    rule.egress_node_id ??
-    (rule.mode === 'ix_chain' && rule.exit_node_id ? rule.exit_node_id : rule.entry_node_id);
-  if (leafNodeId !== fromNodeId) return false;
+  const stages = getRuleStages(rule);
+  const lastStage = stages[stages.length - 1];
+  if (!lastStage) return false;
+  const leafNodes = getEnabledStageNodes(lastStage);
+  if (!leafNodes.some((ep) => ep.node_id === fromNodeId)) return false;
   return rule.targets.some((t) => t.enabled && `${t.host}:${t.port}` === target);
 }
 

@@ -182,9 +182,49 @@ fn tool_error(msg: impl Into<String>) -> Value {
     })
 }
 
+fn hop_endpoint_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "node_id": { "type": "integer" },
+            "port": { "type": "integer" },
+            "outbound_ip": { "type": ["string", "null"] },
+            "enabled": { "type": "boolean" }
+        },
+        "required": ["node_id"]
+    })
+}
+
+fn egress_stage_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "nodes": {
+                "type": "array",
+                "items": hop_endpoint_schema()
+            },
+            "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+            "proxy_protocol": { "type": "boolean" }
+        },
+        "required": ["nodes"]
+    })
+}
+
+fn target_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "host": { "type": "string" },
+            "port": { "type": "integer" },
+            "enabled": { "type": "boolean" }
+        },
+        "required": ["host", "port"]
+    })
+}
+
 fn tool_definitions() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "get_overview",
             "description": "获取 ConduitDeck 面板运行总览：节点与规则统计、活跃连接数、累计流量、各规则端内 1.1.1.1 延迟，以及脱敏节点和规则快照。",
             "inputSchema": {
@@ -192,8 +232,8 @@ fn tool_definitions() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_nodes",
             "description": "列出所有纳管节点及其角色（entry/exit/relay/egress）、监听协议栈（ipv4/ipv6/dual）、在线状态、CPU/内存、连接数、安全健康度、上报网卡 IPv4 及端口异常（已脱敏 token 与代理密码）。",
             "inputSchema": {
@@ -204,8 +244,8 @@ fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "list_rules",
             "description": "列出所有专线或单跳直连转发规则，含分组（dedicated_only/with_landing/dns_relay/telegram_relay/other）、端口、目标、流量统计与端内延迟。",
             "inputSchema": {
@@ -219,8 +259,8 @@ fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "get_live_traffic",
             "description": "获取最近 10 分钟与当前的实时转发吞吐（字节/秒），按单条规则和单台节点拆分。",
             "inputSchema": {
@@ -228,8 +268,8 @@ fn tool_definitions() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "toggle_rule",
             "description": "启用或暂停指定 ID 的转发规则，并立即同步推送到入口与出口节点。（只读模式下禁止调用）",
             "inputSchema": {
@@ -240,10 +280,10 @@ fn tool_definitions() -> Value {
                 "required": ["rule_id"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "create_rule",
-            "description": "创建一条新的单跳直连或 IX 双跳专线转发规则，自动校端口冲突并实时推送到节点。（只读模式下禁止调用）",
+            "description": "创建一条支持多入口、多 IX 中继及最多 2 跳额外受控出口（每跳可独立配置故障转移或轮询负载均衡）的转发规则，自动校端口冲突并实时推送到节点。（只读模式下禁止调用）",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -256,64 +296,97 @@ fn tool_definitions() -> Value {
                     },
                     "entry_node_id": { "type": "integer" },
                     "listen_port": { "type": "integer", "description": "留空则从节点端口池自动分配" },
-                    "exit_node_id": { "type": "integer", "description": "IX 专线模式必填" },
+                    "entry_outbound_ip": { "type": "string" },
+                    "exit_node_id": { "type": "integer", "description": "IX 专线模式必填（或传入 exit_hops）" },
                     "ix_port": { "type": "integer", "description": "IX 专线中继端口，留空自动分配" },
+                    "exit_outbound_ip": { "type": "string" },
+                    "ix_proxy_protocol": { "type": "boolean" },
                     "egress_node_id": { "type": "integer", "description": "可选：追加一跳受控出口节点（2跳或3跳落地）" },
                     "egress_port": { "type": "integer", "description": "出口节点中继端口，留空自动分配" },
                     "egress_outbound_ip": { "type": "string", "description": "可选：出口节点出站源 IPv4" },
+                    "egress_proxy_protocol": { "type": "boolean" },
+                    "entry_hops": {
+                        "type": "array",
+                        "description": "可选：多前置入口节点列表（留空则兼容单入口参数）",
+                        "items": hop_endpoint_schema()
+                    },
+                    "exit_hops": {
+                        "type": "array",
+                        "description": "可选：多 IX 出口中继节点列表（ix_chain 模式使用）",
+                        "items": hop_endpoint_schema()
+                    },
+                    "ix_load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+                    "egress_stages": {
+                        "type": "array",
+                        "description": "可选：最多 2 跳额外受控出口段（每段支持多节点与独立调度策略）",
+                        "maxItems": 2,
+                        "items": egress_stage_schema()
+                    },
                     "targets": {
                         "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "host": { "type": "string" },
-                                "port": { "type": "integer" },
-                                "enabled": { "type": "boolean" }
-                            },
-                            "required": ["host", "port"]
-                        }
+                        "items": target_item_schema()
                     },
+                    "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+                    "proxy_protocol_send": { "type": "string", "enum": ["off", "v1", "v2"] },
                     "remark": { "type": "string" }
                 },
-                "required": ["name", "mode", "protocol", "entry_node_id", "targets"],
+                "required": ["name", "mode", "protocol", "targets"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "update_rule",
-            "description": "修改现有转发规则的名称、分组、启停状态、目标列表或备注。（只读模式下禁止调用）",
+            "description": "修改现有转发规则的名称、分组、启停状态、多跳节点与负载均衡策略、目标列表或备注。（只读模式下禁止调用）",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "rule_id": { "type": "integer" },
                     "name": { "type": "string" },
                     "enabled": { "type": "boolean" },
+                    "mode": { "type": "string", "enum": ["ix_chain", "direct"] },
+                    "protocol": { "type": "string", "enum": ["tcp", "udp", "tcp_udp"] },
                     "rule_group": {
                         "type": "string",
                         "enum": ["dedicated_only", "with_landing", "dns_relay", "telegram_relay", "other"]
                     },
+                    "entry_node_id": { "type": "integer" },
+                    "listen_port": { "type": "integer" },
+                    "entry_outbound_ip": { "type": ["string", "null"] },
+                    "exit_node_id": { "type": ["integer", "null"] },
+                    "ix_port": { "type": ["integer", "null"] },
+                    "exit_outbound_ip": { "type": ["string", "null"] },
+                    "ix_proxy_protocol": { "type": "boolean" },
                     "egress_node_id": { "type": ["integer", "null"], "description": "追加一跳出口节点 ID（传 null 取消追加跳）" },
                     "egress_port": { "type": ["integer", "null"], "description": "出口节点中继端口（传 null 自动分配）" },
                     "egress_outbound_ip": { "type": ["string", "null"] },
+                    "egress_proxy_protocol": { "type": "boolean" },
+                    "entry_hops": {
+                        "type": "array",
+                        "items": hop_endpoint_schema()
+                    },
+                    "exit_hops": {
+                        "type": "array",
+                        "items": hop_endpoint_schema()
+                    },
+                    "ix_load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+                    "egress_stages": {
+                        "type": "array",
+                        "maxItems": 2,
+                        "items": egress_stage_schema()
+                    },
                     "targets": {
                         "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "host": { "type": "string" },
-                                "port": { "type": "integer" },
-                                "enabled": { "type": "boolean" }
-                            },
-                            "required": ["host", "port"]
-                        }
+                        "items": target_item_schema()
                     },
+                    "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+                    "proxy_protocol_send": { "type": "string", "enum": ["off", "v1", "v2"] },
                     "remark": { "type": "string" }
                 },
                 "required": ["rule_id"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "delete_rule",
             "description": "删除指定 ID 的转发规则并通知节点释放监听端口。（只读模式下禁止调用）",
             "inputSchema": {
@@ -324,7 +397,7 @@ fn tool_definitions() -> Value {
                 "required": ["rule_id"],
                 "additionalProperties": false
             }
-        }
+        }),
     ])
 }
 
@@ -676,6 +749,10 @@ mod tests {
                 egress_port: None,
                 egress_outbound_ip: None,
                 egress_proxy_protocol: false,
+                entry_hops: Vec::new(),
+                exit_hops: Vec::new(),
+                ix_load_balance_strategy: Default::default(),
+                egress_stages: Vec::new(),
                 targets: vec![RuleTarget {
                     host: "1.1.1.1".into(),
                     port: 53,
