@@ -4,7 +4,7 @@ use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use conduit_deck_shared::models::RuleGroup;
+use conduit_deck_shared::models::{RuleGroup, MAX_EXTRA_EGRESS_STAGES};
 use conduit_deck_shared::protocol::{
     CreateRuleRequest, McpSettingsView, RuleLatencyReport, UpdateRuleRequest,
 };
@@ -203,7 +203,7 @@ fn egress_stage_schema() -> Value {
                 "type": "array",
                 "items": hop_endpoint_schema()
             },
-            "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+            "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin", "smart"] },
             "proxy_protocol": { "type": "boolean" }
         },
         "required": ["nodes"]
@@ -283,7 +283,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "create_rule",
-            "description": "创建一条支持多入口、多 IX 中继及最多 2 跳额外受控出口（每跳可独立配置故障转移或轮询负载均衡）的转发规则，自动校端口冲突并实时推送到节点。（只读模式下禁止调用）",
+            "description": format!("创建一条支持多入口、多 IX 中继及最多 {MAX_EXTRA_EGRESS_STAGES} 跳额外受控出口（每跳可独立配置故障转移、轮询或最低延迟智能选路）的转发规则，自动校端口冲突并实时推送到节点。（只读模式下禁止调用）"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -315,18 +315,18 @@ fn tool_definitions() -> Value {
                         "description": "可选：多 IX 出口中继节点列表（ix_chain 模式使用）",
                         "items": hop_endpoint_schema()
                     },
-                    "ix_load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+                    "ix_load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin", "smart"] },
                     "egress_stages": {
                         "type": "array",
-                        "description": "可选：最多 2 跳额外受控出口段（每段支持多节点与独立调度策略）",
-                        "maxItems": 2,
+                        "description": format!("可选：最多 {MAX_EXTRA_EGRESS_STAGES} 跳额外受控出口段（每段支持多节点与独立调度策略）"),
+                        "maxItems": MAX_EXTRA_EGRESS_STAGES,
                         "items": egress_stage_schema()
                     },
                     "targets": {
                         "type": "array",
                         "items": target_item_schema()
                     },
-                    "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+                    "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin", "smart"] },
                     "proxy_protocol_send": { "type": "string", "enum": ["off", "v1", "v2"] },
                     "remark": { "type": "string" }
                 },
@@ -368,17 +368,17 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": hop_endpoint_schema()
                     },
-                    "ix_load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+                    "ix_load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin", "smart"] },
                     "egress_stages": {
                         "type": "array",
-                        "maxItems": 2,
+                        "maxItems": MAX_EXTRA_EGRESS_STAGES,
                         "items": egress_stage_schema()
                     },
                     "targets": {
                         "type": "array",
                         "items": target_item_schema()
                     },
-                    "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin"] },
+                    "load_balance_strategy": { "type": "string", "enum": ["first", "failover", "round_robin", "smart"] },
                     "proxy_protocol_send": { "type": "string", "enum": ["off", "v1", "v2"] },
                     "remark": { "type": "string" }
                 },

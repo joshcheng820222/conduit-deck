@@ -240,6 +240,7 @@ pub enum LoadBalanceStrategy {
     First,
     Failover,
     RoundRobin,
+    Smart,
 }
 
 impl LoadBalanceStrategy {
@@ -248,6 +249,7 @@ impl LoadBalanceStrategy {
             Self::First => "first",
             Self::Failover => "failover",
             Self::RoundRobin => "round_robin",
+            Self::Smart => "smart",
         }
     }
 
@@ -255,6 +257,7 @@ impl LoadBalanceStrategy {
         match s {
             "failover" => Self::Failover,
             "round_robin" => Self::RoundRobin,
+            "smart" => Self::Smart,
             _ => Self::First,
         }
     }
@@ -320,7 +323,7 @@ impl RuleGroup {
     }
 }
 
-pub const MAX_EXTRA_EGRESS_STAGES: usize = 2;
+pub const MAX_EXTRA_EGRESS_STAGES: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleTarget {
@@ -750,5 +753,19 @@ mod tests {
         assert_eq!(parsed.ix_load_balance_strategy, LoadBalanceStrategy::First);
         assert!(parsed.egress_stages.is_empty());
         assert_eq!(parsed.effective_entry_hops().len(), 1);
+    }
+
+    #[test]
+    fn smart_strategy_serde_db_roundtrip_and_six_stage_cap() {
+        assert_eq!(MAX_EXTRA_EGRESS_STAGES, 6);
+        assert_eq!(LoadBalanceStrategy::Smart.as_str(), "smart");
+        assert_eq!(
+            LoadBalanceStrategy::from_db_str("smart"),
+            LoadBalanceStrategy::Smart
+        );
+        let serialized = serde_json::to_string(&LoadBalanceStrategy::Smart).unwrap();
+        assert_eq!(serialized, "\"smart\"");
+        let parsed: LoadBalanceStrategy = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(parsed, LoadBalanceStrategy::Smart);
     }
 }

@@ -11,7 +11,7 @@ export type RuleGroup =
   | 'telegram_relay'
   | 'other';
 export type Protocol = 'tcp' | 'udp' | 'tcp_udp';
-export type LoadBalanceStrategy = 'first' | 'failover' | 'round_robin';
+export type LoadBalanceStrategy = 'first' | 'failover' | 'round_robin' | 'smart';
 export type ProxyProtocolVersion = 'off' | 'v1' | 'v2';
 
 export interface NodeInterfaceInfo {

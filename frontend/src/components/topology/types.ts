@@ -1,7 +1,8 @@
 import type { ForwardRule, LoadBalanceStrategy, NodeView } from '../../api/types';
 import type { LatencyStatus, ResolvedHopLatency } from '../../utils/latency';
+import type { EgressStageKind } from '../../utils/ruleHops';
 
-export type TopoColumnKey = 'entry' | 'exit' | 'egress1' | 'egress2' | 'target';
+export type TopoColumnKey = 'entry' | 'exit' | EgressStageKind | 'target';
 
 export type TopoCurveStyle = 'smooth' | 'orthogonal';
 

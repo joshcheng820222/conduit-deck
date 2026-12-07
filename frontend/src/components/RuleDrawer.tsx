@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Plus, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   CreateRulePayload,
@@ -22,6 +22,7 @@ import {
   getExitHops,
   lbStrategyLabel,
   MAX_EXTRA_EGRESS_STAGES,
+  parseSemverSupportsSmart,
 } from '../utils/ruleHops';
 import { Drawer } from './ui';
 
@@ -834,6 +835,53 @@ export function RuleDrawer({
     }
   };
 
+  const outdatedForHops = (hops: HopDraft[]): NodeView[] => {
+    const out: NodeView[] = [];
+    const seen = new Set<number>();
+    for (const h of hops) {
+      if (!h.enabled || h.node_id <= 0 || seen.has(h.node_id)) continue;
+      seen.add(h.node_id);
+      const n = nodeMap.get(h.node_id);
+      if (n && !parseSemverSupportsSmart(n.node_version)) {
+        out.push(n);
+      }
+    }
+    return out;
+  };
+
+  const outdatedSmartNodes = useMemo(() => {
+    const map = new Map<number, NodeView>();
+    const addFrom = (hops: HopDraft[]) => {
+      for (const n of outdatedForHops(hops)) {
+        map.set(n.id, n);
+      }
+    };
+    if (mode === 'ix_chain' && ixLbStrategy === 'smart') {
+      addFrom(entryHops);
+    }
+    egressStages.forEach((st, idx) => {
+      if (st.load_balance_strategy === 'smart') {
+        const upstream =
+          idx === 0
+            ? mode === 'ix_chain'
+              ? exitHops
+              : entryHops
+            : egressStages[idx - 1].nodes;
+        addFrom(upstream);
+      }
+    });
+    if (lbStrategy === 'smart') {
+      const upstream =
+        egressStages.length > 0
+          ? egressStages[egressStages.length - 1].nodes
+          : mode === 'ix_chain'
+            ? exitHops
+            : entryHops;
+      addFrom(upstream);
+    }
+    return Array.from(map.values());
+  }, [mode, ixLbStrategy, entryHops, exitHops, egressStages, lbStrategy, nodeMap]);
+
   // Live chain preview items
   const chainPreviewSegments = useMemo(() => {
     const segs: { label: string; detail: string }[] = [];
@@ -877,7 +925,7 @@ export function RuleDrawer({
       open={open}
       onClose={onClose}
       title={editing ? `编辑规则 · ${editing.name}` : '新建转发规则'}
-      subtitle="支持多入口并行、多节点负载均衡与自动熔断切换（最多追加 2 级出口）"
+      subtitle={`支持多入口并行、多节点负载均衡与自动熔断切换（最多追加 ${MAX_EXTRA_EGRESS_STAGES} 级出口）`}
       footer={
         <>
           <button type="button" className="rd-btn-secondary" onClick={onClose}>
@@ -990,6 +1038,34 @@ export function RuleDrawer({
             ))}
           </div>
         </div>
+
+        {outdatedSmartNodes.length > 0 && (
+          <div
+            style={{
+              backgroundColor: 'var(--warn-soft)',
+              borderColor: 'var(--border)',
+              borderLeftColor: 'var(--warn)',
+              color: 'var(--warn-soft-fg)',
+            }}
+            className="flex items-start gap-2.5 rounded-[2px] border border-l-[3px] px-3 py-2.5 text-[12px]"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <div className="space-y-1">
+              <div className="font-semibold">
+                部分上游转发节点版本低于 v1.3.0，暂不支持「智能选路 (Smart)」
+              </div>
+              <div className="font-mono text-[11.5px]">
+                受影响节点：
+                {outdatedSmartNodes
+                  .map((n) => `${n.name} (${n.node_version ? `v${n.node_version.replace(/^[vV]/, '')}` : '版本未知'})`)
+                  .join('、')}
+              </div>
+              <div className="text-[11.5px] opacity-90">
+                可放心保存：面板会自动为旧版节点降级下发「故障转移 (Failover)」保障兼容；前往「节点管理」将上述节点升级至 v1.3.0+ 后会自动推送并激活最低延迟智能选路。
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-3 gap-3">
           <div className="col-span-2">
@@ -1137,7 +1213,13 @@ export function RuleDrawer({
                   <option value="first">仅主节点（仅使用第 1 个已启用节点）</option>
                   <option value="failover">故障转移（连续 3 次失败自动熔断 30s 切换）</option>
                   <option value="round_robin">轮询均衡（Round-Robin）</option>
+                  <option value="smart">智能选路 · 最低延迟（自动测速择优）</option>
                 </select>
+                {ixLbStrategy === 'smart' && outdatedForHops(entryHops).length > 0 && (
+                  <p className="mt-1 text-[11.5px] text-[var(--warn-soft-fg)]">
+                    提示：{outdatedForHops(entryHops).map((n) => n.name).join('、')} 低于 v1.3.0，将先以故障转移运行直至节点升级。
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1162,7 +1244,7 @@ export function RuleDrawer({
           </div>
         )}
 
-        {/* Stage 3..4: Optional Extra Egress Stages (0..=2) */}
+        {/* Optional Extra Egress Stages (0..=MAX_EXTRA_EGRESS_STAGES) */}
         <div
           style={{ borderColor: egressStages.length > 0 ? 'var(--ok)' : 'var(--border)' }}
           className="space-y-3 rounded-[3px] border p-4 transition-colors"
@@ -1174,7 +1256,7 @@ export function RuleDrawer({
               </div>
               <div className="mt-0.5 text-[11.5px] text-[var(--text-secondary)]">
                 {egressStages.length === 0
-                  ? '可按顺序追加 1–2 级「出口」落地阶段，每级独立配置多节点负载均衡与 PP v2。'
+                  ? `可按顺序追加 1–${MAX_EXTRA_EGRESS_STAGES} 级「出口」落地阶段，每级独立配置多节点负载均衡与 PP v2。`
                   : `当前已串联 ${egressStages.length} 级出口阶段（最多 ${MAX_EXTRA_EGRESS_STAGES} 级）。`}
               </div>
             </div>
@@ -1185,155 +1267,181 @@ export function RuleDrawer({
               className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-text)] hover:border-[var(--accent)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
             >
               <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-              {egressStages.length === 0
-                ? '添加出口阶段 1'
-                : egressStages.length === 1
-                  ? '追加出口阶段 2'
-                  : '已达 2 级上限'}
+              {egressStages.length < MAX_EXTRA_EGRESS_STAGES
+                ? egressStages.length === 0
+                  ? '添加出口跳 1'
+                  : `追加出口跳 ${egressStages.length + 1}`
+                : `已达 ${MAX_EXTRA_EGRESS_STAGES} 级上限`}
             </button>
           </div>
 
-          {egressStages.map((stage, stageIdx) => {
-            const canAddToStage = nextAvailableEgressNodeId > 0;
-            const prevStageLabel =
-              stageIdx === 0
-                ? mode === 'ix_chain'
-                  ? 'IX 出口段'
-                  : '入口段'
-                : `出口阶段 ${stageIdx}`;
-            return (
-              <div
-                key={stageIdx}
-                style={{
-                  borderColor: 'var(--border)',
-                  borderLeftColor: 'var(--ok)',
-                  backgroundColor: 'var(--bg-surface)',
-                }}
-                className="space-y-3 rounded-[3px] border border-l-[3px] p-3.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                      出口阶段 {stageIdx + 1}
-                    </span>
-                    {stage.nodes.length > 1 && (
-                      <span
-                        style={{
-                          backgroundColor: 'var(--ok-soft)',
-                          color: 'var(--ok-soft-fg)',
-                        }}
-                        className="rounded-[2px] px-1.5 py-0.5 text-[10.5px] font-mono font-medium"
-                      >
-                        {stage.nodes.length} 节点 · {lbStrategyLabel(stage.load_balance_strategy)}
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setEgressStages((prev) => prev.filter((_, i) => i !== stageIdx))
-                    }
-                    className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--err)] cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                    移除本阶段
-                  </button>
-                </div>
-
-                <HopEndpointList
-                  hops={stage.nodes}
-                  nodeMap={nodeMap}
-                  getOptionsForSlot={(slotIdx, curId) =>
-                    getEgressOptions(stageIdx, slotIdx, curId)
-                  }
-                  nodeLabel="出口节点"
-                  portLabel="出口中继端口"
-                  emptyOptionText="暂无可用「出口」角色节点"
-                  selectPromptText="请选择出口节点"
-                  outboundLabel="出口节点绑定源 IP（可选）"
-                  outboundHint="向外连接下一跳或落地目标时使用的源 IPv4；连 127.0.0.1 时自动跳过。"
-                  addLabel="添加同级负载出口节点"
-                  onChange={(nextNodes) =>
-                    setEgressStages((prev) =>
-                      prev.map((st, i) =>
-                        i === stageIdx ? { ...st, nodes: nextNodes } : st,
-                      ),
-                    )
-                  }
-                  onAdd={() => {
-                    if (!nextAvailableEgressNodeId) return;
-                    setEgressStages((prev) =>
-                      prev.map((st, i) =>
-                        i === stageIdx
-                          ? {
-                              ...st,
-                              nodes: [
-                                ...st.nodes,
-                                {
-                                  node_id: nextAvailableEgressNodeId,
-                                  port: '',
-                                  outbound_ip: '',
-                                  enabled: true,
-                                },
-                              ],
-                            }
-                          : st,
-                      ),
-                    );
-                  }}
-                  canAdd={canAddToStage}
-                />
-
-                <div>
-                  <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                    {prevStageLabel} → 出口阶段 {stageIdx + 1} 调度策略
-                  </label>
-                  <select
-                    className="rd-input"
-                    value={stage.load_balance_strategy}
-                    onChange={(e) => {
-                      const val = e.target.value as LoadBalanceStrategy;
-                      setEgressStages((prev) =>
-                        prev.map((st, i) =>
-                          i === stageIdx ? { ...st, load_balance_strategy: val } : st,
-                        ),
-                      );
+          {egressStages.length > 0 && (
+            <div
+              className={
+                egressStages.length > 2
+                  ? 'space-y-3 max-h-[540px] overflow-y-auto pr-1'
+                  : 'space-y-3'
+              }
+            >
+              {egressStages.map((stage, stageIdx) => {
+                const canAddToStage = nextAvailableEgressNodeId > 0;
+                const prevStageLabel =
+                  stageIdx === 0
+                    ? mode === 'ix_chain'
+                      ? 'IX 出口段'
+                      : '入口段'
+                    : `出口跳 ${stageIdx}`;
+                const stageUpstreamHops =
+                  stageIdx === 0
+                    ? mode === 'ix_chain'
+                      ? exitHops
+                      : entryHops
+                    : egressStages[stageIdx - 1].nodes;
+                const stageOutdatedNodes =
+                  stage.load_balance_strategy === 'smart'
+                    ? outdatedForHops(stageUpstreamHops)
+                    : [];
+                return (
+                  <div
+                    key={stageIdx}
+                    style={{
+                      borderColor: 'var(--border)',
+                      borderLeftColor: 'var(--ok)',
+                      backgroundColor: 'var(--bg-surface)',
                     }}
+                    className="space-y-3 rounded-[3px] border border-l-[3px] p-3.5"
                   >
-                    <option value="first">仅主节点（仅第 1 个已启用节点）</option>
-                    <option value="failover">故障转移（连续 3 次失败自动熔断 30s 切换）</option>
-                    <option value="round_robin">轮询均衡（Round-Robin）</option>
-                  </select>
-                </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                          出口跳 {stageIdx + 1}
+                        </span>
+                        {stage.nodes.length > 1 && (
+                          <span
+                            style={{
+                              backgroundColor: 'var(--ok-soft)',
+                              color: 'var(--ok-soft-fg)',
+                            }}
+                            className="rounded-[2px] px-1.5 py-0.5 text-[10.5px] font-mono font-medium"
+                          >
+                            {stage.nodes.length} 节点 · {lbStrategyLabel(stage.load_balance_strategy)}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEgressStages((prev) => prev.filter((_, i) => i !== stageIdx))
+                        }
+                        className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] hover:text-[var(--err)] cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        移除本阶段
+                      </button>
+                    </div>
 
-                {protocol !== 'udp' && (
-                  <label className="flex items-start gap-2.5 pt-0.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={stage.proxy_protocol}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
+                    <HopEndpointList
+                      hops={stage.nodes}
+                      nodeMap={nodeMap}
+                      getOptionsForSlot={(slotIdx, curId) =>
+                        getEgressOptions(stageIdx, slotIdx, curId)
+                      }
+                      nodeLabel="出口节点"
+                      portLabel="出口中继端口"
+                      emptyOptionText="暂无可用「出口」角色节点"
+                      selectPromptText="请选择出口节点"
+                      outboundLabel="出口节点绑定源 IP（可选）"
+                      outboundHint="向外连接下一跳或落地目标时使用的源 IPv4；连 127.0.0.1 时自动跳过。"
+                      addLabel="添加同级负载出口节点"
+                      onChange={(nextNodes) =>
                         setEgressStages((prev) =>
                           prev.map((st, i) =>
-                            i === stageIdx ? { ...st, proxy_protocol: checked } : st,
+                            i === stageIdx ? { ...st, nodes: nextNodes } : st,
+                          ),
+                        )
+                      }
+                      onAdd={() => {
+                        if (!nextAvailableEgressNodeId) return;
+                        setEgressStages((prev) =>
+                          prev.map((st, i) =>
+                            i === stageIdx
+                              ? {
+                                  ...st,
+                                  nodes: [
+                                    ...st.nodes,
+                                    {
+                                      node_id: nextAvailableEgressNodeId,
+                                      port: '',
+                                      outbound_ip: '',
+                                      enabled: true,
+                                    },
+                                  ],
+                                }
+                              : st,
                           ),
                         );
                       }}
-                      className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+                      canAdd={canAddToStage}
                     />
-                    <span>
-                      <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
-                        {prevStageLabel} → 出口阶段 {stageIdx + 1} 启用 PROXY protocol v2
-                      </span>
-                      <span className="block text-[11.5px] text-[var(--text-muted)]">
-                        开启后本阶段全部节点自动将上一跳所有节点的出站/公私网 IP 加入信任白名单。
-                      </span>
-                    </span>
-                  </label>
-                )}
-              </div>
-            );
-          })}
+
+                    <div>
+                      <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                        {prevStageLabel} → 出口跳 {stageIdx + 1} 调度策略
+                      </label>
+                      <select
+                        className="rd-input"
+                        value={stage.load_balance_strategy}
+                        onChange={(e) => {
+                          const val = e.target.value as LoadBalanceStrategy;
+                          setEgressStages((prev) =>
+                            prev.map((st, i) =>
+                              i === stageIdx ? { ...st, load_balance_strategy: val } : st,
+                            ),
+                          );
+                        }}
+                      >
+                        <option value="first">仅主节点（仅第 1 个已启用节点）</option>
+                        <option value="failover">故障转移（连续 3 次失败自动熔断 30s 切换）</option>
+                        <option value="round_robin">轮询均衡（Round-Robin）</option>
+                        <option value="smart">智能选路 · 最低延迟（自动测速择优）</option>
+                      </select>
+                      {stageOutdatedNodes.length > 0 && (
+                        <p className="mt-1 text-[11.5px] text-[var(--warn-soft-fg)]">
+                          提示：{stageOutdatedNodes.map((n) => n.name).join('、')} 低于 v1.3.0，将先以故障转移运行直至节点升级。
+                        </p>
+                      )}
+                    </div>
+
+                    {protocol !== 'udp' && (
+                      <label className="flex items-start gap-2.5 pt-0.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={stage.proxy_protocol}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setEgressStages((prev) =>
+                              prev.map((st, i) =>
+                                i === stageIdx ? { ...st, proxy_protocol: checked } : st,
+                              ),
+                            );
+                          }}
+                          className="mt-0.5 h-4 w-4 accent-[var(--accent)]"
+                        />
+                        <span>
+                          <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                            {prevStageLabel} → 出口跳 {stageIdx + 1} 启用 PROXY protocol v2
+                          </span>
+                          <span className="block text-[11.5px] text-[var(--text-muted)]">
+                            开启后本阶段全部节点自动将上一跳所有节点的出站/公私网 IP 加入信任白名单。
+                          </span>
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Final Targets */}
@@ -1427,7 +1535,30 @@ export function RuleDrawer({
                 <option value="first">主目标（仅第一个）</option>
                 <option value="failover">故障转移（自动熔断切换）</option>
                 <option value="round_robin">轮询均衡</option>
+                <option value="smart">智能选路 · 最低延迟</option>
               </select>
+              {lbStrategy === 'smart' &&
+                outdatedForHops(
+                  egressStages.length > 0
+                    ? egressStages[egressStages.length - 1].nodes
+                    : mode === 'ix_chain'
+                      ? exitHops
+                      : entryHops,
+                ).length > 0 && (
+                  <p className="mt-1 text-[11.5px] text-[var(--warn-soft-fg)]">
+                    提示：
+                    {outdatedForHops(
+                      egressStages.length > 0
+                        ? egressStages[egressStages.length - 1].nodes
+                        : mode === 'ix_chain'
+                          ? exitHops
+                          : entryHops,
+                    )
+                      .map((n) => n.name)
+                      .join('、')}{' '}
+                    低于 v1.3.0，将先以故障转移运行直至节点升级。
+                  </p>
+                )}
             </div>
             <div>
               <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">

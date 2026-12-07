@@ -46,6 +46,7 @@ import {
   getEnabledStageNodes,
   getRuleNodeIds,
   getRuleStages,
+  isEgressStageKind,
 } from '../../utils/ruleHops';
 import { isLandAt } from '../../utils/worldLandGrid';
 import { Badge } from '../ui';
@@ -864,7 +865,7 @@ export function GlobalTrafficMapCard({
           peerLabel = '直连目标';
         } else if (curStage?.kind === 'exit') {
           peerLabel = 'IX 落地';
-        } else if (curStage?.kind === 'egress1' || curStage?.kind === 'egress2') {
+        } else if (curStage && isEgressStageKind(curStage.kind)) {
           peerLabel = '出口落地';
         }
         const firstTarget = r.targets.find((t) => t.enabled);

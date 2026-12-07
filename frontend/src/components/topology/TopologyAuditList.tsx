@@ -17,6 +17,7 @@ import {
   getEgressStages,
   getEnabledStageNodes,
   getRuleStages,
+  isEgressStageKind,
   lbStrategyLabel,
   resolveStageHopHost,
   ruleTopologyBadgeLabel,
@@ -149,7 +150,7 @@ export function TopologyAuditList({
                 <div
                   key={rule.id}
                   onClick={() => onEditRule(rule)}
-                  className="flex flex-wrap lg:flex-nowrap items-center gap-2.5 px-4 py-3.5 hover:bg-[var(--bg-muted)]/60 cursor-pointer transition-colors"
+                  className={`flex flex-wrap ${stages.length > 4 ? '' : 'lg:flex-nowrap'} items-center gap-2.5 px-4 py-3.5 hover:bg-[var(--bg-muted)]/60 cursor-pointer transition-colors`}
                 >
                   {/* Rule meta */}
                   <div className="w-full lg:w-[215px] shrink-0 min-w-0">
@@ -189,13 +190,13 @@ export function TopologyAuditList({
                     const boxBg =
                       stage.kind === 'exit'
                         ? 'bg-[var(--accent-soft)]/50'
-                        : stage.kind === 'egress1' || stage.kind === 'egress2'
+                        : isEgressStageKind(stage.kind)
                           ? 'bg-[var(--ok-soft)]/50'
                           : 'bg-[var(--bg-canvas)]';
                     const addrClass =
                       stage.kind === 'exit'
                         ? 'text-[var(--accent-soft-fg)]'
-                        : stage.kind === 'egress1' || stage.kind === 'egress2'
+                        : isEgressStageKind(stage.kind)
                           ? 'text-[var(--ok-soft-fg)]'
                           : 'text-[var(--text-secondary)]';
                     const prefix =
@@ -367,7 +368,7 @@ export function TopologyAuditList({
                       const primaryEp = getEnabledStageNodes(st)[0] ?? st.nodes[0];
                       if (!primaryEp) return null;
                       const node = nodeMap.get(primaryEp.node_id);
-                      const isEgress = st.kind === 'egress1' || st.kind === 'egress2';
+                      const isEgress = isEgressStageKind(st.kind);
                       return (
                         <Fragment key={`${st.kind}-${sIdx}`}>
                           {sIdx > 0 && hopLatList[sIdx - 1] && (

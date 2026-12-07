@@ -88,13 +88,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = Arc::new(ControlClient::new(cfg.clone()));
     let prober = Arc::new(LatencyProber::new());
+    let smart_notify = manager.lock().await.smart_probe_notify();
 
     let ws_task = tokio::spawn(run_ws_loop(
         Arc::clone(&client),
         Arc::clone(&manager),
         cfg.cache_path.clone(),
     ));
-    let probe_task = tokio::spawn(run_probe_loop(Arc::clone(&manager), Arc::clone(&prober)));
+    let probe_task = tokio::spawn(run_probe_loop(
+        Arc::clone(&manager),
+        Arc::clone(&prober),
+        smart_notify,
+    ));
     let poll_task = tokio::spawn(run_poll_and_report_loop(
         Arc::clone(&client),
         Arc::clone(&manager),

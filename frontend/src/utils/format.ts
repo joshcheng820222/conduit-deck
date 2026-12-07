@@ -88,6 +88,8 @@ export function lbLabel(lb: LoadBalanceStrategy): string {
       return '故障转移';
     case 'round_robin':
       return '轮询';
+    case 'smart':
+      return '智能选路 (Smart)';
   }
 }
 

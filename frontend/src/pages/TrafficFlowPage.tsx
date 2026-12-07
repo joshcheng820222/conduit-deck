@@ -43,12 +43,16 @@ import {
 import { TrafficQuotaRing } from '../components/TrafficQuotaRing';
 import { Badge, EmptyState } from '../components/ui';
 import {
+  EGRESS_STAGE_KINDS,
+  egressStageIndex,
   getEgressStages,
   getEnabledStageNodes,
   getEntryHops,
   getRuleNodeIds,
   getRuleStages,
+  isEgressStageKind,
   ruleTopologyBadgeLabel,
+  type EgressStageKind,
 } from '../utils/ruleHops';
 
 type FlowFilter = 'all' | 'active' | 'ix';
@@ -78,11 +82,14 @@ interface TargetBox {
   totalBytes: number;
 }
 
+type InterFlowColumnKey = 'mid' | EgressStageKind;
+type FlowColumnKey = 'left' | InterFlowColumnKey;
+
 interface PlacedNode {
   node: NodeView;
   x: number;
   y: number;
-  column: 'left' | 'mid' | 'egress1' | 'egress2';
+  column: FlowColumnKey;
   uploadBps: number;
   downloadBps: number;
 }
@@ -853,48 +860,57 @@ export function TrafficFlowPage({
 
     const visibleNodes = onlineNodes.filter((n) => visibleNodeSet.has(n.id));
     const ixExitIds = new Set<number>();
-    const egress1UsedIds = new Set<number>();
-    const egress2UsedIds = new Set<number>();
     const entryUsedIds = new Set<number>();
+    const egressUsedByKind = new Map<EgressStageKind, Set<number>>();
+    const anyEgressUsedIds = new Set<number>();
     for (const r of filteredRules) {
       for (const st of getRuleStages(r)) {
         for (const ep of getEnabledStageNodes(st)) {
-          if (st.kind === 'entry') entryUsedIds.add(ep.node_id);
-          else if (st.kind === 'exit') ixExitIds.add(ep.node_id);
-          else if (st.kind === 'egress1') egress1UsedIds.add(ep.node_id);
-          else egress2UsedIds.add(ep.node_id);
+          if (st.kind === 'entry') {
+            entryUsedIds.add(ep.node_id);
+          } else if (st.kind === 'exit') {
+            ixExitIds.add(ep.node_id);
+          } else if (isEgressStageKind(st.kind)) {
+            let set = egressUsedByKind.get(st.kind);
+            if (!set) {
+              set = new Set();
+              egressUsedByKind.set(st.kind, set);
+            }
+            set.add(ep.node_id);
+            anyEgressUsedIds.add(ep.node_id);
+          }
         }
       }
     }
 
+    const assignedIds = new Set<number>();
     const midRaw = visibleNodes.filter(
       (n) =>
         ixExitIds.has(n.id) ||
-        (n.role === 'exit' &&
-          !entryUsedIds.has(n.id) &&
-          !egress1UsedIds.has(n.id) &&
-          !egress2UsedIds.has(n.id)),
+        (n.role === 'exit' && !entryUsedIds.has(n.id) && !anyEgressUsedIds.has(n.id)),
     );
-    const midIdSet = new Set(midRaw.map((n) => n.id));
-    const egress1Raw = visibleNodes.filter(
-      (n) =>
-        !midIdSet.has(n.id) &&
-        !entryUsedIds.has(n.id) &&
-        (egress1UsedIds.has(n.id) ||
-          (n.role === 'egress' && !ixExitIds.has(n.id) && !egress2UsedIds.has(n.id))),
-    );
-    const egress1IdSet = new Set(egress1Raw.map((n) => n.id));
-    const egress2Raw = visibleNodes.filter(
-      (n) =>
-        !midIdSet.has(n.id) &&
-        !entryUsedIds.has(n.id) &&
-        !egress1IdSet.has(n.id) &&
-        egress2UsedIds.has(n.id),
-    );
-    const egress2IdSet = new Set(egress2Raw.map((n) => n.id));
-    const leftRaw = visibleNodes.filter(
-      (n) => !midIdSet.has(n.id) && !egress1IdSet.has(n.id) && !egress2IdSet.has(n.id),
-    );
+    for (const n of midRaw) assignedIds.add(n.id);
+
+    const egressRawByKind = new Map<EgressStageKind, NodeView[]>();
+    EGRESS_STAGE_KINDS.forEach((kind, idx) => {
+      const kindUsed = egressUsedByKind.get(kind);
+      const list = visibleNodes.filter((n) => {
+        if (assignedIds.has(n.id) || entryUsedIds.has(n.id)) return false;
+        if (kindUsed?.has(n.id)) return true;
+        return (
+          idx === 0 &&
+          n.role === 'egress' &&
+          !ixExitIds.has(n.id) &&
+          !anyEgressUsedIds.has(n.id)
+        );
+      });
+      if (list.length > 0) {
+        egressRawByKind.set(kind, list);
+        for (const n of list) assignedIds.add(n.id);
+      }
+    });
+
+    const leftRaw = visibleNodes.filter((n) => !assignedIds.has(n.id));
 
     // Order left column: multi-hop entry nodes at top, 1-hop direct-only/idle below
     // so 1-hop direct edges sit cleanly beneath intermediate column cards.
@@ -915,39 +931,40 @@ export function TrafficFlowPage({
       return a.id - b.id;
     });
 
-    const hasMiddle = midRaw.length > 0;
-    const hasEgress1 = egress1Raw.length > 0;
-    const hasEgress2 = egress2Raw.length > 0;
-    const colCount = 2 + (hasMiddle ? 1 : 0) + (hasEgress1 ? 1 : 0) + (hasEgress2 ? 1 : 0);
-    const cardW = colCount >= 5 ? 208 : colCount >= 4 ? 232 : colCount === 3 ? 248 : 268;
+    const interCols: InterFlowColumnKey[] = [];
+    if (midRaw.length > 0) interCols.push('mid');
+    for (const kind of EGRESS_STAGE_KINDS) {
+      if ((egressRawByKind.get(kind)?.length ?? 0) > 0) {
+        interCols.push(kind);
+      }
+    }
+
+    const colCount = 2 + interCols.length;
+    const cardW =
+      colCount >= 7 ? 188 : colCount >= 5 ? 208 : colCount >= 4 ? 232 : colCount === 3 ? 248 : 268;
     const cardH = 104;
-    const targetW = colCount >= 5 ? 192 : colCount >= 4 ? 210 : colCount === 3 ? 224 : 244;
+    const targetW =
+      colCount >= 7 ? 174 : colCount >= 5 ? 192 : colCount >= 4 ? 210 : colCount === 3 ? 224 : 244;
     const targetH = 74;
     const rowGap = 22;
     const topPad = 46;
     const bottomPad = 34;
 
-    const minWidth = colCount >= 5 ? 1480 : colCount >= 4 ? 1320 : colCount === 3 ? 1080 : 860;
-    const maxCanvas = colCount >= 5 ? 1820 : colCount >= 4 ? 1680 : 1440;
+    const nodeColsTotal = interCols.length + 1;
+    const naturalMinW = 56 + nodeColsTotal * cardW + targetW + nodeColsTotal * 96;
+    const baseMinW = colCount >= 5 ? 1480 : colCount >= 4 ? 1320 : colCount === 3 ? 1080 : 860;
+    const minWidth = Math.max(baseMinW, naturalMinW);
+    const maxCanvas =
+      colCount >= 6 ? Math.max(minWidth, 2400) : colCount >= 5 ? 1820 : colCount >= 4 ? 1680 : 1440;
     const svgWidth = Math.max(minWidth, Math.min(Math.round(canvasWidth), maxCanvas));
     const xLeft = 28;
     const xRight = svgWidth - targetW - 28;
-    const interCols: ('mid' | 'egress1' | 'egress2')[] = [];
-    if (hasMiddle) interCols.push('mid');
-    if (hasEgress1) interCols.push('egress1');
-    if (hasEgress2) interCols.push('egress2');
 
-    let xMid = xLeft;
-    let xEgress1 = xLeft;
-    let xEgress2 = xLeft;
+    const interColX = new Map<InterFlowColumnKey, number>();
     if (interCols.length > 0) {
-      const nodeColsTotal = interCols.length + 1;
       const colGap = (svgWidth - 56 - nodeColsTotal * cardW - targetW) / nodeColsTotal;
       interCols.forEach((ck, idx) => {
-        const cx = Math.round(xLeft + (idx + 1) * (cardW + colGap));
-        if (ck === 'mid') xMid = cx;
-        else if (ck === 'egress1') xEgress1 = cx;
-        else xEgress2 = cx;
+        interColX.set(ck, Math.round(xLeft + (idx + 1) * (cardW + colGap)));
       });
     }
 
@@ -956,7 +973,7 @@ export function TrafficFlowPage({
     // Place intermediate columns
     const placeColumn = (
       items: NodeView[],
-      col: 'mid' | 'egress1' | 'egress2',
+      col: InterFlowColumnKey,
       xCoord: number,
     ): number => {
       const sorted = [...items].sort((a, b) => a.id - b.id);
@@ -976,12 +993,35 @@ export function TrafficFlowPage({
         : topPad;
     };
 
-    const midBottomY = placeColumn(midRaw, 'mid', xMid);
-    const egress1BottomY = placeColumn(egress1Raw, 'egress1', xEgress1);
-    const egress2BottomY = placeColumn(egress2Raw, 'egress2', xEgress2);
+    const activeEgressCount = interCols.filter((c) => c !== 'mid').length;
+    const interColumnsMeta: {
+      key: InterFlowColumnKey;
+      x: number;
+      label: string;
+      count: number;
+    }[] = [];
+    let intermediateBottomY = topPad;
 
-    const intermediateBottomY = Math.max(midBottomY, egress1BottomY, egress2BottomY);
-    const hasIntermediate = hasMiddle || hasEgress1 || hasEgress2;
+    for (const ck of interCols) {
+      const items = ck === 'mid' ? midRaw : (egressRawByKind.get(ck) ?? []);
+      const xCoord = interColX.get(ck) ?? xLeft;
+      const bottomY = placeColumn(items, ck, xCoord);
+      intermediateBottomY = Math.max(intermediateBottomY, bottomY);
+      const label =
+        ck === 'mid'
+          ? 'IX 出口节点'
+          : activeEgressCount === 1 && ck === 'egress1'
+            ? '出口节点'
+            : `出口 ${egressStageIndex(ck) + 1} 节点`;
+      interColumnsMeta.push({
+        key: ck,
+        x: xCoord,
+        label,
+        count: items.length,
+      });
+    }
+
+    const hasIntermediate = interCols.length > 0;
 
     // Place left column nodes cleanly without 1-hop direct rules overlapping intermediate cards
     let leftCursorY = topPad;
@@ -1115,12 +1155,8 @@ export function TrafficFlowPage({
       clearYBelow?: number;
     }
 
-    const colOrderRank: Record<PlacedNode['column'], number> = {
-      left: 0,
-      mid: 1,
-      egress1: 2,
-      egress2: 3,
-    };
+    const activeColRank = new Map<FlowColumnKey, number>([['left', 0]]);
+    interCols.forEach((ck, idx) => activeColRank.set(ck, idx + 1));
 
     const rawEdges: RawEdge[] = [];
     for (const rule of filteredRules) {
@@ -1147,7 +1183,9 @@ export function TrafficFlowPage({
             const toPlaced = placedNodes.get(toEp.node_id);
             if (!toPlaced) continue;
             const skipsColumn =
-              colOrderRank[toPlaced.column] - colOrderRank[fromPlaced.column] > 1;
+              (activeColRank.get(toPlaced.column) ?? 0) -
+                (activeColRank.get(fromPlaced.column) ?? 0) >
+              1;
             rawEdges.push({
               key: `hop-${rule.id}-s${sIdx}-${fromEp.node_id}-${toEp.node_id}`,
               pairKey: `n:${fromEp.node_id}->n:${toEp.node_id}`,
@@ -1185,9 +1223,7 @@ export function TrafficFlowPage({
         const leafPlaced = placedNodes.get(leafEp.node_id);
         if (!leafPlaced) continue;
         const leafHasLaterCols =
-          (leafPlaced.column === 'left' && hasIntermediate) ||
-          (leafPlaced.column === 'mid' && (hasEgress1 || hasEgress2)) ||
-          (leafPlaced.column === 'egress1' && hasEgress2);
+          (activeColRank.get(leafPlaced.column) ?? 0) < interCols.length;
         for (const t of rule.targets.filter((item) => item.enabled)) {
           const loopback = isLoopbackHost(t.host);
           const targetKey = loopback
@@ -1278,17 +1314,12 @@ export function TrafficFlowPage({
     return {
       width: svgWidth,
       height: Math.max(240, Math.ceil(maxBottom)),
-      hasMiddle,
-      hasEgress1,
-      hasEgress2,
+      interColumns: interColumnsMeta,
       cardW,
       cardH,
       targetW,
       targetH,
       xLeft,
-      xMid,
-      xEgress1,
-      xEgress2,
       xRight,
       nodes: Array.from(placedNodes.values()),
       targets: Array.from(placedTargets.values()),
@@ -1600,7 +1631,11 @@ export function TrafficFlowPage({
               width={graph.width}
               height={graph.height}
               style={{ width: `${graph.width}px` }}
-              className="mx-auto block min-w-[760px] max-w-full h-auto select-none"
+              className={
+                graph.interColumns.length > 3
+                  ? 'mx-auto block min-w-[760px] h-auto select-none'
+                  : 'mx-auto block min-w-[760px] max-w-full h-auto select-none'
+              }
               role="img"
               aria-label="在线节点实时流量拓扑图"
             >
@@ -1614,40 +1649,18 @@ export function TrafficFlowPage({
               >
                 入口 / 通用节点 ({graph.nodes.filter((n) => n.column === 'left').length})
               </text>
-              {graph.hasMiddle && (
+              {graph.interColumns.map((col) => (
                 <text
-                  x={graph.xMid}
+                  key={col.key}
+                  x={col.x}
                   y={26}
                   fill="var(--text-muted)"
                   fontSize={11.5}
                   fontWeight={600}
                 >
-                  IX 出口节点 ({graph.nodes.filter((n) => n.column === 'mid').length})
+                  {col.label} ({col.count})
                 </text>
-              )}
-              {graph.hasEgress1 && (
-                <text
-                  x={graph.xEgress1}
-                  y={26}
-                  fill="var(--text-muted)"
-                  fontSize={11.5}
-                  fontWeight={600}
-                >
-                  {graph.hasEgress2 ? '出口 1 节点' : '出口节点'} (
-                  {graph.nodes.filter((n) => n.column === 'egress1').length})
-                </text>
-              )}
-              {graph.hasEgress2 && (
-                <text
-                  x={graph.xEgress2}
-                  y={26}
-                  fill="var(--text-muted)"
-                  fontSize={11.5}
-                  fontWeight={600}
-                >
-                  出口 2 节点 ({graph.nodes.filter((n) => n.column === 'egress2').length})
-                </text>
-              )}
+              ))}
               <text
                 x={graph.xRight}
                 y={26}
@@ -1815,8 +1828,7 @@ export function TrafficFlowPage({
                 const active = placed.uploadBps > 0 || placed.downloadBps > 0;
                 const isHovered = hoveredNodeId === n.id;
                 const isIxCol = placed.column === 'mid';
-                const isEgressCol =
-                  placed.column === 'egress1' || placed.column === 'egress2';
+                const isEgressCol = isEgressStageKind(placed.column);
                 const accentColor =
                   isIxCol || isEgressCol ? 'var(--ok)' : 'var(--accent)';
                 const ipLabel =

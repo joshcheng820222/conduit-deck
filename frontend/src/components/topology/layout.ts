@@ -18,11 +18,13 @@ import {
   type ResolvedHopLatency,
 } from '../../utils/latency';
 import {
+  EGRESS_STAGE_KINDS,
   getEgressStages,
   getEnabledStageNodes,
   getEntryHops,
   getRuleStages,
   lbStrategyLabel,
+  type RuleStageKind,
 } from '../../utils/ruleHops';
 import type {
   ComputedTopologyLayout,
@@ -162,10 +164,15 @@ export function buildTopologyModel(
   });
 
   // Track which stages nodes play in filtered rules to assign clear DAG columns.
-  const entryUsed = new Set<number>();
-  const exitUsed = new Set<number>();
-  const egress1Used = new Set<number>();
-  const egress2Used = new Set<number>();
+  const stageUsed = new Map<RuleStageKind, Set<number>>();
+  const addStageUsed = (kind: RuleStageKind, nid: number) => {
+    let set = stageUsed.get(kind);
+    if (!set) {
+      set = new Set();
+      stageUsed.set(kind, set);
+    }
+    set.add(nid);
+  };
   const nodePorts = new Map<number, Set<number>>();
 
   const addNodePort = (nid: number, port: number | null | undefined) => {
@@ -182,14 +189,12 @@ export function buildTopologyModel(
     for (const st of getRuleStages(r)) {
       for (const ep of getEnabledStageNodes(st)) {
         addNodePort(ep.node_id, ep.port);
-        if (st.kind === 'entry') entryUsed.add(ep.node_id);
-        else if (st.kind === 'exit') exitUsed.add(ep.node_id);
-        else if (st.kind === 'egress1') egress1Used.add(ep.node_id);
-        else egress2Used.add(ep.node_id);
+        addStageUsed(st.kind, ep.node_id);
       }
     }
   }
 
+  const stagePriority: RuleStageKind[] = ['entry', 'exit', ...EGRESS_STAGE_KINDS];
   const topoNodesMap = new Map<string, TopoNode>();
   const ensureMachineNode = (nodeId: number): TopoNode => {
     const id = `node:${nodeId}`;
@@ -197,19 +202,11 @@ export function buildTopologyModel(
     if (existing) return existing;
 
     const nv = nodeMap.get(nodeId);
-    let column: TopoColumnKey = 'entry';
-    if (entryUsed.has(nodeId)) {
-      column = 'entry';
-    } else if (exitUsed.has(nodeId)) {
-      column = 'exit';
-    } else if (egress1Used.has(nodeId)) {
-      column = 'egress1';
-    } else if (egress2Used.has(nodeId)) {
-      column = 'egress2';
-    } else if (nv?.role === 'exit') {
-      column = 'exit';
-    } else if (nv?.role === 'egress') {
-      column = 'egress1';
+    const matchedStage = stagePriority.find((k) => stageUsed.get(k)?.has(nodeId));
+    let column: TopoColumnKey = matchedStage ?? 'entry';
+    if (!matchedStage) {
+      if (nv?.role === 'exit') column = 'exit';
+      else if (nv?.role === 'egress') column = 'egress1';
     }
 
     const rate = nodeRateMap.get(nodeId) ?? { upload_bps: 0, download_bps: 0 };
@@ -634,8 +631,10 @@ export function computeReachableChain(
 const COLUMN_ORDER: { key: TopoColumnKey; label: string }[] = [
   { key: 'entry', label: '入口 Entry' },
   { key: 'exit', label: 'IX 中继 Exit' },
-  { key: 'egress1', label: '出口 1 Egress' },
-  { key: 'egress2', label: '出口 2 Egress' },
+  ...EGRESS_STAGE_KINDS.map((key, idx) => ({
+    key,
+    label: `出口 ${idx + 1} Egress`,
+  })),
   { key: 'target', label: '落地目标 Target' },
 ];
 
@@ -996,20 +995,24 @@ export function computeTopologyLayout(
 
   // Horizontal multi-column DAG layout
   const colCount = Math.max(2, activeColumns.length);
-  const nodeW = colCount >= 5 ? 212 : colCount >= 4 ? 226 : colCount === 3 ? 242 : 262;
-  const targetW = colCount >= 5 ? 194 : colCount >= 4 ? 204 : colCount === 3 ? 220 : 240;
+  const nodeW =
+    colCount >= 7 ? 190 : colCount >= 5 ? 212 : colCount >= 4 ? 226 : colCount === 3 ? 242 : 262;
+  const targetW =
+    colCount >= 7 ? 176 : colCount >= 5 ? 194 : colCount >= 4 ? 204 : colCount === 3 ? 220 : 240;
   const nodeH = 98;
   const targetH = 78;
   const rowGap = 28;
   const topPad = 56;
   const sidePad = 34;
 
-  const minWidth = colCount >= 5 ? 1480 : colCount >= 4 ? 1240 : colCount === 3 ? 980 : 760;
-  const targetCanvasW = Math.max(minWidth, Math.round(opts.containerWidth || minWidth));
   const totalCardsW = activeColumns.reduce(
     (sum, c) => sum + (c.key === 'target' ? targetW : nodeW),
     0,
   );
+  const naturalMinW = sidePad * 2 + totalCardsW + 115 * Math.max(1, colCount - 1);
+  const baseMinW = colCount >= 5 ? 1480 : colCount >= 4 ? 1240 : colCount === 3 ? 980 : 760;
+  const minWidth = Math.max(baseMinW, naturalMinW);
+  const targetCanvasW = Math.max(minWidth, Math.round(opts.containerWidth || minWidth));
   const colGap = Math.max(115, (targetCanvasW - sidePad * 2 - totalCardsW) / Math.max(1, colCount - 1));
 
   let cursorX = sidePad;

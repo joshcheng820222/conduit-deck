@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use conduit_deck_shared::models::{ListenerError, LoadBalanceStrategy, Protocol};
 use conduit_deck_shared::protocol::{ListenerConfig, NodeConfigResponse, ProxyProtocolConfig};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use super::outbound::{bind_tcp_listener, bind_udp_socket, parse_listen_ip};
@@ -21,6 +21,14 @@ pub struct ProbeSpec {
     pub target: String,
     pub protocol: Protocol,
     pub source_ipv4: Option<Ipv4Addr>,
+}
+
+#[derive(Clone)]
+pub struct SmartProbeTarget {
+    pub rule_id: i64,
+    pub targets: Vec<String>,
+    pub source_ipv4: Option<Ipv4Addr>,
+    pub selectors: Vec<Arc<TargetSelector>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,6 +55,8 @@ impl ListenerFingerprint {
 struct ManagedListener {
     handle: JoinHandle<()>,
     fingerprint: ListenerFingerprint,
+    selector: Arc<TargetSelector>,
+    load_balance_strategy: LoadBalanceStrategy,
 }
 
 pub struct ForwarderManager {
@@ -54,6 +64,7 @@ pub struct ForwarderManager {
     counter: Arc<TrafficCounter>,
     connections: Arc<ConnectionTracker>,
     listener_errors: Arc<Mutex<Vec<ListenerError>>>,
+    probe_notify: Arc<Notify>,
     listen_ipv4: String,
     listen_ipv6: String,
     default_outbound_ipv4: Option<Ipv4Addr>,
@@ -71,11 +82,16 @@ impl ForwarderManager {
             counter,
             connections,
             listener_errors: Arc::new(Mutex::new(Vec::new())),
+            probe_notify: Arc::new(Notify::new()),
             listen_ipv4: cfg.listen_ipv4.clone(),
             listen_ipv6: cfg.listen_ipv6.clone(),
             default_outbound_ipv4: cfg.default_outbound_ipv4,
             applied_revision: None,
         }
+    }
+
+    pub fn smart_probe_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.probe_notify)
     }
 
     pub fn applied_revision(&self) -> Option<u64> {
@@ -155,6 +171,8 @@ impl ForwarderManager {
             }
         }
 
+        let mut spawned_smart = false;
+
         for listener in &config.listeners {
             if listener.protocol == Protocol::TcpUdp {
                 continue;
@@ -186,6 +204,7 @@ impl ForwarderManager {
                 listener.load_balance_strategy,
                 targets.len(),
             ));
+            let listener_selector = Arc::clone(&selector);
             let counter = Arc::clone(&self.counter);
             let connections = Arc::clone(&self.connections);
             let port = listener.port;
@@ -383,10 +402,83 @@ impl ForwarderManager {
             };
 
             let fp = ListenerFingerprint::from_listener(listener);
-            self.listeners
-                .insert(key, ManagedListener { handle, fingerprint: fp });
+            if listener.load_balance_strategy == LoadBalanceStrategy::Smart {
+                spawned_smart = true;
+            }
+            self.listeners.insert(
+                key,
+                ManagedListener {
+                    handle,
+                    fingerprint: fp,
+                    selector: listener_selector,
+                    load_balance_strategy: listener.load_balance_strategy,
+                },
+            );
             let _ = SocketAddr::from(([0, 0, 0, 0], port));
         }
+
+        if spawned_smart && !self.smart_probe_targets().is_empty() {
+            self.probe_notify.notify_one();
+        }
+    }
+
+    fn resolve_source_ipv4(&self, fp: &ListenerFingerprint) -> Option<Ipv4Addr> {
+        fp.outbound_bind_ipv4
+            .as_deref()
+            .map(str::trim)
+            .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            .or(self.default_outbound_ipv4)
+    }
+
+    pub fn smart_probe_targets(&self) -> Vec<SmartProbeTarget> {
+        type GroupKey = (i64, Option<Ipv4Addr>, Vec<String>);
+        let mut groups: HashMap<GroupKey, Vec<Arc<TargetSelector>>> = HashMap::new();
+
+        for ((_, proto), m) in &self.listeners {
+            if *proto != Protocol::Tcp
+                || m.load_balance_strategy != LoadBalanceStrategy::Smart
+                || m.fingerprint.targets.is_empty()
+            {
+                continue;
+            }
+            let key = (
+                m.fingerprint.rule_id,
+                self.resolve_source_ipv4(&m.fingerprint),
+                m.fingerprint.targets.clone(),
+            );
+            groups.entry(key).or_default().push(Arc::clone(&m.selector));
+        }
+
+        for ((_, proto), m) in &self.listeners {
+            if *proto != Protocol::Udp || m.load_balance_strategy != LoadBalanceStrategy::Smart {
+                continue;
+            }
+            let key = (
+                m.fingerprint.rule_id,
+                self.resolve_source_ipv4(&m.fingerprint),
+                m.fingerprint.targets.clone(),
+            );
+            if let Some(selectors) = groups.get_mut(&key) {
+                selectors.push(Arc::clone(&m.selector));
+            }
+        }
+
+        let mut out: Vec<SmartProbeTarget> = groups
+            .into_iter()
+            .map(|((rule_id, source_ipv4, targets), selectors)| SmartProbeTarget {
+                rule_id,
+                targets,
+                source_ipv4,
+                selectors,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.rule_id
+                .cmp(&b.rule_id)
+                .then_with(|| a.source_ipv4.cmp(&b.source_ipv4))
+                .then_with(|| a.targets.cmp(&b.targets))
+        });
+        out
     }
 
     pub fn probe_specs(&self) -> Vec<ProbeSpec> {
@@ -395,21 +487,24 @@ impl ForwarderManager {
             if *proto != Protocol::Tcp {
                 continue;
             }
-            let Some(target) = m
-                .fingerprint
-                .targets
-                .iter()
-                .find(|t| !t.trim().is_empty())
-                .cloned()
-            else {
+            let target = if m.load_balance_strategy == LoadBalanceStrategy::Smart {
+                m.fingerprint
+                    .targets
+                    .get(m.selector.preferred_index())
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| m.fingerprint.targets.iter().find(|t| !t.trim().is_empty()))
+                    .cloned()
+            } else {
+                m.fingerprint
+                    .targets
+                    .iter()
+                    .find(|t| !t.trim().is_empty())
+                    .cloned()
+            };
+            let Some(target) = target else {
                 continue;
             };
-            let source_ipv4 = m
-                .fingerprint
-                .outbound_bind_ipv4
-                .as_deref()
-                .and_then(|s| s.parse::<Ipv4Addr>().ok())
-                .or(self.default_outbound_ipv4);
+            let source_ipv4 = self.resolve_source_ipv4(&m.fingerprint);
             by_rule.insert(
                 m.fingerprint.rule_id,
                 ProbeSpec {
@@ -608,5 +703,139 @@ mod tests {
         assert!(specs.iter().all(|s| s.protocol == Protocol::Tcp));
 
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn smart_probe_targets_links_tcp_udp_and_exempts_pure_udp_and_non_smart() {
+        let cfg = test_cfg();
+        let mut mgr = ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            &cfg,
+        );
+        let smart_dual_port = free_port();
+        let smart_udp_only_port = free_port();
+        let failover_tcp_port = free_port();
+
+        mgr.apply_config(&NodeConfigResponse {
+            revision: 1,
+            listeners: vec![
+                ListenerConfig {
+                    rule_id: 1,
+                    port: smart_dual_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec!["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
+                    load_balance_strategy: LoadBalanceStrategy::Smart,
+                    outbound_bind_ipv4: None,
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                },
+                ListenerConfig {
+                    rule_id: 1,
+                    port: smart_dual_port,
+                    protocol: Protocol::Udp,
+                    targets: vec!["127.0.0.1:9001".into(), "127.0.0.1:9002".into()],
+                    load_balance_strategy: LoadBalanceStrategy::Smart,
+                    outbound_bind_ipv4: None,
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                },
+                ListenerConfig {
+                    rule_id: 2,
+                    port: smart_udp_only_port,
+                    protocol: Protocol::Udp,
+                    targets: vec!["127.0.0.1:51820".into(), "127.0.0.1:51821".into()],
+                    load_balance_strategy: LoadBalanceStrategy::Smart,
+                    outbound_bind_ipv4: None,
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                },
+                ListenerConfig {
+                    rule_id: 3,
+                    port: failover_tcp_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec!["127.0.0.1:8080".into()],
+                    load_balance_strategy: LoadBalanceStrategy::Failover,
+                    outbound_bind_ipv4: None,
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                },
+            ],
+        })
+        .await;
+
+        let smart = mgr.smart_probe_targets();
+        assert_eq!(smart.len(), 1);
+        assert_eq!(smart[0].rule_id, 1);
+        assert_eq!(
+            smart[0].targets,
+            vec!["127.0.0.1:9001".to_string(), "127.0.0.1:9002".to_string()]
+        );
+        // Shares RTT updates across both TCP and UDP selectors for the dual-stack rule.
+        assert_eq!(smart[0].selectors.len(), 2);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn smart_listener_prefers_faster_probed_target_for_forwarding_and_probe_specs() {
+        let spawn_echo = |tag: &'static [u8]| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 32];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let _ = s.write_all(tag).await;
+                    if n > 0 {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                }
+            });
+            (addr, handle)
+        };
+
+        let (addr_a, task_a) = spawn_echo(b"A:").await;
+        let (addr_b, task_b) = spawn_echo(b"B:").await;
+        let listen_port = free_port();
+
+        let cfg = test_cfg();
+        let mut mgr = ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            &cfg,
+        );
+        mgr.apply_config(&NodeConfigResponse {
+            revision: 1,
+            listeners: vec![ListenerConfig {
+                rule_id: 77,
+                port: listen_port,
+                protocol: Protocol::Tcp,
+                targets: vec![addr_a.to_string(), addr_b.to_string()],
+                load_balance_strategy: LoadBalanceStrategy::Smart,
+                outbound_bind_ipv4: Some("127.0.0.1".into()),
+                proxy_protocol: ProxyProtocolConfig::default(),
+            }],
+        })
+        .await;
+
+        let smart = mgr.smart_probe_targets();
+        assert_eq!(smart.len(), 1);
+        for sel in &smart[0].selectors {
+            sel.record_probe_rtt(0, Some(80.0));
+            sel.record_probe_rtt(1, Some(10.0));
+        }
+
+        let specs = mgr.probe_specs();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].target, addr_b.to_string());
+
+        let mut client = TcpStream::connect(format!("127.0.0.1:{listen_port}"))
+            .await
+            .unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"B:ping");
+
+        mgr.shutdown().await;
+        task_a.abort();
+        task_b.abort();
     }
 }

@@ -60,7 +60,7 @@ interface NodesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.2.0';
+const TARGET_NODE_VERSION = '1.3.0';
 
 function isNodeOutdated(n: NodeView): boolean {
   return (

@@ -369,7 +369,7 @@ export function BatchImportDrawer({
       }
       const rMode: RuleMode = r.mode === 'ix_chain' ? 'ix_chain' : 'direct';
       const normalizeLb = (val: unknown): LoadBalanceStrategy =>
-        val === 'failover' || val === 'round_robin' ? val : 'first';
+        val === 'failover' || val === 'round_robin' || val === 'smart' ? val : 'first';
       const normalizeHops = (arr: unknown): RuleHopEndpoint[] =>
         Array.isArray(arr)
           ? arr
@@ -746,6 +746,7 @@ export function BatchImportDrawer({
                 >
                   <option value="failover">故障转移</option>
                   <option value="round_robin">轮询均衡</option>
+                  <option value="smart">智能选路 (Smart)</option>
                   <option value="first">主目标</option>
                 </select>
               </div>
@@ -1371,6 +1372,7 @@ export function BatchReplaceTargetsModal({
                 <option value="keep">— 保持原多目标调度策略不变 —</option>
                 <option value="failover">统一改为：故障转移（自动熔断切换）</option>
                 <option value="round_robin">统一改为：轮询均衡</option>
+                <option value="smart">统一改为：智能选路（最低延迟）</option>
                 <option value="first">统一改为：仅主目标</option>
               </select>
             </div>
