@@ -369,6 +369,8 @@ impl Default for NodeTrafficQuotaUsage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeRuntimeView {
     pub online: bool,
+    #[serde(default)]
+    pub ws_connected: bool,
     pub last_seen: Option<String>,
     pub node_version: Option<String>,
     pub cpu_usage: Option<f32>,

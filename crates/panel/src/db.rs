@@ -1269,6 +1269,7 @@ impl Db {
                 node_id,
                 NodeRuntimeView {
                     online,
+                    ws_connected: false,
                     last_seen: Some(last_seen),
                     node_version: Some(row.get("node_version")),
                     cpu_usage: Some(row.get::<f64, _>("cpu_usage") as f32),
@@ -1302,6 +1303,7 @@ impl Db {
                 let default_term_disabled = node.disable_terminal;
                 let runtime = status_map.remove(&node.id).unwrap_or(NodeRuntimeView {
                     online: false,
+                    ws_connected: false,
                     last_seen: None,
                     node_version: None,
                     cpu_usage: None,

@@ -415,6 +415,7 @@ fn redact_node_view(v: &conduit_deck_shared::protocol::NodeView) -> Value {
         "remark": v.node.remark,
         "is_po_intranet": v.node.is_po_intranet,
         "online": v.runtime.online,
+        "ws_connected": v.runtime.ws_connected,
         "last_seen": v.runtime.last_seen,
         "node_version": v.runtime.node_version,
         "cpu_usage": v.runtime.cpu_usage,
@@ -462,7 +463,7 @@ async fn execute_tool(state: &AppState, cfg: &McpSettingsView, name: &str, args:
         },
         "list_nodes" => match state.db.list_node_views().await {
             Ok(mut views) => {
-                crate::api::attach_node_security_health(state, &mut views).await;
+                crate::api::attach_node_live_state(state, &mut views).await;
                 let role_filter = args.get("role").and_then(|v| v.as_str());
                 let online_only = args
                     .get("online_only")

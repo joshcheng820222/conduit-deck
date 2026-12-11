@@ -82,6 +82,7 @@ export interface NodeView {
   traffic_reset_month: number;
   created_at: string;
   online: boolean;
+  ws_connected?: boolean;
   last_seen: string | null;
   node_version: string | null;
   cpu_usage: number | null;

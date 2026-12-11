@@ -408,9 +408,11 @@ async fn change_password(
     Ok(Json(json!({ "ok": true })))
 }
 
-pub(crate) async fn attach_node_security_health(state: &AppState, nodes: &mut [NodeView]) {
+pub(crate) async fn attach_node_live_state(state: &AppState, nodes: &mut [NodeView]) {
     let health_map = state.telemetry.snapshot_node_security_health().await;
+    let connected_ids = state.hub.connected_node_ids().await;
     for node in nodes {
+        node.runtime.ws_connected = connected_ids.contains(&node.node.id);
         if node.runtime.online {
             if let Some(health) = health_map.get(&node.node.id) {
                 node.runtime.security_health = Some(health.clone());
@@ -421,7 +423,7 @@ pub(crate) async fn attach_node_security_health(state: &AppState, nodes: &mut [N
 
 pub(crate) async fn build_overview_response(state: &AppState) -> Result<OverviewResponse, AppError> {
     let mut nodes = state.db.list_node_views().await?;
-    attach_node_security_health(state, &mut nodes).await;
+    attach_node_live_state(state, &mut nodes).await;
     let rules = state.db.list_rules().await?;
 
     let total_nodes = nodes.len();
@@ -812,7 +814,7 @@ async fn list_nodes(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<NodeView>>, AppError> {
     let mut nodes = state.db.list_node_views().await?;
-    attach_node_security_health(&state, &mut nodes).await;
+    attach_node_live_state(&state, &mut nodes).await;
     Ok(Json(nodes))
 }
 
@@ -949,10 +951,11 @@ async fn create_node(
         state.db.set_node_cycle_used_bytes(&node, init).await?;
     }
     let views = state.db.list_node_views().await?;
-    let view = views
+    let mut view = views
         .into_iter()
         .find(|v| v.node.id == node.id)
         .ok_or_else(|| AppError::internal("created node disappeared"))?;
+    attach_node_live_state(&state, std::slice::from_mut(&mut view)).await;
     Ok((StatusCode::CREATED, Json(view)))
 }
 
@@ -1075,10 +1078,11 @@ async fn update_node(
     state.hub.notify_nodes(&ids).await;
 
     let views = state.db.list_node_views().await?;
-    let view = views
+    let mut view = views
         .into_iter()
         .find(|v| v.node.id == id)
         .ok_or_else(|| AppError::not_found("节点不存在"))?;
+    attach_node_live_state(&state, std::slice::from_mut(&mut view)).await;
     Ok(Json(view))
 }
 
@@ -1109,10 +1113,11 @@ async fn rotate_node_token(
         return Err(AppError::not_found("节点不存在"));
     }
     let views = state.db.list_node_views().await?;
-    let view = views
+    let mut view = views
         .into_iter()
         .find(|v| v.node.id == id)
         .ok_or_else(|| AppError::not_found("节点不存在"))?;
+    attach_node_live_state(&state, std::slice::from_mut(&mut view)).await;
     Ok(Json(view))
 }
 
@@ -3239,20 +3244,60 @@ async fn node_ws(
     ws.on_upgrade(move |socket| handle_node_ws(socket, node.id, state))
 }
 
+const PANEL_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
+const PANEL_WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const PANEL_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
 async fn handle_node_ws(socket: WebSocket, node_id: i64, state: AppState) {
+    handle_node_ws_with_timeouts(
+        socket,
+        node_id,
+        state,
+        PANEL_WS_PING_INTERVAL,
+        PANEL_WS_READ_IDLE_TIMEOUT,
+        PANEL_WS_WRITE_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_node_ws_with_timeouts<S, E>(
+    socket: S,
+    node_id: i64,
+    state: AppState,
+    ping_interval: Duration,
+    read_idle_timeout: Duration,
+    write_timeout: Duration,
+) where
+    S: futures_util::Stream<Item = Result<Message, E>>
+        + futures_util::Sink<Message, Error = E>
+        + Unpin,
+{
     let (mut sender, mut receiver) = socket.split();
     let (conn_id, mut rx) = state.hub.register(node_id).await;
 
     if let Ok(cfg) = state.build_node_config(node_id).await {
         if let Ok(text) = serde_json::to_string(&WsServerMessage::ConfigSnapshot(cfg)) {
-            if sender.send(Message::Text(text.into())).await.is_err() {
-                state.hub.unregister(node_id, conn_id).await;
-                return;
+            match tokio::time::timeout(write_timeout, sender.send(Message::Text(text.into()))).await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => {
+                    tracing::warn!(
+                        "node {} websocket initial snapshot send failed or timed out, closing",
+                        node_id
+                    );
+                    state.hub.unregister(node_id, conn_id).await;
+                    return;
+                }
             }
         }
     }
 
-    let mut ping_tick = tokio::time::interval(Duration::from_secs(25));
+    let mut last_rx = tokio::time::Instant::now();
+    let idle_deadline = tokio::time::sleep_until(last_rx + read_idle_timeout);
+    tokio::pin!(idle_deadline);
+
+    let mut ping_tick = tokio::time::interval(ping_interval);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping_tick.tick().await;
 
     loop {
@@ -3269,32 +3314,65 @@ async fn handle_node_ws(socket: WebSocket, node_id: i64, state: AppState) {
                     other => other,
                 };
                 let Ok(text) = serde_json::to_string(&out_msg) else { continue; };
-                if sender.send(Message::Text(text.into())).await.is_err() {
-                    break;
-                }
-            }
-            _ = ping_tick.tick() => {
-                if let Ok(text) = serde_json::to_string(&WsServerMessage::Ping) {
-                    if sender.send(Message::Text(text.into())).await.is_err() {
+                match tokio::time::timeout(write_timeout, sender.send(Message::Text(text.into()))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        tracing::warn!("node {} websocket send failed or timed out, closing", node_id);
                         break;
                     }
                 }
             }
+            _ = ping_tick.tick() => {
+                if let Ok(text) = serde_json::to_string(&WsServerMessage::Ping) {
+                    match tokio::time::timeout(write_timeout, sender.send(Message::Text(text.into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) | Err(_) => {
+                            tracing::warn!("node {} websocket JSON ping send failed or timed out, closing", node_id);
+                            break;
+                        }
+                    }
+                }
+                match tokio::time::timeout(write_timeout, sender.send(Message::Ping(vec![1u8].into()))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) | Err(_) => {
+                        tracing::warn!("node {} websocket protocol ping send failed or timed out, closing", node_id);
+                        break;
+                    }
+                }
+            }
+            _ = &mut idle_deadline => {
+                tracing::warn!(
+                    "node {} websocket idle timeout ({:?} without response), closing stale connection",
+                    node_id,
+                    read_idle_timeout
+                );
+                break;
+            }
             ws_in = receiver.next() => {
                 match ws_in {
                     Some(Ok(Message::Text(text))) => {
+                        last_rx = tokio::time::Instant::now();
+                        idle_deadline.as_mut().reset(last_rx + read_idle_timeout);
                         if let Ok(msg) = serde_json::from_str::<WsNodeMessage>(&text) {
                             state.hub.dispatch_node_message(msg).await;
                         }
                     }
+                    Some(Ok(Message::Binary(_))) | Some(Ok(Message::Pong(_))) => {
+                        last_rx = tokio::time::Instant::now();
+                        idle_deadline.as_mut().reset(last_rx + read_idle_timeout);
+                    }
                     Some(Ok(Message::Ping(payload))) => {
-                        if sender.send(Message::Pong(payload)).await.is_err() {
-                            break;
+                        last_rx = tokio::time::Instant::now();
+                        idle_deadline.as_mut().reset(last_rx + read_idle_timeout);
+                        match tokio::time::timeout(write_timeout, sender.send(Message::Pong(payload))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => {
+                                tracing::warn!("node {} websocket pong send failed or timed out, closing", node_id);
+                                break;
+                            }
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(_)) => break,
-                    _ => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 }
             }
         }
@@ -5213,5 +5291,248 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
+
+    struct MockWs {
+        in_rx: tokio::sync::mpsc::UnboundedReceiver<Result<Message, ()>>,
+        out_tx: tokio::sync::mpsc::UnboundedSender<Message>,
+    }
+
+    impl futures_util::Stream for MockWs {
+        type Item = Result<Message, ()>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            self.in_rx.poll_recv(cx)
+        }
+    }
+
+    impl futures_util::Sink<Message> for MockWs {
+        type Error = ();
+
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn start_send(
+            self: std::pin::Pin<&mut Self>,
+            item: Message,
+        ) -> Result<(), Self::Error> {
+            self.out_tx.send(item).map_err(|_| ())
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn setup_test_state_with_node(name: &str, token: &str) -> (AppState, Node) {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+        };
+        let node = db
+            .create_node(
+                &CreateNodeRequest {
+                    name: name.into(),
+                    role: NodeRole::Relay,
+                    ip_stack: IpStack::Ipv4,
+                    public_ip: "1.1.1.1".into(),
+                    private_ip: String::new(),
+                    region: "HK".into(),
+                    line_tag: String::new(),
+                    port_range: "10000-60000".into(),
+                    remark: String::new(),
+                    is_po_intranet: false,
+                    proxy_protocol: String::new(),
+                    proxy_host: String::new(),
+                    proxy_port: None,
+                    proxy_username: String::new(),
+                    proxy_password: String::new(),
+                    disable_terminal: false,
+                    traffic_quota_cycle: Default::default(),
+                    traffic_limit_bytes: None,
+                    traffic_count_mode: Default::default(),
+                    traffic_reset_day: 1,
+                    traffic_reset_month: 1,
+                    initial_used_bytes: None,
+                },
+                token,
+            )
+            .await
+            .unwrap();
+        (state, node)
+    }
+
+    #[tokio::test]
+    async fn list_nodes_populates_ws_connected_from_hub() {
+        let (state, node) = setup_test_state_with_node("WsStatus-Node", "tok-ws-status").await;
+
+        let initial = list_nodes(AdminAuth, State(state.clone())).await.unwrap().0;
+        assert_eq!(initial.len(), 1);
+        assert!(!initial[0].runtime.ws_connected);
+        let initial_json = serde_json::to_value(&initial[0]).unwrap();
+        assert_eq!(initial_json["ws_connected"], serde_json::json!(false));
+
+        let (conn_id, _rx) = state.hub.register(node.id).await;
+
+        let connected = list_nodes(AdminAuth, State(state.clone())).await.unwrap().0;
+        assert!(connected[0].runtime.ws_connected);
+        let connected_json = serde_json::to_value(&connected[0]).unwrap();
+        assert_eq!(connected_json["ws_connected"], serde_json::json!(true));
+
+        let overview = build_overview_response(&state).await.unwrap();
+        assert!(overview.nodes[0].runtime.ws_connected);
+
+        state.hub.unregister(node.id, conn_id).await;
+
+        let disconnected = list_nodes(AdminAuth, State(state.clone())).await.unwrap().0;
+        assert!(!disconnected[0].runtime.ws_connected);
+    }
+
+    #[tokio::test]
+    async fn handle_node_ws_closes_silent_connection_on_idle_timeout() {
+        let (state, node) = setup_test_state_with_node("WsSilent-Node", "tok-ws-silent").await;
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mock_ws = MockWs { in_rx, out_tx };
+
+        let started = tokio::time::Instant::now();
+        let state_clone = state.clone();
+        let task = tokio::spawn(async move {
+            handle_node_ws_with_timeouts(
+                mock_ws,
+                node.id,
+                state_clone,
+                Duration::from_millis(50),
+                Duration::from_millis(180),
+                Duration::from_secs(1),
+            )
+            .await;
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .expect("timed out waiting for ConfigSnapshot")
+            .expect("missing ConfigSnapshot");
+        assert!(
+            matches!(first, Message::Text(ref t) if serde_json::from_str::<WsServerMessage>(t).is_ok_and(|m| matches!(m, WsServerMessage::ConfigSnapshot(_))))
+        );
+        assert!(state.hub.is_node_connected(node.id).await);
+
+        let mut saw_json_ping = false;
+        let mut saw_ws_ping = false;
+        let drain_res = tokio::time::timeout(Duration::from_millis(1500), async {
+            while let Some(msg) = out_rx.recv().await {
+                match msg {
+                    Message::Text(t)
+                        if serde_json::from_str::<WsServerMessage>(&t)
+                            .is_ok_and(|m| matches!(m, WsServerMessage::Ping)) =>
+                    {
+                        saw_json_ping = true;
+                    }
+                    Message::Ping(_) => {
+                        saw_ws_ping = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(drain_res.is_ok(), "panel WS did not close silent connection");
+
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("WS task did not finish")
+            .expect("WS task panicked");
+        let elapsed = started.elapsed();
+
+        assert!(elapsed >= Duration::from_millis(140));
+        assert!(saw_json_ping, "expected panel to emit WsServerMessage::Ping");
+        assert!(saw_ws_ping, "expected panel to emit protocol Message::Ping");
+        assert!(!state.hub.is_node_connected(node.id).await);
+        drop(in_tx);
+    }
+
+    #[tokio::test]
+    async fn handle_node_ws_keeps_pong_responding_connection_alive() {
+        let (state, node) = setup_test_state_with_node("WsAlive-Node", "tok-ws-alive").await;
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mock_ws = MockWs { in_rx, out_tx };
+
+        let state_clone = state.clone();
+        let task = tokio::spawn(async move {
+            handle_node_ws_with_timeouts(
+                mock_ws,
+                node.id,
+                state_clone,
+                Duration::from_millis(50),
+                Duration::from_millis(180),
+                Duration::from_secs(1),
+            )
+            .await;
+        });
+
+        let started = tokio::time::Instant::now();
+        let mut json_pings = 0usize;
+        let mut ws_pings = 0usize;
+        let loop_res = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = out_rx.recv().await {
+                match msg {
+                    Message::Text(t)
+                        if serde_json::from_str::<WsServerMessage>(&t)
+                            .is_ok_and(|m| matches!(m, WsServerMessage::Ping)) =>
+                    {
+                        json_pings += 1;
+                    }
+                    Message::Ping(payload) => {
+                        ws_pings += 1;
+                        in_tx.send(Ok(Message::Pong(payload))).unwrap();
+                    }
+                    _ => {}
+                }
+                if started.elapsed() >= Duration::from_millis(320)
+                    && ws_pings >= 3
+                    && json_pings >= 3
+                {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(loop_res.is_ok(), "timed out waiting for keepalive pings");
+        assert!(ws_pings >= 3 && json_pings >= 3);
+        assert!(!task.is_finished(), "healthy WS exited unexpectedly");
+        assert!(state.hub.is_node_connected(node.id).await);
+
+        in_tx.send(Ok(Message::Close(None))).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("WS task did not exit after Close")
+            .expect("WS task panicked");
+        assert!(!state.hub.is_node_connected(node.id).await);
     }
 }

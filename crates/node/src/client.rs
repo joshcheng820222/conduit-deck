@@ -21,8 +21,46 @@ use crate::metrics::{
     NicTrafficCollector, TrafficCounter,
 };
 use crate::probe::LatencyProber;
-use crate::proxy::connect_tcp_via_proxy;
+use crate::proxy::{connect_tcp_via_proxy, ProxyConfig};
 use crate::terminal::TerminalManager;
+
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_CLIENT_PING_INTERVAL: Duration = Duration::from_secs(25);
+const WS_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+const WS_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "ios"
+    )),
+    allow(dead_code)
+)]
+const WS_TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+fn configure_ws_tcp_socket(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(WS_TCP_KEEPALIVE_IDLE)
+        .with_interval(WS_TCP_KEEPALIVE_INTERVAL);
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "ios"
+    ))]
+    let ka = ka.with_retries(WS_TCP_KEEPALIVE_RETRIES);
+    if let Err(e) = socket2::SockRef::from(stream).set_tcp_keepalive(&ka) {
+        tracing::debug!("failed to configure websocket TCP keepalive: {}", e);
+    }
+}
 
 pub struct ControlClient {
     http: Client,
@@ -111,78 +149,252 @@ async fn handle_ws_stream<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    handle_ws_stream_with_timeouts(
+        ws_stream,
+        client,
+        manager,
+        cache_path,
+        WS_CLIENT_PING_INTERVAL,
+        WS_READ_IDLE_TIMEOUT,
+        WS_WRITE_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_ws_stream_with_timeouts<S>(
+    ws_stream: WebSocketStream<S>,
+    client: &Arc<ControlClient>,
+    manager: &Arc<Mutex<ForwarderManager>>,
+    cache_path: &Path,
+    ping_interval: Duration,
+    read_idle_timeout: Duration,
+    write_timeout: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut write, mut read) = ws_stream.split();
     let (node_tx, mut node_rx) = mpsc::unbounded_channel::<WsNodeMessage>();
     let diag_tx = node_tx.clone();
     let terminals = TerminalManager::new(node_tx, client.cfg.disable_terminal);
+
+    let mut last_rx = tokio::time::Instant::now();
+    let idle_deadline = tokio::time::sleep_until(last_rx + read_idle_timeout);
+    tokio::pin!(idle_deadline);
+
+    let mut ping_tick = tokio::time::interval(ping_interval);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_tick.tick().await;
 
     loop {
         tokio::select! {
             out = node_rx.recv() => {
                 let Some(node_msg) = out else { break; };
                 if let Ok(text) = serde_json::to_string(&node_msg) {
-                    if write.send(Message::Text(text.into())).await.is_err() {
+                    match tokio::time::timeout(write_timeout, write.send(Message::Text(text.into()))).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!("websocket send error: {}", e);
+                            break;
+                        }
+                        Err(_) => {
+                            tracing::warn!("websocket send timed out after {:?}, forcing reconnect", write_timeout);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = ping_tick.tick() => {
+                match tokio::time::timeout(write_timeout, write.send(Message::Ping(vec![1u8].into()))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!("websocket ping send error: {}", e);
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::warn!("websocket ping write timed out after {:?}, forcing reconnect", write_timeout);
                         break;
                     }
                 }
             }
+            _ = &mut idle_deadline => {
+                tracing::warn!(
+                    "websocket read idle timeout ({:?} without server frame), forcing reconnect",
+                    read_idle_timeout
+                );
+                break;
+            }
             frame = read.next() => {
                 match frame {
-                    Some(Ok(Message::Text(text))) => match serde_json::from_str::<WsServerMessage>(&text) {
-                        Ok(WsServerMessage::ConfigSnapshot(cfg)) => {
-                            manager.lock().await.apply_config(&cfg).await;
-                            save_cached_config(cache_path, &cfg);
-                        }
-                        Ok(WsServerMessage::ConfigChanged) => {
-                            if let Ok(cfg) = client.fetch_config().await {
+                    Some(Ok(Message::Text(text))) => {
+                        last_rx = tokio::time::Instant::now();
+                        idle_deadline.as_mut().reset(last_rx + read_idle_timeout);
+                        match serde_json::from_str::<WsServerMessage>(&text) {
+                            Ok(WsServerMessage::ConfigSnapshot(cfg)) => {
                                 manager.lock().await.apply_config(&cfg).await;
                                 save_cached_config(cache_path, &cfg);
                             }
-                        }
-                        Ok(WsServerMessage::Ping) => {}
-                        Ok(WsServerMessage::TermOpen { session_id, cols, rows }) => {
-                            terminals.open(session_id, cols, rows).await;
-                        }
-                        Ok(WsServerMessage::TermInput { session_id, data_b64 }) => {
-                            terminals.write(&session_id, &data_b64).await;
-                        }
-                        Ok(WsServerMessage::TermResize { session_id, cols, rows }) => {
-                            terminals.resize(&session_id, cols, rows).await;
-                        }
-                        Ok(WsServerMessage::TermClose { session_id }) => {
-                            terminals.close(&session_id).await;
-                        }
-                        Ok(WsServerMessage::DiagProbe { request_id, targets }) => {
-                            let tx = diag_tx.clone();
-                            tokio::spawn(async move {
-                                let futures = targets.into_iter().map(|spec| {
-                                    crate::probe::diagnose_target_spec(spec, Duration::from_secs(3))
+                            Ok(WsServerMessage::ConfigChanged) => {
+                                if let Ok(cfg) = client.fetch_config().await {
+                                    manager.lock().await.apply_config(&cfg).await;
+                                    save_cached_config(cache_path, &cfg);
+                                }
+                            }
+                            Ok(WsServerMessage::Ping) => {}
+                            Ok(WsServerMessage::TermOpen { session_id, cols, rows }) => {
+                                terminals.open(session_id, cols, rows).await;
+                            }
+                            Ok(WsServerMessage::TermInput { session_id, data_b64 }) => {
+                                terminals.write(&session_id, &data_b64).await;
+                            }
+                            Ok(WsServerMessage::TermResize { session_id, cols, rows }) => {
+                                terminals.resize(&session_id, cols, rows).await;
+                            }
+                            Ok(WsServerMessage::TermClose { session_id }) => {
+                                terminals.close(&session_id).await;
+                            }
+                            Ok(WsServerMessage::DiagProbe { request_id, targets }) => {
+                                let tx = diag_tx.clone();
+                                tokio::spawn(async move {
+                                    let futures = targets.into_iter().map(|spec| {
+                                        crate::probe::diagnose_target_spec(spec, Duration::from_secs(3))
+                                    });
+                                    let results = join_all(futures).await;
+                                    let _ = tx.send(WsNodeMessage::DiagResult { request_id, results });
                                 });
-                                let results = join_all(futures).await;
-                                let _ = tx.send(WsNodeMessage::DiagResult { request_id, results });
-                            });
+                            }
+                            Err(e) => {
+                                tracing::debug!("WS parse error: {}", e);
+                            }
                         }
-                        Err(e) => {
-                            tracing::debug!("WS parse error: {}", e);
-                        }
-                    },
+                    }
                     Some(Ok(Message::Ping(payload))) => {
-                        if write.send(Message::Pong(payload)).await.is_err() {
-                            break;
+                        last_rx = tokio::time::Instant::now();
+                        idle_deadline.as_mut().reset(last_rx + read_idle_timeout);
+                        match tokio::time::timeout(write_timeout, write.send(Message::Pong(payload))).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                tracing::warn!("websocket pong send error: {}", e);
+                                break;
+                            }
+                            Err(_) => {
+                                tracing::warn!("websocket pong write timed out after {:?}, forcing reconnect", write_timeout);
+                                break;
+                            }
                         }
+                    }
+                    Some(Ok(Message::Binary(_)))
+                    | Some(Ok(Message::Pong(_)))
+                    | Some(Ok(Message::Frame(_))) => {
+                        last_rx = tokio::time::Instant::now();
+                        idle_deadline.as_mut().reset(last_rx + read_idle_timeout);
                     }
                     Some(Ok(Message::Close(_))) | None => break,
                     Some(Err(e)) => {
                         tracing::warn!("websocket error: {}", e);
                         break;
                     }
-                    _ => {}
                 }
             }
         }
     }
 
     terminals.close_all().await;
+}
+
+async fn connect_ws_tcp(
+    uri: &tokio_tungstenite::tungstenite::http::Uri,
+    proxy_cfg: Option<&ProxyConfig>,
+    ws_url: &str,
+) -> Option<(tokio::net::TcpStream, bool)> {
+    let is_tls = uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("wss"));
+    let host = uri.host().unwrap_or("").to_string();
+    let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
+    if host.is_empty() {
+        tracing::error!("websocket URL missing host: {}", ws_url);
+        return None;
+    }
+
+    let tcp_stream = if let Some(proxy) = proxy_cfg {
+        match tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            connect_tcp_via_proxy(proxy, &host, port),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                tracing::warn!("websocket proxy tunnel failed: {}", e);
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "websocket proxy tunnel timed out after {:?}",
+                    WS_CONNECT_TIMEOUT
+                );
+                return None;
+            }
+        }
+    } else {
+        let connect_host = host.trim_matches(|c| c == '[' || c == ']');
+        match tokio::time::timeout(
+            WS_CONNECT_TIMEOUT,
+            tokio::net::TcpStream::connect((connect_host, port)),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                tracing::warn!("websocket TCP connect failed: {}", e);
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "websocket TCP connect timed out after {:?}",
+                    WS_CONNECT_TIMEOUT
+                );
+                return None;
+            }
+        }
+    };
+
+    configure_ws_tcp_socket(&tcp_stream);
+    Some((tcp_stream, is_tls))
+}
+
+async fn handle_ws_handshake_outcome<S, R, E>(
+    outcome: Result<Result<(WebSocketStream<S>, R), E>, tokio::time::error::Elapsed>,
+    scheme: &str,
+    ws_url: &str,
+    via_label: &str,
+    backoff_secs: &mut u64,
+    client: &Arc<ControlClient>,
+    manager: &Arc<Mutex<ForwarderManager>>,
+    cache_path: &Path,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    E: std::fmt::Display,
+{
+    match outcome {
+        Ok(Ok((ws_stream, _))) => {
+            tracing::info!("websocket connected to {}{}", ws_url, via_label);
+            *backoff_secs = 1;
+            handle_ws_stream(ws_stream, client, manager, cache_path).await;
+            tracing::warn!("websocket disconnected");
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("{} handshake failed{}: {}", scheme, via_label, e);
+        }
+        Err(_) => {
+            tracing::warn!(
+                "{} handshake timed out after {:?}{}",
+                scheme,
+                WS_CONNECT_TIMEOUT,
+                via_label
+            );
+        }
+    }
 }
 
 pub async fn run_ws_loop(
@@ -202,84 +414,49 @@ pub async fn run_ws_loop(
 
         match req_res {
             Ok(req) => {
-                if let Some(ref proxy_cfg) = client.cfg.control_proxy {
-                    let uri = req.uri().clone();
-                    let is_tls = uri
-                        .scheme_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("wss"));
-                    let host = uri.host().unwrap_or("").to_string();
-                    let port = uri.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
-                    if host.is_empty() {
-                        tracing::error!("websocket URL missing host: {}", ws_url);
+                if let Some((tcp_stream, is_tls)) =
+                    connect_ws_tcp(req.uri(), client.cfg.control_proxy.as_ref(), &ws_url).await
+                {
+                    let via_label = client
+                        .cfg
+                        .control_proxy
+                        .as_ref()
+                        .map(|p| format!(" via {}", p.redacted_display()))
+                        .unwrap_or_default();
+                    if is_tls {
+                        let outcome = tokio::time::timeout(
+                            WS_CONNECT_TIMEOUT,
+                            tokio_tungstenite::client_async_tls(req, tcp_stream),
+                        )
+                        .await;
+                        handle_ws_handshake_outcome(
+                            outcome,
+                            "wss",
+                            &ws_url,
+                            &via_label,
+                            &mut backoff_secs,
+                            &client,
+                            &manager,
+                            &cache_path,
+                        )
+                        .await;
                     } else {
-                        match connect_tcp_via_proxy(proxy_cfg, &host, port).await {
-                            Ok(tcp_stream) => {
-                                if is_tls {
-                                    match tokio_tungstenite::client_async_tls(req, tcp_stream).await
-                                    {
-                                        Ok((ws_stream, _)) => {
-                                            tracing::info!(
-                                                "websocket connected to {} via {}",
-                                                ws_url,
-                                                proxy_cfg.redacted_display()
-                                            );
-                                            backoff_secs = 1;
-                                            handle_ws_stream(
-                                                ws_stream,
-                                                &client,
-                                                &manager,
-                                                &cache_path,
-                                            )
-                                            .await;
-                                            tracing::warn!("websocket disconnected");
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!(
-                                                "proxied wss handshake failed: {}",
-                                                e
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    match tokio_tungstenite::client_async(req, tcp_stream).await {
-                                        Ok((ws_stream, _)) => {
-                                            tracing::info!(
-                                                "websocket connected to {} via {}",
-                                                ws_url,
-                                                proxy_cfg.redacted_display()
-                                            );
-                                            backoff_secs = 1;
-                                            handle_ws_stream(
-                                                ws_stream,
-                                                &client,
-                                                &manager,
-                                                &cache_path,
-                                            )
-                                            .await;
-                                            tracing::warn!("websocket disconnected");
-                                        }
-                                        Err(e) => {
-                                            tracing::warn!("proxied ws handshake failed: {}", e);
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!("websocket proxy tunnel failed: {}", e);
-                            }
-                        }
-                    }
-                } else {
-                    match tokio_tungstenite::connect_async(req).await {
-                        Ok((ws_stream, _)) => {
-                            tracing::info!("websocket connected to {}", ws_url);
-                            backoff_secs = 1;
-                            handle_ws_stream(ws_stream, &client, &manager, &cache_path).await;
-                            tracing::warn!("websocket disconnected");
-                        }
-                        Err(e) => {
-                            tracing::warn!("websocket connect failed: {}", e);
-                        }
+                        let outcome = tokio::time::timeout(
+                            WS_CONNECT_TIMEOUT,
+                            tokio_tungstenite::client_async(req, tcp_stream),
+                        )
+                        .await;
+                        handle_ws_handshake_outcome(
+                            outcome,
+                            "ws",
+                            &ws_url,
+                            &via_label,
+                            &mut backoff_secs,
+                            &client,
+                            &manager,
+                            &cache_path,
+                        )
+                        .await;
                     }
                 }
             }
@@ -360,5 +537,200 @@ pub async fn run_poll_and_report_loop(
                 tracing::warn!("status report failed: {}", e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::oneshot;
+
+    fn make_test_ws_deps() -> (
+        Arc<ControlClient>,
+        Arc<Mutex<ForwarderManager>>,
+        std::path::PathBuf,
+    ) {
+        let cfg = NodeConfig {
+            panel_url: "http://127.0.0.1:18900".to_string(),
+            token: "test-token".to_string(),
+            poll_interval: 5,
+            listen_ipv4: "127.0.0.1".to_string(),
+            listen_ipv6: "::1".to_string(),
+            default_outbound_ipv4: None,
+            control_proxy: None,
+            disable_terminal: true,
+            cache_path: std::env::temp_dir().join("conduit-deck-ws-test-cache.json"),
+        };
+        let cache_path = cfg.cache_path.clone();
+        let manager = Arc::new(Mutex::new(ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            &cfg,
+        )));
+        let client = Arc::new(ControlClient::new(cfg));
+        (client, manager, cache_path)
+    }
+
+    #[tokio::test]
+    async fn ws_client_disconnects_on_read_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // Accept the WS handshake and intentionally do not poll `server_ws.next()`
+            // so tokio-tungstenite cannot auto-reply with Pong — simulating a dead link.
+            let _server_ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _ = stop_rx.await;
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (client, manager, cache_path) = make_test_ws_deps();
+
+        let started = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            handle_ws_stream_with_timeouts(
+                ws_stream,
+                &client,
+                &manager,
+                &cache_path,
+                Duration::from_millis(50),
+                Duration::from_millis(180),
+                Duration::from_secs(1),
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(res.is_ok(), "WS client hung instead of timing out idle read");
+        assert!(
+            elapsed >= Duration::from_millis(140),
+            "exited too early ({elapsed:?}), idle deadline likely did not trigger"
+        );
+        let _ = stop_tx.send(());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_client_sends_periodic_ping_and_stays_alive_on_pong() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut server_ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let mut ping_count = 0usize;
+            while let Some(Ok(msg)) = server_ws.next().await {
+                if let Message::Ping(payload) = msg {
+                    ping_count += 1;
+                    server_ws.send(Message::Pong(payload)).await.unwrap();
+                    if ping_count >= 4 && started.elapsed() >= Duration::from_millis(280) {
+                        server_ws.send(Message::Close(None)).await.unwrap();
+                        break;
+                    }
+                }
+            }
+            ping_count
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (client, manager, cache_path) = make_test_ws_deps();
+
+        let started = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_ws_stream_with_timeouts(
+                ws_stream,
+                &client,
+                &manager,
+                &cache_path,
+                Duration::from_millis(50),
+                Duration::from_millis(180),
+                Duration::from_secs(1),
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(res.is_ok(), "client did not exit promptly after Close");
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "client disconnected prematurely ({elapsed:?}) despite Pong responses"
+        );
+        let ping_count = server.await.unwrap();
+        assert!(
+            ping_count >= 2,
+            "expected at least 2 periodic pings, got {ping_count}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_client_stays_alive_on_server_json_ping() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut server_ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let ping_json = serde_json::to_string(&WsServerMessage::Ping).unwrap();
+            for _ in 0..6 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                server_ws
+                    .send(Message::Text(ping_json.clone().into()))
+                    .await
+                    .unwrap();
+            }
+            server_ws.send(Message::Close(None)).await.unwrap();
+        });
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+        let (client, manager, cache_path) = make_test_ws_deps();
+
+        let started = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_ws_stream_with_timeouts(
+                ws_stream,
+                &client,
+                &manager,
+                &cache_path,
+                Duration::from_secs(60),
+                Duration::from_millis(180),
+                Duration::from_secs(1),
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(res.is_ok(), "client did not exit promptly after Close");
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "client disconnected early ({elapsed:?}) despite server JSON Ping frames"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn configure_ws_tcp_socket_sets_nodelay_and_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let stream = TcpStream::connect(addr).await.unwrap();
+
+        configure_ws_tcp_socket(&stream);
+
+        assert!(stream.nodelay().unwrap());
+        assert!(socket2::SockRef::from(&stream).keepalive().unwrap());
+        let _ = accept_task.await.unwrap();
     }
 }
