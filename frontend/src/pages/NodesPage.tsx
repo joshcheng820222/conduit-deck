@@ -60,7 +60,15 @@ interface NodesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.3.0';
+const TARGET_NODE_VERSION = '1.3.1';
+const WS_DISCONNECTED_BADGE_TOOLTIP =
+  'HTTP 心跳正常，但 WebSocket 控制通道未连接；远程终端、规则诊断与一键升级暂不可用，请重启节点服务或升级至 v1.3.1+';
+const WS_DISCONNECTED_ACTION_TOOLTIP =
+  '控制通道未连接，请先重启节点或升级至 v1.3.1+';
+
+function isWsDisconnected(n: NodeView): boolean {
+  return n.online && n.ws_connected === false;
+}
 
 function isNodeOutdated(n: NodeView): boolean {
   return (
@@ -127,7 +135,7 @@ export function NodesPage({
 
   const onlineNodes = useMemo(() => nodes.filter((n) => n.online), [nodes]);
   const upgradableOnlineNodes = useMemo(
-    () => onlineNodes.filter((n) => !n.terminal_disabled),
+    () => onlineNodes.filter((n) => !n.terminal_disabled && n.ws_connected !== false),
     [onlineNodes],
   );
   const pendingUpgradeCount = useMemo(
@@ -403,6 +411,7 @@ export function NodesPage({
             const mem = Math.min(100, Math.max(0, n.mem_usage ?? 0));
             const termLocked = Boolean(n.disable_terminal || n.terminal_disabled);
             const runtimeTermLocked = Boolean(n.terminal_disabled);
+            const wsDisconnected = isWsDisconnected(n);
 
             return (
               <div
@@ -440,6 +449,16 @@ export function NodesPage({
                         {n.region && <Badge tone="neutral">{n.region}</Badge>}
                         {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
                         {n.is_po_intranet && <Badge tone="warn">PO 内网</Badge>}
+                        {wsDisconnected && (
+                          <Badge
+                            tone="warn"
+                            title={WS_DISCONNECTED_BADGE_TOOLTIP}
+                            className="cursor-help"
+                          >
+                            <AlertTriangle className="h-2.5 w-2.5" strokeWidth={2} />
+                            WS 断开
+                          </Badge>
+                        )}
                         {termLocked && (
                           <Badge tone="warn">
                             <Lock className="h-2.5 w-2.5" strokeWidth={2} />
@@ -662,14 +681,16 @@ export function NodesPage({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={!n.online || termLocked}
+                      disabled={!n.online || wsDisconnected || termLocked}
                       onClick={() => setTermNodeId(n.id)}
                       title={
                         termLocked
                           ? '该节点已启用 DISABLE_TERMINAL 安全隔离，禁用远程终端'
-                          : n.online
-                            ? '打开 Web 反向 PTY 终端'
-                            : '节点离线'
+                          : !n.online
+                            ? '节点离线'
+                            : wsDisconnected
+                              ? WS_DISCONNECTED_ACTION_TOOLTIP
+                              : '打开 Web 反向 PTY 终端'
                       }
                       className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
@@ -678,14 +699,21 @@ export function NodesPage({
                     </button>
                     <button
                       type="button"
-                      disabled={!n.online || runtimeTermLocked || upgradingIds.has(n.id)}
+                      disabled={
+                        !n.online ||
+                        wsDisconnected ||
+                        runtimeTermLocked ||
+                        upgradingIds.has(n.id)
+                      }
                       onClick={() => handleUpgradeSingle(n)}
                       title={
                         runtimeTermLocked
                           ? '节点端已禁用远程命令执行 (DISABLE_TERMINAL)，请通过 SSH 手动升级'
-                          : n.online
-                            ? '一键原地远程升级'
-                            : '节点离线'
+                          : !n.online
+                            ? '节点离线'
+                            : wsDisconnected
+                              ? WS_DISCONNECTED_ACTION_TOOLTIP
+                              : '一键原地远程升级'
                       }
                       className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
@@ -768,6 +796,7 @@ export function NodesPage({
                 const upBps = rate?.upload_bps ?? 0;
                 const termLocked = Boolean(n.disable_terminal || n.terminal_disabled);
                 const runtimeTermLocked = Boolean(n.terminal_disabled);
+                const wsDisconnected = isWsDisconnected(n);
 
                 return (
                   <tr key={n.id} className="hover:bg-[var(--bg-muted)]/60">
@@ -798,6 +827,16 @@ export function NodesPage({
                         {n.ip_stack === 'ipv6' && <Badge tone="neutral">IPv6</Badge>}
                         {n.ip_stack === 'dual' && <Badge tone="ok">双栈</Badge>}
                         {n.is_po_intranet && <Badge tone="warn">PO 内网</Badge>}
+                        {wsDisconnected && (
+                          <Badge
+                            tone="warn"
+                            title={WS_DISCONNECTED_BADGE_TOOLTIP}
+                            className="cursor-help"
+                          >
+                            <AlertTriangle className="h-2.5 w-2.5" strokeWidth={2} />
+                            WS 断开
+                          </Badge>
+                        )}
                         {termLocked && (
                           <Badge tone="warn">
                             <Lock className="h-2.5 w-2.5" strokeWidth={2} />
@@ -924,14 +963,21 @@ export function NodesPage({
                         </span>
                         <button
                           type="button"
-                          disabled={!n.online || runtimeTermLocked || upgradingIds.has(n.id)}
+                          disabled={
+                            !n.online ||
+                            wsDisconnected ||
+                            runtimeTermLocked ||
+                            upgradingIds.has(n.id)
+                          }
                           onClick={() => handleUpgradeSingle(n)}
                           title={
                             runtimeTermLocked
                               ? '节点端已启用 DISABLE_TERMINAL 安全隔离，请通过 SSH 手动执行安装命令升级'
-                              : n.online
-                                ? `按「${roleLabel(n.role)} / ${n.ip_stack === 'ipv6' ? '仅 IPv6' : n.ip_stack === 'dual' ? '双栈' : 'IPv4'}」配置原地远程升级`
-                                : '节点离线时无法远程升级'
+                              : !n.online
+                                ? '节点离线时无法远程升级'
+                                : wsDisconnected
+                                  ? WS_DISCONNECTED_ACTION_TOOLTIP
+                                  : `按「${roleLabel(n.role)} / ${n.ip_stack === 'ipv6' ? '仅 IPv6' : n.ip_stack === 'dual' ? '双栈' : 'IPv4'}」配置原地远程升级`
                           }
                           aria-label={`远程升级 ${n.name}`}
                           className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
@@ -946,14 +992,16 @@ export function NodesPage({
                         </button>
                         <button
                           type="button"
-                          disabled={!n.online || termLocked}
+                          disabled={!n.online || wsDisconnected || termLocked}
                           onClick={() => setTermNodeId(n.id)}
                           title={
                             termLocked
                               ? '该节点已启用 DISABLE_TERMINAL 安全隔离，禁用远程 Web 终端'
-                              : n.online
-                                ? '打开 Web 反向 PTY 终端'
-                                : '节点离线时无法连接终端'
+                              : !n.online
+                                ? '节点离线时无法连接终端'
+                                : wsDisconnected
+                                  ? WS_DISCONNECTED_ACTION_TOOLTIP
+                                  : '打开 Web 反向 PTY 终端'
                           }
                           aria-label={`打开终端 ${n.name}`}
                           className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
@@ -1250,7 +1298,7 @@ export function NodesPage({
               className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3.5"
             >
               <span className="text-[12px] text-[var(--text-muted)]">
-                已匹配 {batchTargets.length} 台在线节点（离线或禁用终端节点自动排除）
+                已匹配 {batchTargets.length} 台在线节点（离线、控制通道断开或禁用终端节点自动排除）
               </span>
               <div className="flex items-center gap-2">
                 <button

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -95,6 +95,15 @@ impl WsHub {
             .await
             .get(&node_id)
             .is_some_and(|list| !list.is_empty())
+    }
+
+    pub async fn connected_node_ids(&self) -> HashSet<i64> {
+        self.inner
+            .read()
+            .await
+            .iter()
+            .filter_map(|(&node_id, list)| (!list.is_empty()).then_some(node_id))
+            .collect()
     }
 
     pub async fn send_to_node(&self, node_id: i64, msg: WsServerMessage) -> bool {
