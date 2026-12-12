@@ -215,6 +215,111 @@ pub struct NodeInterfaceInfo {
     pub ipv4: String,
 }
 
+/// Returns true for loopback, container/Docker/CNI/LXC bridges and veths,
+/// hypervisor virtual NAT/TAP devices, and pseudo/tunnel interfaces that
+/// should be excluded from node address display and host NIC quota billing.
+///
+/// Matches `"br-"` (Docker custom bridges like `br-35c1af5f8d90`) while
+/// intentionally keeping host bridges such as `br0` and `vmbr0`.
+pub fn is_virtual_or_ignored_interface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "lo" || lower.starts_with("lo:") {
+        return true;
+    }
+    const IGNORED_PREFIXES: &[&str] = &[
+        // Container / Docker / Podman / K8s / CNI / LXC bridges & veths
+        // Note: "br-" matches Docker custom bridges (br-35c1af5f8d90) while
+        // preserving real host bridges like br0 / vmbr0.
+        "docker",
+        "br-",
+        "veth",
+        "podman",
+        "nerdctl",
+        "cni",
+        "flannel",
+        "cali",
+        "cilium",
+        "kube",
+        "weave",
+        "lxc",
+        "lxdbr",
+        "incusbr",
+        "nodelocaldns",
+        // Hypervisor / VM virtual NAT bridges & TAPs
+        "virbr",
+        "vboxnet",
+        "vmnet",
+        "vnet",
+        "tap",
+        // Kernel pseudo / dummy / overlay / tunnel devices
+        "dummy",
+        "ifb",
+        "teql",
+        "tun",
+        "utun",
+        "wg",
+        "tailscale",
+        "zt",
+        "sit",
+        "gre",
+        "ip6tnl",
+        "ip6gre",
+        "ip_vti",
+        "erspan",
+    ];
+    IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Returns true for non-routable / local / benchmark (Fake-IP) IPv4 addresses
+/// that have no meaning as forwarding bind or inspection addresses.
+///
+/// Preserves RFC1918 (`10/8`, `172.16/12`, `192.168/16`) and CGNAT (`100.64/10`)
+/// because cloud VPC and IX nodes legitimately bind those on physical NICs.
+pub fn is_ignored_interface_ipv4(ipv4: &str) -> bool {
+    let Ok(ip) = ipv4.trim().parse::<std::net::Ipv4Addr>() else {
+        return true;
+    };
+    let octets = ip.octets();
+    let is_benchmark_or_fake_ip = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || is_benchmark_or_fake_ip
+}
+
+impl NodeInterfaceInfo {
+    /// Returns true if both the interface name and IPv4 address are meaningful to display.
+    pub fn is_displayable(&self) -> bool {
+        !is_virtual_or_ignored_interface_name(&self.name) && !is_ignored_interface_ipv4(&self.ipv4)
+    }
+}
+
+/// Trims, filters out meaningless virtual/non-routable interfaces, deduplicates,
+/// and sorts deterministically by `(name, ipv4)`.
+pub fn filter_displayable_interfaces(
+    interfaces: impl IntoIterator<Item = NodeInterfaceInfo>,
+) -> Vec<NodeInterfaceInfo> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for iface in interfaces {
+        let cleaned = NodeInterfaceInfo {
+            name: iface.name.trim().to_string(),
+            ipv4: iface.ipv4.trim().to_string(),
+        };
+        if !cleaned.is_displayable() {
+            continue;
+        }
+        let key = (cleaned.name.clone(), cleaned.ipv4.clone());
+        if seen.insert(key) {
+            out.push(cleaned);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.ipv4.cmp(&b.ipv4)));
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerError {
     pub port: u16,
@@ -866,5 +971,115 @@ mod tests {
         assert_eq!(encoded, r#"["socks","fet","http","tls"]"#);
         let decoded: Vec<BlockedProtocol> = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, BlockedProtocol::ALL.to_vec());
+    }
+
+    #[test]
+    fn filter_displayable_interfaces_strips_docker_virtual_and_non_routable_ips() {
+        let nic = |name: &str, ipv4: &str| NodeInterfaceInfo {
+            name: name.to_string(),
+            ipv4: ipv4.to_string(),
+        };
+
+        // Turin-like host: strip docker0 and br-*, keep eth0
+        let turin = filter_displayable_interfaces(vec![
+            nic("br-35c1af5f8d90", "172.19.0.1"),
+            nic("docker0", "172.17.0.1"),
+            nic("eth0", "216.236.61.26"),
+        ]);
+        assert_eq!(turin, vec![nic("eth0", "216.236.61.26")]);
+
+        // [V5] CNIX HK-like host: preserve real host bridge br0 while stripping br-*, docker0, virbr0
+        let v5_cnix = filter_displayable_interfaces(vec![
+            nic("br-1d6cb359c316", "172.24.0.1"),
+            nic("docker0", "172.17.0.1"),
+            nic("virbr0", "192.168.122.1"),
+            nic("br0", "138.252.162.111"),
+            nic("br0", "193.227.109.112"),
+        ]);
+        assert_eq!(
+            v5_cnix,
+            vec![
+                nic("br0", "138.252.162.111"),
+                nic("br0", "193.227.109.112"),
+            ]
+        );
+
+        // Preserve legitimate VPC/IX RFC1918 and host NICs
+        let valid_vpc = vec![
+            nic("bond0", "203.0.113.5"),
+            nic("ens5", "10.0.16.10"),
+            nic("eth0", "172.30.5.227"),
+            nic("eth2", "192.168.80.143"),
+            nic("venet0", "198.51.100.20"),
+            nic("vmbr0", "198.51.100.10"),
+        ];
+        assert_eq!(filter_displayable_interfaces(valid_vpc.clone()), valid_vpc);
+
+        // Filter all ignored virtual/container/hypervisor/tunnel interface prefixes
+        let ignored_ifaces = [
+            "lo",
+            "lo:0",
+            "docker_gwbridge",
+            "veth12a",
+            "podman0",
+            "cni0",
+            "flannel.1",
+            "cali123",
+            "cilium_host",
+            "kube-ipvs0",
+            "lxcbr0",
+            "lxdbr0",
+            "incusbr0",
+            "vboxnet0",
+            "vmnet8",
+            "vnet0",
+            "tap0",
+            "dummy0",
+            "tun0",
+            "utun0",
+            "wg0",
+            "tailscale0",
+            "zt1234",
+            "sit0",
+            "gre0",
+            "ip6tnl0",
+            "ip_vti0",
+        ]
+        .into_iter()
+        .map(|name| nic(name, "10.99.0.1"))
+        .collect::<Vec<_>>();
+        assert!(filter_displayable_interfaces(ignored_ifaces).is_empty());
+
+        // Filter non-routable / Fake-IP / malformed IPv4s even on eth0
+        let bad_ips = [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.169.254",
+            "198.18.0.1",
+            "198.19.255.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "not-an-ip",
+        ]
+        .into_iter()
+        .map(|ip| nic("eth0", ip))
+        .collect::<Vec<_>>();
+        assert!(filter_displayable_interfaces(bad_ips).is_empty());
+
+        // Deduplicates and sorts deterministically
+        let dupes = filter_displayable_interfaces(vec![
+            nic(" eth1 ", " 10.0.0.2 "),
+            nic("eth0", "10.0.0.3"),
+            nic("eth0", "10.0.0.1"),
+            nic("eth1", "10.0.0.2"),
+        ]);
+        assert_eq!(
+            dupes,
+            vec![
+                nic("eth0", "10.0.0.1"),
+                nic("eth0", "10.0.0.3"),
+                nic("eth1", "10.0.0.2"),
+            ]
+        );
     }
 }

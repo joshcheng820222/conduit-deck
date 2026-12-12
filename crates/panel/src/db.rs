@@ -3,9 +3,10 @@ use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
-    BlockedProtocol, ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node,
-    NodeInterfaceInfo, NodeRole, Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint,
-    RuleHopStage, RuleMode, RuleTarget, TrafficCountMode, TrafficQuotaCycle,
+    filter_displayable_interfaces, BlockedProtocol, ForwardRule, IpStack, ListenerError,
+    LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole, Protocol, ProxyProtocolVersion,
+    RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, TrafficCountMode,
+    TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
     CreateNodeRequest, CreateRuleRequest, McpSettingsView, NodeRuntimeView, NodeStatusReport,
@@ -920,8 +921,9 @@ impl Db {
         report: &NodeStatusReport,
     ) -> Result<(), sqlx::Error> {
         let now = Utc::now().to_rfc3339();
+        let filtered_interfaces = filter_displayable_interfaces(report.interfaces.iter().cloned());
         let interfaces_json =
-            serde_json::to_string(&report.interfaces).unwrap_or_else(|_| "[]".into());
+            serde_json::to_string(&filtered_interfaces).unwrap_or_else(|_| "[]".into());
         let errors_json =
             serde_json::to_string(&report.listener_errors).unwrap_or_else(|_| "[]".into());
         let occupied_tcp_json =
@@ -1270,9 +1272,10 @@ impl Db {
             let online = DateTime::parse_from_rfc3339(&last_seen)
                 .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() <= ONLINE_WINDOW_SECS)
                 .unwrap_or(false);
-            let interfaces: Vec<NodeInterfaceInfo> =
+            let raw_interfaces: Vec<NodeInterfaceInfo> =
                 serde_json::from_str(row.get::<String, _>("interfaces_json").as_str())
                     .unwrap_or_default();
+            let interfaces = filter_displayable_interfaces(raw_interfaces);
             let listener_errors: Vec<ListenerError> =
                 serde_json::from_str(row.get::<String, _>("listener_errors_json").as_str())
                     .unwrap_or_default();
@@ -2463,5 +2466,131 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
         }
+    }
+
+    #[tokio::test]
+    async fn node_status_filters_virtual_and_docker_interfaces_on_write_and_read() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let node = db
+            .create_node(
+                &sample_node_req("Turin-Mix", NodeRole::OverseasDirect, "216.236.61.26", ""),
+                "tok-iface-filter",
+            )
+            .await
+            .unwrap();
+
+        let report = NodeStatusReport {
+            node_version: "1.4.0".into(),
+            cpu_usage: 1.0,
+            mem_usage: 2.0,
+            active_connections: 0,
+            uptime_secs: 60,
+            interfaces: vec![
+                NodeInterfaceInfo {
+                    name: "docker0".into(),
+                    ipv4: "172.17.0.1".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "br-35c1af5f8d90".into(),
+                    ipv4: "172.19.0.1".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "virbr0".into(),
+                    ipv4: "192.168.122.1".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "eth0".into(),
+                    ipv4: "169.254.1.1".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "br0".into(),
+                    ipv4: "138.252.162.111".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "eth0".into(),
+                    ipv4: "216.236.61.26".into(),
+                },
+            ],
+            listener_errors: vec![],
+            traffic: vec![],
+            occupied_tcp_ports: vec![],
+            occupied_udp_ports: vec![],
+            rule_latencies: vec![],
+            security_health: None,
+            terminal_disabled: false,
+            applied_revision: Some(1),
+            nic_rx_delta: None,
+            nic_tx_delta: None,
+        };
+
+        db.upsert_node_status(node.id, &report).await.unwrap();
+
+        let stored_raw: String =
+            sqlx::query_scalar("SELECT interfaces_json FROM node_runtime_status WHERE node_id = ?")
+                .bind(node.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let stored_ifaces: Vec<NodeInterfaceInfo> = serde_json::from_str(&stored_raw).unwrap();
+        assert_eq!(
+            stored_ifaces,
+            vec![
+                NodeInterfaceInfo {
+                    name: "br0".into(),
+                    ipv4: "138.252.162.111".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "eth0".into(),
+                    ipv4: "216.236.61.26".into(),
+                },
+            ]
+        );
+
+        // Simulate legacy dirty DB row directly before read
+        let legacy_dirty = serde_json::to_string(&vec![
+            NodeInterfaceInfo {
+                name: "docker0".into(),
+                ipv4: "172.17.0.1".into(),
+            },
+            NodeInterfaceInfo {
+                name: "br-abc123".into(),
+                ipv4: "172.24.0.1".into(),
+            },
+            NodeInterfaceInfo {
+                name: "virbr0".into(),
+                ipv4: "192.168.122.1".into(),
+            },
+            NodeInterfaceInfo {
+                name: "br0".into(),
+                ipv4: "193.227.109.112".into(),
+            },
+            NodeInterfaceInfo {
+                name: "ens5".into(),
+                ipv4: "10.0.16.10".into(),
+            },
+        ])
+        .unwrap();
+        sqlx::query("UPDATE node_runtime_status SET interfaces_json = ? WHERE node_id = ?")
+            .bind(&legacy_dirty)
+            .bind(node.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let views = db.list_node_views().await.unwrap();
+        let view = views.into_iter().find(|v| v.node.id == node.id).unwrap();
+        assert_eq!(
+            view.runtime.interfaces,
+            vec![
+                NodeInterfaceInfo {
+                    name: "br0".into(),
+                    ipv4: "193.227.109.112".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "ens5".into(),
+                    ipv4: "10.0.16.10".into(),
+                },
+            ]
+        );
     }
 }

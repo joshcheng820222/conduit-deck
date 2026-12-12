@@ -5,7 +5,9 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use if_addrs::IfAddr;
-use conduit_deck_shared::models::NodeInterfaceInfo;
+use conduit_deck_shared::models::{
+    filter_displayable_interfaces, is_virtual_or_ignored_interface_name, NodeInterfaceInfo,
+};
 use conduit_deck_shared::protocol::TrafficDelta;
 use sysinfo::System;
 
@@ -106,25 +108,19 @@ pub fn collect_interfaces() -> Vec<NodeInterfaceInfo> {
     let Ok(addrs) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for iface in addrs {
+    let raw = addrs.into_iter().filter_map(|iface| {
         if iface.is_loopback() {
-            continue;
+            return None;
         }
-        if let IfAddr::V4(v4) = iface.addr {
-            let ip = v4.ip.to_string();
-            let key = (iface.name.clone(), ip.clone());
-            if seen.insert(key) {
-                out.push(NodeInterfaceInfo {
-                    name: iface.name,
-                    ipv4: ip,
-                });
-            }
+        match iface.addr {
+            IfAddr::V4(v4) => Some(NodeInterfaceInfo {
+                name: iface.name,
+                ipv4: v4.ip.to_string(),
+            }),
+            _ => None,
         }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.ipv4.cmp(&b.ipv4)));
-    out
+    });
+    filter_displayable_interfaces(raw)
 }
 
 pub fn parse_proc_net_ports(content: &str, listen_only: bool) -> Vec<u16> {
@@ -207,32 +203,7 @@ impl MetricsCollector {
 }
 
 fn is_ignored_quota_interface(iface: &str) -> bool {
-    let lower = iface.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower == "lo" {
-        return true;
-    }
-    const IGNORED_PREFIXES: &[&str] = &[
-        "docker",
-        "veth",
-        "br-",
-        "virbr",
-        "cni",
-        "flannel",
-        "cali",
-        "podman",
-        "kube",
-        "dummy",
-        "tun",
-        "tap",
-        "wg",
-        "tailscale",
-        "zt",
-        "sit",
-        "gre",
-        "ip6tnl",
-        "ip_vti",
-    ];
-    IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
+    is_virtual_or_ignored_interface_name(iface)
 }
 
 pub fn parse_proc_net_dev_bytes(content: &str) -> (u64, u64) {
