@@ -1,4 +1,5 @@
-export type NodeRole = 'entry' | 'exit' | 'relay' | 'egress';
+export type NodeRole = 'entry' | 'exit' | 'relay' | 'egress' | 'overseas_direct';
+export type BlockedProtocol = 'socks' | 'fet' | 'http' | 'tls';
 export type IpStack = 'ipv4' | 'ipv6' | 'dual';
 export type ProxyProtocol = '' | 'socks5' | 'http';
 export type TrafficQuotaCycle = 'unlimited' | 'monthly' | 'yearly';
@@ -80,6 +81,7 @@ export interface NodeView {
   traffic_count_mode: TrafficCountMode;
   traffic_reset_day: number;
   traffic_reset_month: number;
+  blocked_protocols?: BlockedProtocol[];
   created_at: string;
   online: boolean;
   ws_connected?: boolean;
@@ -257,6 +259,7 @@ export interface CreateNodePayload {
   traffic_reset_month: number;
   initial_used_bytes?: number | null;
   set_used_bytes?: number | null;
+  blocked_protocols?: BlockedProtocol[];
 }
 
 export interface CreateRulePayload {

@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 use conduit_deck_shared::models::{
-    ForwardRule, LoadBalanceStrategy, Node, Protocol, ProxyProtocolVersion, RuleHopEndpoint,
-    RuleMode,
+    BlockedProtocol, ForwardRule, LoadBalanceStrategy, Node, Protocol, ProxyProtocolVersion,
+    RuleHopEndpoint, RuleMode,
 };
 use conduit_deck_shared::protocol::{ListenerConfig, ProxyProtocolConfig};
 
@@ -164,16 +164,20 @@ fn push_hop_listeners(
     tcp_send: ProxyProtocolVersion,
     tcp_accept: bool,
     trusted: Vec<String>,
+    blocked_protocols: &[BlockedProtocol],
 ) {
     for proto in rule.protocol.expand() {
-        let pp = if proto == Protocol::Tcp {
-            ProxyProtocolConfig {
-                send: tcp_send,
-                accept: tcp_accept,
-                trusted: if tcp_accept { trusted.clone() } else { Vec::new() },
-            }
+        let (pp, bp) = if proto == Protocol::Tcp {
+            (
+                ProxyProtocolConfig {
+                    send: tcp_send,
+                    accept: tcp_accept,
+                    trusted: if tcp_accept { trusted.clone() } else { Vec::new() },
+                },
+                blocked_protocols.to_vec(),
+            )
         } else {
-            ProxyProtocolConfig::default()
+            (ProxyProtocolConfig::default(), Vec::new())
         };
         out.push(ListenerConfig {
             rule_id: rule.id,
@@ -183,6 +187,7 @@ fn push_hop_listeners(
             load_balance_strategy: lb,
             outbound_bind_ipv4: outbound_bind_ipv4.clone(),
             proxy_protocol: pp,
+            blocked_protocols: bp,
         });
     }
 }
@@ -257,6 +262,10 @@ pub fn compile_node_listeners_for_version(
     rules: &[ForwardRule],
 ) -> Vec<ListenerConfig> {
     let node_map: HashMap<i64, &Node> = nodes.iter().map(|n| (n.id, n)).collect();
+    let self_blocked = node_map
+        .get(&node_id)
+        .map(|n| BlockedProtocol::normalize_for_role(n.role, Some(&n.blocked_protocols)))
+        .unwrap_or_default();
     let mut listeners = Vec::new();
 
     'rule_loop: for rule in rules {
@@ -405,6 +414,7 @@ pub fn compile_node_listeners_for_version(
                         tcp_send,
                         tcp_accept,
                         trusted.clone(),
+                        &self_blocked,
                     );
                 }
             }
@@ -452,6 +462,7 @@ mod tests {
             traffic_count_mode: Default::default(),
             traffic_reset_day: 1,
             traffic_reset_month: 1,
+            blocked_protocols: Vec::new(),
             created_at: String::new(),
         }
     }
@@ -1048,5 +1059,52 @@ mod tests {
         assert!(n8[0].proxy_protocol.accept);
         assert_eq!(n8[0].proxy_protocol.trusted, vec!["7.7.7.7"]);
         assert_eq!(n8[0].proxy_protocol.send, ProxyProtocolVersion::V2);
+    }
+
+    #[test]
+    fn blocked_protocols_emitted_only_for_tcp_on_exit_and_egress_and_overseas_direct_compiles() {
+        let mut overseas = sample_node(1, NodeRole::OverseasDirect, "1.1.1.1", "");
+        overseas.blocked_protocols = BlockedProtocol::ALL.to_vec(); // defensive: non-exit/egress ignored
+
+        let mut exit = sample_node(2, NodeRole::Exit, "2.2.2.2", "10.0.0.2");
+        exit.blocked_protocols = vec![BlockedProtocol::Socks, BlockedProtocol::Http];
+
+        let mut egress = sample_node(3, NodeRole::Egress, "3.3.3.3", "");
+        egress.blocked_protocols = BlockedProtocol::ALL.to_vec();
+
+        let nodes = vec![overseas, exit, egress];
+
+        // Direct rule: OverseasDirect -> Egress -> Target (TcpUdp)
+        let mut r_direct = sample_rule(901, RuleMode::Direct);
+        r_direct.protocol = Protocol::TcpUdp;
+        r_direct.entry_node_id = 1;
+        r_direct.exit_node_id = None;
+        r_direct.ix_port = None;
+        r_direct.egress_node_id = Some(3);
+        r_direct.egress_port = Some(30001);
+
+        let l_overseas = compile_node_listeners(1, &nodes, &[r_direct.clone()]);
+        assert_eq!(l_overseas.len(), 2);
+        assert_eq!(l_overseas[0].targets, vec!["3.3.3.3:30001"]);
+        assert!(l_overseas[0].blocked_protocols.is_empty());
+        assert!(l_overseas[1].blocked_protocols.is_empty());
+
+        let l_egress = compile_node_listeners(3, &nodes, &[r_direct]);
+        assert_eq!(l_egress.len(), 2);
+        assert_eq!(l_egress[0].protocol, Protocol::Tcp);
+        assert_eq!(l_egress[0].blocked_protocols, BlockedProtocol::ALL.to_vec());
+        assert_eq!(l_egress[1].protocol, Protocol::Udp);
+        assert!(l_egress[1].blocked_protocols.is_empty());
+
+        // IX rule: Entry (1) -> Exit (2) -> Target (TcpUdp)
+        let mut r_ix = sample_rule(902, RuleMode::IxChain);
+        r_ix.protocol = Protocol::TcpUdp;
+        let l_exit = compile_node_listeners(2, &nodes, &[r_ix]);
+        assert_eq!(l_exit.len(), 2);
+        assert_eq!(
+            l_exit[0].blocked_protocols,
+            vec![BlockedProtocol::Socks, BlockedProtocol::Http]
+        );
+        assert!(l_exit[1].blocked_protocols.is_empty());
     }
 }

@@ -34,6 +34,10 @@
   --err-bg: #da1e28;
   --err-bg-hover: #b81921;
 
+  --info: #007d79;
+  --info-soft: #d9fbfb;
+  --info-soft-fg: #005d5d;
+
   --shadow-drawer: -12px 0 32px rgba(22, 22, 22, 0.12);
   --shadow-dialog: 0 18px 40px rgba(22, 22, 22, 0.18);
 
@@ -74,6 +78,10 @@
   --err-soft-fg: #ffb3b8;
   --err-bg: #da1e28;
   --err-bg-hover: #b81921;
+
+  --info: #08bdba;
+  --info-soft: rgba(8, 189, 186, 0.18);
+  --info-soft-fg: #9ef0f0;
 
   --shadow-drawer: -16px 0 40px rgba(0, 0, 0, 0.6);
   --shadow-dialog: 0 20px 48px rgba(0, 0, 0, 0.72);

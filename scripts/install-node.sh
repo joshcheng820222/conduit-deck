@@ -161,7 +161,7 @@ WAS_ACTIVE=0
 LEGACY_MATCHED=()
 LEGACY_STOPPED=()
 
-for legacy_svc in conduit-deck-node relay-desk-node relay-desk-entry relay-desk-exit relay-desk-relay relay-desk-egress; do
+for legacy_svc in conduit-deck-node conduit-deck-entry conduit-deck-exit conduit-deck-relay conduit-deck-egress conduit-deck-overseas-direct relay-desk-node relay-desk-entry relay-desk-exit relay-desk-relay relay-desk-egress; do
   if [[ "$legacy_svc" != "$SERVICE_NAME" && -f "/opt/${legacy_svc}/start.sh" ]] && grep -Fq "export NODE_TOKEN=\"${NODE_TOKEN}\"" "/opt/${legacy_svc}/start.sh"; then
     LEGACY_MATCHED+=("$legacy_svc")
     if [[ ! -f "${INSTALL_DIR}/config-cache.json" && -f "/opt/${legacy_svc}/config-cache.json" ]]; then

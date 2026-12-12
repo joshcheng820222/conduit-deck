@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, Terminal } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Shield, Terminal } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  BlockedProtocol,
   CreateNodePayload,
   IpStack,
   NodeRole,
@@ -17,7 +18,15 @@ import {
   buildProxyUrl,
   nodeServiceName,
 } from '../utils/deploy';
-import { formatBytes, formatQuotaPct } from '../utils/format';
+import {
+  BLOCKED_PROTOCOL_OPTIONS,
+  DEFAULT_BLOCKED_PROTOCOLS,
+  formatBytes,
+  formatQuotaPct,
+  normalizeBlockedProtocols,
+  roleSupportsBlockedProtocols,
+} from '../utils/format';
+import { parseSemverSupportsBlockedProtocols } from '../utils/ruleHops';
 
 interface NodeDrawerProps {
   open: boolean;
@@ -32,6 +41,7 @@ const ROLE_OPTIONS: { value: NodeRole; label: string; hint: string }[] = [
   { value: 'exit', label: 'IX 出口', hint: '通过专线接收前置流量并出站' },
   { value: 'relay', label: '通用节点', hint: '单机直连或接出口节点' },
   { value: 'egress', label: '出口', hint: '独立落地机，可接在通用或 IX 之后' },
+  { value: 'overseas_direct', label: '海外直连机', hint: '海外回国优化线路 VPS / 独服' },
 ];
 
 const IP_STACK_OPTIONS: { value: IpStack; label: string; hint: string }[] = [
@@ -102,6 +112,9 @@ export function NodeDrawer({
   const [proxyUsername, setProxyUsername] = useState('');
   const [proxyPassword, setProxyPassword] = useState('');
   const [disableTerminal, setDisableTerminal] = useState(false);
+  const [blockedProtocols, setBlockedProtocols] = useState<BlockedProtocol[]>(
+    DEFAULT_BLOCKED_PROTOCOLS,
+  );
 
   const [trafficQuotaCycle, setTrafficQuotaCycle] = useState<TrafficQuotaCycle>('unlimited');
   const [trafficLimitInput, setTrafficLimitInput] = useState('1000');
@@ -148,6 +161,11 @@ export function NodeDrawer({
       setProxyUsername(editing.proxy_username || '');
       setProxyPassword(editing.proxy_password || '');
       setDisableTerminal(Boolean(editing.disable_terminal));
+      setBlockedProtocols(
+        roleSupportsBlockedProtocols(editing.role)
+          ? normalizeBlockedProtocols(editing.blocked_protocols)
+          : [...DEFAULT_BLOCKED_PROTOCOLS],
+      );
       const cycle = editing.traffic_quota_cycle || 'unlimited';
       setTrafficQuotaCycle(cycle);
       const limitFmt = bytesToUnitInput(editing.traffic_limit_bytes);
@@ -179,6 +197,7 @@ export function NodeDrawer({
       setProxyUsername('');
       setProxyPassword('');
       setDisableTerminal(false);
+      setBlockedProtocols([...DEFAULT_BLOCKED_PROTOCOLS]);
       setTrafficQuotaCycle('unlimited');
       setTrafficLimitInput('1000');
       setTrafficLimitUnit('GB');
@@ -194,6 +213,17 @@ export function NodeDrawer({
   }, [open, editing]);
 
   const serviceName = nodeServiceName(role);
+
+  const handleRoleChange = (nextRole: NodeRole) => {
+    if (
+      !roleSupportsBlockedProtocols(role) &&
+      roleSupportsBlockedProtocols(nextRole) &&
+      (!editing || !roleSupportsBlockedProtocols(editing.role))
+    ) {
+      setBlockedProtocols([...DEFAULT_BLOCKED_PROTOCOLS]);
+    }
+    setRole(nextRole);
+  };
 
   const activeProxyUrl = isPoIntranet
     ? buildProxyUrl(proxyProtocol, proxyHost, proxyPort, proxyUsername, proxyPassword)
@@ -296,6 +326,9 @@ export function NodeDrawer({
       traffic_count_mode: trafficCountMode,
       traffic_reset_day: Math.min(31, Math.max(1, trafficResetDay)),
       traffic_reset_month: Math.min(12, Math.max(1, trafficResetMonth)),
+      blocked_protocols: roleSupportsBlockedProtocols(role)
+        ? normalizeBlockedProtocols(blockedProtocols)
+        : [],
       ...(initialUsedBytes !== undefined ? { initial_used_bytes: initialUsedBytes } : {}),
       ...(setUsedBytes !== undefined ? { set_used_bytes: setUsedBytes } : {}),
     };
@@ -387,14 +420,14 @@ export function NodeDrawer({
             <label className="block text-[12.5px] font-medium text-[var(--text-primary)] mb-1.5">
               节点角色
             </label>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {ROLE_OPTIONS.map((opt) => {
                 const active = role === opt.value;
                 return (
                   <button
                     key={opt.value}
                     type="button"
-                    onClick={() => setRole(opt.value)}
+                    onClick={() => handleRoleChange(opt.value)}
                     style={{
                       backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
                       borderColor: active ? 'var(--accent)' : 'var(--border)',
@@ -409,6 +442,126 @@ export function NodeDrawer({
               })}
             </div>
           </div>
+
+          {roleSupportsBlockedProtocols(role) && (
+            <div
+              style={{
+                borderColor:
+                  blockedProtocols.length > 0 ? 'var(--accent)' : 'var(--border)',
+                backgroundColor: 'var(--bg-canvas)',
+              }}
+              className="rounded-[3px] border p-3.5 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Shield
+                    className="h-4 w-4 shrink-0 text-[var(--accent)]"
+                    strokeWidth={1.75}
+                  />
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      禁用协议类型（blocked_protocol）
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      防止国内专线出口因明文建站/全加密特征触发通报，默认全部勾选禁用
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Badge tone={blockedProtocols.length > 0 ? 'accent' : 'neutral'}>
+                    {blockedProtocols.length > 0
+                      ? `已禁用 ${blockedProtocols.length} / ${BLOCKED_PROTOCOL_OPTIONS.length}`
+                      : '全部放行'}
+                  </Badge>
+                  <button
+                    type="button"
+                    onClick={() => setBlockedProtocols([...DEFAULT_BLOCKED_PROTOCOLS])}
+                    className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    默认全选
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBlockedProtocols([])}
+                    className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    全部放行
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {BLOCKED_PROTOCOL_OPTIONS.map((opt) => {
+                  const checked = blockedProtocols.includes(opt.value);
+                  return (
+                    <label
+                      key={opt.value}
+                      style={{
+                        backgroundColor: checked
+                          ? 'var(--accent-soft)'
+                          : 'var(--bg-surface)',
+                        borderColor: checked ? 'var(--accent)' : 'var(--border)',
+                      }}
+                      className="flex items-start gap-2.5 rounded-[3px] border px-3 py-2 cursor-pointer transition-colors"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const isChecked = e.target.checked;
+                          setBlockedProtocols((prev) =>
+                            normalizeBlockedProtocols(
+                              isChecked
+                                ? [...prev, opt.value]
+                                : prev.filter((p) => p !== opt.value),
+                            ),
+                          );
+                        }}
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                      />
+                      <span className="min-w-0">
+                        <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                          {opt.label}
+                        </span>
+                        <span className="block mt-0.5 text-[11px] text-[var(--text-muted)] leading-snug">
+                          {opt.hint}
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                参考 Nyan 面板 <code className="font-mono">blocked_protocol</code> 语义：新建节点默认勾选全部 4 项。注意协议嗅探并不能 100% 杜绝绕过或通报风险，建议同时配合规范的传输层策略使用。
+              </p>
+
+              {activeNode &&
+                activeNode.online &&
+                blockedProtocols.length > 0 &&
+                !parseSemverSupportsBlockedProtocols(activeNode.node_version) && (
+                  <div
+                    style={{
+                      backgroundColor: 'var(--warn-soft)',
+                      borderColor: 'var(--warn)',
+                      color: 'var(--warn-soft-fg)',
+                    }}
+                    className="flex items-start gap-2 rounded-[3px] border px-2.5 py-2 text-[11.5px]"
+                  >
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                    <span>
+                      当前节点在线版本为{' '}
+                      <code className="font-mono">
+                        {activeNode.node_version
+                          ? `v${activeNode.node_version.replace(/^[vV]/, '')}`
+                          : '未知'}
+                      </code>
+                      （低于 <code className="font-mono">v1.4.0</code>），需在「节点管理」中一键升级节点程序后协议禁用规则才会在数据面生效。
+                    </span>
+                  </div>
+                )}
+            </div>
+          )}
 
           <div>
             <label className="block text-[12.5px] font-medium text-[var(--text-primary)] mb-1.5">

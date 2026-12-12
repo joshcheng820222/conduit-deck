@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  Shield,
   Terminal,
   Trash2,
   X,
@@ -23,16 +24,20 @@ import type {
   NodeView,
 } from '../api/types';
 import {
+  formatBlockedProtocolsBadge,
+  formatBlockedProtocolsTooltip,
   formatBytes,
   formatMbps,
   formatNodeHealthMetrics,
   formatQuotaPct,
   formatQuotaSchedule,
   formatUptime,
+  normalizeBlockedProtocols,
   quotaTextToneColor,
   quotaToneColor,
   roleBadgeTone,
   roleLabel,
+  roleSupportsBlockedProtocols,
   trafficCountModeShort,
   trafficCycleLabel,
 } from '../utils/format';
@@ -41,6 +46,7 @@ import {
   buildNodeViewDeploySnippet,
   nodeServiceName,
 } from '../utils/deploy';
+import { parseSemverSupportsBlockedProtocols } from '../utils/ruleHops';
 import { TerminalModal } from '../components/TerminalModal';
 import {
   Badge,
@@ -60,7 +66,7 @@ interface NodesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.3.1';
+const TARGET_NODE_VERSION = '1.4.0';
 const WS_DISCONNECTED_BADGE_TOOLTIP =
   'HTTP 心跳正常，但 WebSocket 控制通道未连接；远程终端、规则诊断与一键升级暂不可用，请重启节点服务或升级至 v1.3.1+';
 const WS_DISCONNECTED_ACTION_TOOLTIP =
@@ -285,7 +291,7 @@ export function NodesPage({
             节点管理与探针状态
           </h1>
           <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            统一管理前置入口、IX 出口与独立出口机，支持运维表格与实时探针状态卡片双视图切换
+            统一管理前置入口、IX 出口、通用节点、海外直连机与独立出口机，支持运维表格与实时探针状态卡片双视图切换
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -333,6 +339,10 @@ export function NodesPage({
               {
                 key: 'egress',
                 label: `出口 (${nodes.filter((n) => n.role === 'egress').length})`,
+              },
+              {
+                key: 'overseas_direct',
+                label: `海外直连机 (${nodes.filter((n) => n.role === 'overseas_direct').length})`,
               },
             ] as const
           ).map((tab) => {
@@ -412,6 +422,13 @@ export function NodesPage({
             const termLocked = Boolean(n.disable_terminal || n.terminal_disabled);
             const runtimeTermLocked = Boolean(n.terminal_disabled);
             const wsDisconnected = isWsDisconnected(n);
+            const blockedList = roleSupportsBlockedProtocols(n.role)
+              ? normalizeBlockedProtocols(n.blocked_protocols)
+              : [];
+            const blockedNeedsUpgrade =
+              n.online &&
+              blockedList.length > 0 &&
+              !parseSemverSupportsBlockedProtocols(n.node_version);
 
             return (
               <div
@@ -463,6 +480,19 @@ export function NodesPage({
                           <Badge tone="warn">
                             <Lock className="h-2.5 w-2.5" strokeWidth={2} />
                             禁终端
+                          </Badge>
+                        )}
+                        {blockedList.length > 0 && (
+                          <Badge
+                            tone={blockedNeedsUpgrade ? 'warn' : 'neutral'}
+                            title={formatBlockedProtocolsTooltip(
+                              blockedList,
+                              blockedNeedsUpgrade,
+                            )}
+                            className="cursor-help"
+                          >
+                            <Shield className="h-2.5 w-2.5" strokeWidth={2} />
+                            {formatBlockedProtocolsBadge(blockedList)}
                           </Badge>
                         )}
                       </div>
@@ -797,6 +827,13 @@ export function NodesPage({
                 const termLocked = Boolean(n.disable_terminal || n.terminal_disabled);
                 const runtimeTermLocked = Boolean(n.terminal_disabled);
                 const wsDisconnected = isWsDisconnected(n);
+                const blockedList = roleSupportsBlockedProtocols(n.role)
+                  ? normalizeBlockedProtocols(n.blocked_protocols)
+                  : [];
+                const blockedNeedsUpgrade =
+                  n.online &&
+                  blockedList.length > 0 &&
+                  !parseSemverSupportsBlockedProtocols(n.node_version);
 
                 return (
                   <tr key={n.id} className="hover:bg-[var(--bg-muted)]/60">
@@ -841,6 +878,19 @@ export function NodesPage({
                           <Badge tone="warn">
                             <Lock className="h-2.5 w-2.5" strokeWidth={2} />
                             禁终端
+                          </Badge>
+                        )}
+                        {blockedList.length > 0 && (
+                          <Badge
+                            tone={blockedNeedsUpgrade ? 'warn' : 'neutral'}
+                            title={formatBlockedProtocolsTooltip(
+                              blockedList,
+                              blockedNeedsUpgrade,
+                            )}
+                            className="cursor-help"
+                          >
+                            <Shield className="h-2.5 w-2.5" strokeWidth={2} />
+                            {formatBlockedProtocolsBadge(blockedList)}
                           </Badge>
                         )}
                         {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
@@ -1137,6 +1187,7 @@ export function NodesPage({
                         { key: 'exit', label: 'IX 出口' },
                         { key: 'relay', label: '通用节点' },
                         { key: 'egress', label: '出口' },
+                        { key: 'overseas_direct', label: '海外直连机' },
                       ] as const
                     ).map((opt) => {
                       const active = batchRole === opt.key;

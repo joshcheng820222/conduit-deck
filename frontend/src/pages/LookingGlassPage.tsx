@@ -161,7 +161,9 @@ export function LookingGlassPage({
     const parsed = parseHostPort(normalizedTarget);
     const entryNodes = nodes.filter((n) => n.role === 'entry');
     const exitNodes = nodes.filter((n) => n.role === 'exit');
-    const relayNodes = nodes.filter((n) => n.role === 'relay');
+    const relayNodes = nodes.filter(
+      (n) => n.role === 'relay' || n.role === 'overseas_direct',
+    );
     const hasIxPair = entryNodes.length > 0 && exitNodes.length > 0;
 
     const shortHost = parsed.host.replace(/[^a-zA-Z0-9.-]/g, '').slice(0, 20) || 'target';
@@ -194,7 +196,7 @@ export function LookingGlassPage({
             ?.id ?? 0;
       }
       prefill.rule_group = 'with_landing';
-    } else if (item.node_role === 'relay') {
+    } else if (item.node_role === 'relay' || item.node_role === 'overseas_direct') {
       prefill.mode = 'direct';
       prefill.entry_node_id = item.node_id;
       prefill.entry_outbound_ip = bindIp;
@@ -361,6 +363,10 @@ export function LookingGlassPage({
                       {
                         key: 'relay',
                         label: `通用 (${onlineNodes.filter((n) => n.role === 'relay').length})`,
+                      },
+                      {
+                        key: 'overseas_direct',
+                        label: `海外直连机 (${onlineNodes.filter((n) => n.role === 'overseas_direct').length})`,
                       },
                       {
                         key: 'entry',

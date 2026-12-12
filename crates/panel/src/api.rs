@@ -14,8 +14,8 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use conduit_deck_shared::base64::{decode as base64_decode, encode as base64_encode};
 use conduit_deck_shared::models::{
-    ForwardRule, IpStack, LoadBalanceStrategy, Node, NodeRole, Protocol, RuleHopEndpoint,
-    RuleHopStage, RuleMode, RuleTarget, MAX_EXTRA_EGRESS_STAGES,
+    BlockedProtocol, ForwardRule, IpStack, LoadBalanceStrategy, Node, NodeRole, Protocol,
+    RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, MAX_EXTRA_EGRESS_STAGES,
 };
 use conduit_deck_shared::protocol::{
     BatchCreateRulesRequest, BatchCreateRulesResponse, BatchDiagnoseRequest, BatchRuleAction,
@@ -435,6 +435,7 @@ pub(crate) async fn build_overview_response(state: &AppState) -> Result<Overview
                 n.node.role,
                 conduit_deck_shared::models::NodeRole::Entry
                     | conduit_deck_shared::models::NodeRole::Relay
+                    | conduit_deck_shared::models::NodeRole::OverseasDirect
             )
         })
         .count();
@@ -945,6 +946,10 @@ async fn create_node(
     if req.initial_used_bytes.is_some_and(|v| v < 0) {
         return Err(AppError::bad_request("已用流量不能为负数"));
     }
+    req.blocked_protocols = Some(BlockedProtocol::normalize_for_role(
+        req.role,
+        req.blocked_protocols.as_deref(),
+    ));
     let token = uuid::Uuid::new_v4().to_string();
     let node = state.db.create_node(&req, &token).await?;
     if let Some(init) = req.initial_used_bytes.filter(|&v| v > 0) {
@@ -968,6 +973,7 @@ async fn update_node(
     let Some(mut node) = state.db.get_node(id).await? else {
         return Err(AppError::not_found("节点不存在"));
     };
+    let prev_role = node.role;
 
     if let Some(ref name) = req.name {
         if name.trim().is_empty() {
@@ -1037,6 +1043,16 @@ async fn update_node(
     }
     if req.set_used_bytes.is_some_and(|v| v < 0) {
         return Err(AppError::bad_request("已用流量不能为负数"));
+    }
+    if let Some(ref blocked) = req.blocked_protocols {
+        node.blocked_protocols = BlockedProtocol::normalize_for_role(node.role, Some(blocked));
+    } else if !node.role.supports_blocked_protocols() {
+        node.blocked_protocols.clear();
+    } else if !prev_role.supports_blocked_protocols() && node.role.supports_blocked_protocols() {
+        node.blocked_protocols = BlockedProtocol::default_all();
+    } else {
+        node.blocked_protocols =
+            BlockedProtocol::normalize_for_role(node.role, Some(&node.blocked_protocols));
     }
 
     validate_and_normalize_node_proxy(ProxyFields {
@@ -1142,6 +1158,7 @@ fn node_service_name(role: NodeRole) -> &'static str {
         NodeRole::Exit => "conduit-deck-exit",
         NodeRole::Relay => "conduit-deck-relay",
         NodeRole::Egress => "conduit-deck-egress",
+        NodeRole::OverseasDirect => "conduit-deck-overseas-direct",
     }
 }
 
@@ -3635,6 +3652,7 @@ mod tests {
                     traffic_reset_day: 1,
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
+                    blocked_protocols: None,
                 },
                 "tok-v6",
             )
@@ -3680,6 +3698,7 @@ mod tests {
             traffic_count_mode: Default::default(),
             traffic_reset_day: 1,
             traffic_reset_month: 1,
+            blocked_protocols: Vec::new(),
             created_at: String::new(),
         };
 
@@ -3697,7 +3716,7 @@ mod tests {
         let s_v6 = build_node_upgrade_script(&exit_v6, "https://conduit.example.com");
         assert!(s_v6.contains("-s 'conduit-deck-exit' --listen \"\" --listen6 \"::\" --disable-terminal"));
 
-        let mut relay_dual_po = base_node;
+        let mut relay_dual_po = base_node.clone();
         relay_dual_po.role = NodeRole::Relay;
         relay_dual_po.ip_stack = IpStack::Dual;
         relay_dual_po.is_po_intranet = true;
@@ -3710,6 +3729,12 @@ mod tests {
         assert!(s_dual.contains("export CONTROL_PROXY='socks5h://u:p%40s@10.0.0.2:1080'"));
         assert!(s_dual.contains("curl -fsSL --proxy \"$CONTROL_PROXY\" 'https://conduit.example.com/install.sh'"));
         assert!(s_dual.contains("-s 'conduit-deck-relay' --proxy \"$CONTROL_PROXY\" --listen \"0.0.0.0\" --listen6 \"::\""));
+
+        let mut overseas = base_node;
+        overseas.role = NodeRole::OverseasDirect;
+        overseas.token = "tok-od".into();
+        let s_od = build_node_upgrade_script(&overseas, "https://conduit.example.com");
+        assert!(s_od.contains("-t 'tok-od' -s 'conduit-deck-overseas-direct'"));
     }
 
     #[test]
@@ -3781,6 +3806,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             initial_used_bytes: None,
+            blocked_protocols: None,
         };
 
         let entry1 = db.create_node(&mk_node("Entry-1", NodeRole::Entry, "1.1.1.1", "10.0.0.1", "20000-20005"), "t1").await.unwrap();
@@ -3982,6 +4008,7 @@ mod tests {
                     traffic_reset_day: 15,
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
+                    blocked_protocols: None,
                 },
                 "tok-q",
             )
@@ -4211,6 +4238,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             initial_used_bytes: None,
+            blocked_protocols: None,
         };
 
         let entry = db
@@ -4477,6 +4505,7 @@ mod tests {
                 traffic_reset_day: 1,
                 traffic_reset_month: 1,
                 initial_used_bytes: None,
+                blocked_protocols: None,
             }
         };
 
@@ -4717,6 +4746,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             initial_used_bytes: None,
+            blocked_protocols: None,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", ""), "te1").await.unwrap();
@@ -4875,6 +4905,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             initial_used_bytes: None,
+            blocked_protocols: None,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", ""), "te1").await.unwrap();
@@ -5050,6 +5081,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             initial_used_bytes: None,
+            blocked_protocols: None,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", "10.0.0.1"), "te1").await.unwrap();
@@ -5208,6 +5240,7 @@ mod tests {
                     traffic_reset_day: 1,
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
+                    blocked_protocols: None,
                 },
                 "tok-smart",
             )
@@ -5378,6 +5411,7 @@ mod tests {
                     traffic_reset_day: 1,
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
+                    blocked_protocols: None,
                 },
                 token,
             )
@@ -5534,5 +5568,170 @@ mod tests {
             .expect("WS task did not exit after Close")
             .expect("WS task panicked");
         assert!(!state.hub.is_node_connected(node.id).await);
+    }
+
+    #[tokio::test]
+    async fn api_overseas_direct_role_and_blocked_protocols_lifecycle() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+        };
+
+        let base_req = |name: &str, role: NodeRole| CreateNodeRequest {
+            name: name.into(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: "1.1.1.1".into(),
+            private_ip: "10.0.0.1".into(),
+            region: "US".into(),
+            line_tag: "CN2-GIA".into(),
+            port_range: "10000-20000".into(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+            blocked_protocols: None,
+        };
+
+        // 1. OverseasDirect defaults to empty blocked_protocols and counts under entry_nodes
+        let (_, Json(od_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(base_req("US-GIA", NodeRole::OverseasDirect)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(od_view.node.role, NodeRole::OverseasDirect);
+        assert!(od_view.node.blocked_protocols.is_empty());
+
+        // 2. Exit defaults to all 4 blocked protocols when omitted
+        let (_, Json(exit_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(base_req("HK-IX", NodeRole::Exit)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exit_view.node.blocked_protocols, BlockedProtocol::ALL.to_vec());
+
+        // 3. Overview counts entry_nodes = 1 (OverseasDirect), exit_nodes = 1 (Exit)
+        let ov = build_overview_response(&state).await.unwrap();
+        assert_eq!(ov.total_nodes, 2);
+        assert_eq!(ov.entry_nodes, 1);
+        assert_eq!(ov.exit_nodes, 1);
+
+        // 4. Create Direct rule on OverseasDirect -> Egress and verify build_node_config
+        let mut eg_req = base_req("JP-Egress", NodeRole::Egress);
+        eg_req.blocked_protocols = Some(vec![BlockedProtocol::Socks, BlockedProtocol::Http]);
+        let (_, Json(eg_view)) = create_node(AdminAuth, State(state.clone()), Json(eg_req))
+            .await
+            .unwrap();
+        assert_eq!(
+            eg_view.node.blocked_protocols,
+            vec![BlockedProtocol::Socks, BlockedProtocol::Http]
+        );
+
+        create_rule_internal(
+            &state,
+            CreateRuleRequest {
+                name: "OD-to-Egress".into(),
+                enabled: true,
+                mode: RuleMode::Direct,
+                protocol: Protocol::Tcp,
+                entry_node_id: od_view.node.id,
+                listen_port: Some(15001),
+                entry_outbound_ip: None,
+                exit_node_id: None,
+                ix_port: None,
+                exit_outbound_ip: None,
+                egress_node_id: Some(eg_view.node.id),
+                egress_port: Some(15002),
+                egress_outbound_ip: None,
+                egress_proxy_protocol: false,
+                entry_hops: Vec::new(),
+                exit_hops: Vec::new(),
+                ix_load_balance_strategy: Default::default(),
+                egress_stages: Vec::new(),
+                targets: vec![RuleTarget {
+                    host: "9.9.9.9".into(),
+                    port: 443,
+                    enabled: true,
+                }],
+                load_balance_strategy: Default::default(),
+                proxy_protocol_send: Default::default(),
+                ix_proxy_protocol: false,
+                rule_group: Default::default(),
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let eg_cfg = state.build_node_config(eg_view.node.id).await.unwrap();
+        assert_eq!(
+            eg_cfg.listeners[0].blocked_protocols,
+            vec![BlockedProtocol::Socks, BlockedProtocol::Http]
+        );
+
+        // 5. Updating blocked_protocols pushes ConfigChanged to connected node
+        let (_conn, mut rx_eg) = state.hub.register(eg_view.node.id).await;
+        let Json(updated_eg) = update_node(
+            AdminAuth,
+            State(state.clone()),
+            Path(eg_view.node.id),
+            Json(UpdateNodeRequest {
+                blocked_protocols: Some(Vec::new()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(updated_eg.node.blocked_protocols.is_empty());
+        assert_eq!(drain_config_changed(&mut rx_eg), 1);
+
+        // 6. Switching role from OverseasDirect -> Exit auto-defaults all 4 blocked;
+        //    switching back Exit -> OverseasDirect clears blocked_protocols to []
+        let Json(promoted) = update_node(
+            AdminAuth,
+            State(state.clone()),
+            Path(od_view.node.id),
+            Json(UpdateNodeRequest {
+                role: Some(NodeRole::Exit),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(promoted.node.blocked_protocols, BlockedProtocol::ALL.to_vec());
+
+        let Json(demoted) = update_node(
+            AdminAuth,
+            State(state.clone()),
+            Path(od_view.node.id),
+            Json(UpdateNodeRequest {
+                role: Some(NodeRole::OverseasDirect),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(demoted.node.blocked_protocols.is_empty());
     }
 }

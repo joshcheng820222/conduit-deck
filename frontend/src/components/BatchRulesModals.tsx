@@ -210,7 +210,9 @@ export function BatchImportDrawer({
     setError(null);
     const entryNodes = nodes.filter((n) => n.role === 'entry');
     const exitNodes = nodes.filter((n) => n.role === 'exit');
-    const relayNodes = nodes.filter((n) => n.role === 'relay');
+    const relayNodes = nodes.filter(
+      (n) => n.role === 'relay' || n.role === 'overseas_direct',
+    );
     const egressNodes = nodes.filter((n) => n.role === 'egress');
     const canIx = entryNodes.length > 0 && exitNodes.length > 0;
     const defMode: RuleMode = canIx ? 'ix_chain' : 'direct';
@@ -229,7 +231,12 @@ export function BatchImportDrawer({
   }, [open, nodes]);
 
   const entryOptions = useMemo(
-    () => nodes.filter((n) => n.role === (mode === 'ix_chain' ? 'entry' : 'relay')),
+    () =>
+      nodes.filter((n) =>
+        mode === 'ix_chain'
+          ? n.role === 'entry'
+          : n.role === 'relay' || n.role === 'overseas_direct',
+      ),
     [nodes, mode],
   );
   const exitOptions = useMemo(
@@ -585,8 +592,10 @@ export function BatchImportDrawer({
                   onChange={(e) => {
                     const nextMode = e.target.value as RuleMode;
                     setMode(nextMode);
-                    const nextEntries = nodes.filter(
-                      (n) => n.role === (nextMode === 'ix_chain' ? 'entry' : 'relay'),
+                    const nextEntries = nodes.filter((n) =>
+                      nextMode === 'ix_chain'
+                        ? n.role === 'entry'
+                        : n.role === 'relay' || n.role === 'overseas_direct',
                     );
                     setEntryNodeId(nextEntries[0]?.id ?? 0);
                   }}
@@ -615,7 +624,7 @@ export function BatchImportDrawer({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                  {mode === 'ix_chain' ? '前置入口节点' : '通用入口节点'}
+                  {mode === 'ix_chain' ? '前置入口节点' : '通用 / 海外直连入口节点'}
                 </label>
                 <select
                   className="rd-input"
@@ -625,6 +634,7 @@ export function BatchImportDrawer({
                   <option value={0}>请选择入口节点</option>
                   {entryOptions.map((n) => (
                     <option key={n.id} value={n.id}>
+                      {mode === 'direct' ? `[${roleLabel(n.role)}] ` : ''}
                       {n.name} ({n.online ? '在线' : '离线'})
                     </option>
                   ))}
@@ -867,7 +877,7 @@ export function BatchSwitchNodesModal({
   if (!open) return null;
 
   const entryCandidates = nodes.filter(
-    (n) => n.role === 'entry' || n.role === 'relay',
+    (n) => n.role === 'entry' || n.role === 'relay' || n.role === 'overseas_direct',
   );
   const exitCandidates = nodes.filter((n) => n.role === 'exit');
   const egressCandidates = nodes.filter((n) => n.role === 'egress');
@@ -989,7 +999,7 @@ export function BatchSwitchNodesModal({
 
           <div className="space-y-2">
             <label className="block text-[12.5px] font-medium text-[var(--text-primary)]">
-              替换入口节点（前置入口 / 通用节点）
+              替换入口节点（前置入口 / 通用节点 / 海外直连机）
             </label>
             <select
               className="rd-input"

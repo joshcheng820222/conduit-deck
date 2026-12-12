@@ -8,6 +8,7 @@ pub enum NodeRole {
     Exit,
     Relay,
     Egress,
+    OverseasDirect,
 }
 
 impl NodeRole {
@@ -17,6 +18,7 @@ impl NodeRole {
             Self::Exit => "exit",
             Self::Relay => "relay",
             Self::Egress => "egress",
+            Self::OverseasDirect => "overseas_direct",
         }
     }
 
@@ -25,7 +27,51 @@ impl NodeRole {
             "exit" => Self::Exit,
             "relay" => Self::Relay,
             "egress" => Self::Egress,
+            "overseas_direct" => Self::OverseasDirect,
             _ => Self::Entry,
+        }
+    }
+
+    pub fn supports_blocked_protocols(self) -> bool {
+        matches!(self, Self::Exit | Self::Egress)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedProtocol {
+    Socks,
+    Fet,
+    Http,
+    Tls,
+}
+
+impl BlockedProtocol {
+    pub const ALL: [Self; 4] = [Self::Socks, Self::Fet, Self::Http, Self::Tls];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks => "socks",
+            Self::Fet => "fet",
+            Self::Http => "http",
+            Self::Tls => "tls",
+        }
+    }
+
+    pub fn default_all() -> Vec<Self> {
+        Self::ALL.to_vec()
+    }
+
+    pub fn normalize_for_role(role: NodeRole, raw: Option<&[Self]>) -> Vec<Self> {
+        if !role.supports_blocked_protocols() {
+            return Vec::new();
+        }
+        match raw {
+            None => Self::default_all(),
+            Some(items) => Self::ALL
+                .into_iter()
+                .filter(|p| items.contains(p))
+                .collect(),
         }
     }
 }
@@ -158,6 +204,8 @@ pub struct Node {
     pub traffic_reset_day: u8,
     #[serde(default = "default_reset_month")]
     pub traffic_reset_month: u8,
+    #[serde(default)]
+    pub blocked_protocols: Vec<BlockedProtocol>,
     pub created_at: String,
 }
 
@@ -767,5 +815,56 @@ mod tests {
         assert_eq!(serialized, "\"smart\"");
         let parsed: LoadBalanceStrategy = serde_json::from_str(&serialized).unwrap();
         assert_eq!(parsed, LoadBalanceStrategy::Smart);
+    }
+
+    #[test]
+    fn overseas_direct_role_and_blocked_protocol_normalization() {
+        assert_eq!(NodeRole::OverseasDirect.as_str(), "overseas_direct");
+        assert_eq!(
+            NodeRole::from_db_str("overseas_direct"),
+            NodeRole::OverseasDirect
+        );
+        let role_json = serde_json::to_string(&NodeRole::OverseasDirect).unwrap();
+        assert_eq!(role_json, "\"overseas_direct\"");
+        assert_eq!(
+            serde_json::from_str::<NodeRole>(&role_json).unwrap(),
+            NodeRole::OverseasDirect
+        );
+
+        assert!(!NodeRole::Entry.supports_blocked_protocols());
+        assert!(!NodeRole::Relay.supports_blocked_protocols());
+        assert!(!NodeRole::OverseasDirect.supports_blocked_protocols());
+        assert!(NodeRole::Exit.supports_blocked_protocols());
+        assert!(NodeRole::Egress.supports_blocked_protocols());
+
+        assert_eq!(
+            BlockedProtocol::normalize_for_role(NodeRole::Exit, None),
+            BlockedProtocol::ALL.to_vec()
+        );
+        assert_eq!(
+            BlockedProtocol::normalize_for_role(NodeRole::Egress, None),
+            BlockedProtocol::ALL.to_vec()
+        );
+        assert!(BlockedProtocol::normalize_for_role(
+            NodeRole::OverseasDirect,
+            Some(&BlockedProtocol::ALL)
+        )
+        .is_empty());
+        assert!(BlockedProtocol::normalize_for_role(NodeRole::Exit, Some(&[])).is_empty());
+
+        let deduped = BlockedProtocol::normalize_for_role(
+            NodeRole::Egress,
+            Some(&[
+                BlockedProtocol::Tls,
+                BlockedProtocol::Http,
+                BlockedProtocol::Tls,
+            ]),
+        );
+        assert_eq!(deduped, vec![BlockedProtocol::Http, BlockedProtocol::Tls]);
+
+        let encoded = serde_json::to_string(&BlockedProtocol::ALL).unwrap();
+        assert_eq!(encoded, r#"["socks","fet","http","tls"]"#);
+        let decoded: Vec<BlockedProtocol> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, BlockedProtocol::ALL.to_vec());
     }
 }

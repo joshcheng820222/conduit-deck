@@ -1647,7 +1647,7 @@ export function TrafficFlowPage({
                 fontSize={11.5}
                 fontWeight={600}
               >
-                入口 / 通用节点 ({graph.nodes.filter((n) => n.column === 'left').length})
+                入口 / 通用 / 海外直连 ({graph.nodes.filter((n) => n.column === 'left').length})
               </text>
               {graph.interColumns.map((col) => (
                 <text

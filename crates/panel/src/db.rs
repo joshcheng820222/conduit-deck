@@ -3,9 +3,9 @@ use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
-    ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
-    Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
-    TrafficCountMode, TrafficQuotaCycle,
+    BlockedProtocol, ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node,
+    NodeInterfaceInfo, NodeRole, Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint,
+    RuleHopStage, RuleMode, RuleTarget, TrafficCountMode, TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
     CreateNodeRequest, CreateRuleRequest, McpSettingsView, NodeRuntimeView, NodeStatusReport,
@@ -75,7 +75,7 @@ impl Default for TelegramSettingsRecord {
 const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, private_ip, region, line_tag, \
     port_range, remark, is_po_intranet, proxy_protocol, proxy_host, proxy_port, \
     proxy_username, proxy_password, disable_terminal, traffic_quota_cycle, traffic_limit_bytes, \
-    traffic_count_mode, traffic_reset_day, traffic_reset_month, created_at";
+    traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, created_at";
 
 const RULE_SELECT_COLS: &str = "id, name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
     exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
@@ -188,6 +188,7 @@ impl Db {
                 traffic_count_mode TEXT NOT NULL DEFAULT 'bidirectional',
                 traffic_reset_day INTEGER NOT NULL DEFAULT 1,
                 traffic_reset_month INTEGER NOT NULL DEFAULT 1,
+                blocked_protocols_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             "#,
@@ -343,6 +344,10 @@ impl Db {
             (
                 "traffic_reset_month",
                 "ALTER TABLE nodes ADD COLUMN traffic_reset_month INTEGER NOT NULL DEFAULT 1",
+            ),
+            (
+                "blocked_protocols_json",
+                "ALTER TABLE nodes ADD COLUMN blocked_protocols_json TEXT NOT NULL DEFAULT '[]'",
             ),
         ] {
             if !node_col_names.contains(col) {
@@ -555,11 +560,15 @@ impl Db {
     }
 
     pub async fn create_node(&self, req: &CreateNodeRequest, token: &str) -> Result<Node, sqlx::Error> {
+        let normalized_blocked =
+            BlockedProtocol::normalize_for_role(req.role, req.blocked_protocols.as_deref());
+        let blocked_json =
+            serde_json::to_string(&normalized_blocked).unwrap_or_else(|_| "[]".to_string());
         let res = sqlx::query(
             "INSERT INTO nodes (name, role, ip_stack, token, public_ip, private_ip, region, line_tag, port_range, remark, \
              is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password, disable_terminal, \
-             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.name.trim())
         .bind(req.role.as_str())
@@ -583,6 +592,7 @@ impl Db {
         .bind(req.traffic_count_mode.as_str())
         .bind(req.traffic_reset_day.clamp(1, 31) as i64)
         .bind(req.traffic_reset_month.clamp(1, 12) as i64)
+        .bind(&blocked_json)
         .execute(&self.pool)
         .await?;
         let id = res.last_insert_rowid();
@@ -590,12 +600,16 @@ impl Db {
     }
 
     pub async fn update_node_record(&self, node: &Node) -> Result<bool, sqlx::Error> {
+        let normalized_blocked =
+            BlockedProtocol::normalize_for_role(node.role, Some(&node.blocked_protocols));
+        let blocked_json =
+            serde_json::to_string(&normalized_blocked).unwrap_or_else(|_| "[]".to_string());
         let res = sqlx::query(
             "UPDATE nodes SET name = ?, role = ?, ip_stack = ?, public_ip = ?, private_ip = ?, region = ?, line_tag = ?, \
              port_range = ?, remark = ?, is_po_intranet = ?, proxy_protocol = ?, proxy_host = ?, proxy_port = ?, \
              proxy_username = ?, proxy_password = ?, disable_terminal = ?, \
              traffic_quota_cycle = ?, traffic_limit_bytes = ?, traffic_count_mode = ?, \
-             traffic_reset_day = ?, traffic_reset_month = ? WHERE id = ?",
+             traffic_reset_day = ?, traffic_reset_month = ?, blocked_protocols_json = ? WHERE id = ?",
         )
         .bind(&node.name)
         .bind(node.role.as_str())
@@ -618,6 +632,7 @@ impl Db {
         .bind(node.traffic_count_mode.as_str())
         .bind(node.traffic_reset_day.clamp(1, 31) as i64)
         .bind(node.traffic_reset_month.clamp(1, 12) as i64)
+        .bind(&blocked_json)
         .bind(node.id)
         .execute(&self.pool)
         .await?;
@@ -1660,6 +1675,15 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
         ),
         traffic_reset_day: row.get::<i64, _>("traffic_reset_day").clamp(1, 31) as u8,
         traffic_reset_month: row.get::<i64, _>("traffic_reset_month").clamp(1, 12) as u8,
+        blocked_protocols: BlockedProtocol::normalize_for_role(
+            NodeRole::from_db_str(row.get::<String, _>("role").as_str()),
+            Some(
+                &serde_json::from_str::<Vec<BlockedProtocol>>(
+                    row.get::<String, _>("blocked_protocols_json").as_str(),
+                )
+                .unwrap_or_default(),
+            ),
+        ),
         created_at: row.get("created_at"),
     }
 }
@@ -1875,6 +1899,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             initial_used_bytes: None,
+            blocked_protocols: None,
         }
     }
 
@@ -2363,5 +2388,80 @@ mod tests {
             views.iter().find(|v| v.node.id == unused.id).unwrap().rule_count,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn node_role_overseas_direct_and_blocked_protocols_persist_and_migrate() {
+        let db = Db::connect(":memory:").await.unwrap();
+
+        let od = db
+            .create_node(
+                &sample_node_req("US-GIA-1", NodeRole::OverseasDirect, "9.9.9.9", ""),
+                "tok-od",
+            )
+            .await
+            .unwrap();
+        assert_eq!(od.role, NodeRole::OverseasDirect);
+        assert!(od.blocked_protocols.is_empty());
+
+        // Exit/Egress with omitted blocked_protocols defaults to all 4 blocked
+        let exit = db
+            .create_node(
+                &sample_node_req("HK-IX-1", NodeRole::Exit, "2.2.2.2", "10.0.0.2"),
+                "tok-exit",
+            )
+            .await
+            .unwrap();
+        assert_eq!(exit.blocked_protocols, BlockedProtocol::ALL.to_vec());
+
+        // Explicit empty [] is preserved
+        let mut egress_req = sample_node_req("JP-EG-1", NodeRole::Egress, "3.3.3.3", "");
+        egress_req.blocked_protocols = Some(Vec::new());
+        let egress = db.create_node(&egress_req, "tok-eg").await.unwrap();
+        assert!(egress.blocked_protocols.is_empty());
+
+        // Legacy table migration without blocked_protocols_json defaults existing rows to []
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "conduit_deck_bp_mig_{}_{}.db",
+            std::process::id(),
+            nanos
+        ));
+        let path_str = db_path.to_str().unwrap();
+        let _ = std::fs::remove_file(&db_path);
+        {
+            let old = Db::connect(path_str).await.unwrap();
+            old.create_node(
+                &sample_node_req("Old-Exit", NodeRole::Exit, "4.4.4.4", "10.1.1.1"),
+                "tok-old",
+            )
+            .await
+            .unwrap();
+            old.pool().close().await;
+        }
+        {
+            let opts = SqliteConnectOptions::new().filename(&db_path);
+            let raw = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE nodes DROP COLUMN blocked_protocols_json")
+                .execute(&raw)
+                .await
+                .unwrap();
+            raw.close().await;
+        }
+        let migrated = Db::connect(path_str).await.unwrap();
+        let nodes = migrated.list_nodes().await.unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].blocked_protocols.is_empty());
+        migrated.pool().close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
+        }
     }
 }

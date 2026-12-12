@@ -1,7 +1,7 @@
 use crate::models::{
-    ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
-    Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
-    TrafficCountMode, TrafficQuotaCycle,
+    BlockedProtocol, ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node,
+    NodeInterfaceInfo, NodeRole, Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint,
+    RuleHopStage, RuleMode, RuleTarget, TrafficCountMode, TrafficQuotaCycle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +37,8 @@ pub struct ListenerConfig {
     pub outbound_bind_ipv4: Option<String>,
     #[serde(default, skip_serializing_if = "ProxyProtocolConfig::is_off")]
     pub proxy_protocol: ProxyProtocolConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_protocols: Vec<BlockedProtocol>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +294,8 @@ pub struct CreateNodeRequest {
     pub traffic_reset_month: u8,
     #[serde(default)]
     pub initial_used_bytes: Option<i64>,
+    #[serde(default)]
+    pub blocked_protocols: Option<Vec<BlockedProtocol>>,
 }
 
 fn default_port_range() -> String {
@@ -325,6 +329,8 @@ pub struct UpdateNodeRequest {
     pub traffic_reset_month: Option<u8>,
     #[serde(default)]
     pub set_used_bytes: Option<i64>,
+    #[serde(default)]
+    pub blocked_protocols: Option<Vec<BlockedProtocol>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -949,5 +955,42 @@ mod tests {
             Some(LoadBalanceStrategy::Failover)
         );
         assert_eq!(structured_update.egress_stages, Some(Vec::new()));
+    }
+
+    #[test]
+    fn listener_and_node_requests_handle_blocked_protocols_compatibly() {
+        let legacy_listener: ListenerConfig = serde_json::from_str(
+            r#"{
+                "rule_id": 1,
+                "port": 10000,
+                "protocol": "tcp",
+                "targets": ["1.1.1.1:443"]
+            }"#,
+        )
+        .expect("legacy ListenerConfig JSON");
+        assert!(legacy_listener.blocked_protocols.is_empty());
+
+        let with_blocked = ListenerConfig {
+            rule_id: 2,
+            port: 10001,
+            protocol: Protocol::Tcp,
+            targets: vec!["1.1.1.1:443".into()],
+            load_balance_strategy: LoadBalanceStrategy::First,
+            outbound_bind_ipv4: None,
+            proxy_protocol: ProxyProtocolConfig::default(),
+            blocked_protocols: vec![BlockedProtocol::Socks, BlockedProtocol::Tls],
+        };
+        let json = serde_json::to_string(&with_blocked).unwrap();
+        assert!(json.contains(r#""blocked_protocols":["socks","tls"]"#));
+
+        let req: CreateNodeRequest = serde_json::from_str(
+            r#"{
+                "name": "overseas-1",
+                "role": "overseas_direct"
+            }"#,
+        )
+        .expect("CreateNodeRequest overseas_direct");
+        assert_eq!(req.role, NodeRole::OverseasDirect);
+        assert_eq!(req.blocked_protocols, None);
     }
 }
