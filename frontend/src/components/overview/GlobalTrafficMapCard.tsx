@@ -16,6 +16,7 @@ import type {
   HopLatencyReport,
   LiveTrafficResponse,
   NodeLiveRate,
+  NodeRuleLiveRate,
   NodeView,
   RuleLiveRate,
 } from '../../api/types';
@@ -27,7 +28,6 @@ import {
 import {
   loadNodeGeoOverrides,
   PRESET_CITIES,
-  resolveGeoFromText,
   resolveNodeGeo,
   saveNodeGeoOverrides,
   type GeoOverride,
@@ -39,7 +39,6 @@ import {
   formatLatencyMs,
   latencyStatusBadgeTone,
   resolveHopLatency,
-  worstLatencyStatus,
   type LatencyStatus,
 } from '../../utils/latency';
 import {
@@ -48,6 +47,12 @@ import {
   getRuleStages,
   isEgressStageKind,
 } from '../../utils/ruleHops';
+import {
+  buildTrafficMapGraph,
+  resolveSelectedNodeRuleBps,
+  type AggregatedArc,
+  type MapEndpoint,
+} from '../../utils/trafficMap';
 import { isLandAt } from '../../utils/worldLandGrid';
 import { Badge } from '../ui';
 
@@ -57,42 +62,6 @@ export interface GlobalTrafficMapCardProps {
   live: LiveTrafficResponse | null;
   hopLatencies: HopLatencyReport[];
   onNavigate: (tab: 'overview' | 'rules' | 'nodes' | 'topology' | 'flow') => void;
-}
-
-interface MapEndpoint {
-  key: string;
-  kind: 'node' | 'target';
-  node?: NodeView;
-  nodeId?: number;
-  label: string;
-  cityName: string;
-  enName: string;
-  flag: string;
-  lat: number;
-  lon: number;
-  online: boolean;
-  uploadBps: number;
-  downloadBps: number;
-  totalBps: number;
-  targetHosts?: string[];
-}
-
-interface AggregatedArc {
-  key: string;
-  fromKey: string;
-  toKey: string;
-  fromNodeId?: number;
-  toNodeId?: number;
-  ruleIds: number[];
-  ruleNames: string[];
-  enabledCount: number;
-  uploadBps: number;
-  downloadBps: number;
-  totalBps: number;
-  worstStatus: LatencyStatus;
-  displayMs: number | null;
-  lossPct: number;
-  bowSign: 1 | -1;
 }
 
 interface CameraState {
@@ -533,6 +502,16 @@ export function GlobalTrafficMapCard({
     return map;
   }, [live]);
 
+  const nodeRuleRateMap = useMemo(() => {
+    const map = new Map<string, NodeRuleLiveRate>();
+    for (const r of live?.node_rule_rates ?? []) {
+      map.set(`${r.node_id}:${r.rule_id}`, r);
+    }
+    return map;
+  }, [live]);
+
+  const hasNodeRuleTelemetry = Array.isArray(live?.node_rule_rates);
+
   const hopIndex = useMemo(() => buildHopLatencyIndex(hopLatencies), [hopLatencies]);
 
   const nodeGeoMap = useMemo(() => {
@@ -597,238 +576,33 @@ export function GlobalTrafficMapCard({
     [nodes, nodeGeoMap],
   );
 
-  // Build map endpoints (configured located nodes + distinct resolved target cities) and aggregated directed arcs
-  const { endpoints, arcs, maxArcBps } = useMemo(() => {
-    const endpointMap = new Map<string, MapEndpoint>();
-    const nodeById = new Map(nodes.map((n) => [n.id, n]));
-
-    for (const n of nodes) {
-      const geo = nodeGeoMap.get(n.id);
-      if (!geo) continue;
-      const rate = nodeRateMap.get(n.id);
-      const up = rate?.upload_bps ?? 0;
-      const down = rate?.download_bps ?? 0;
-      endpointMap.set(`node:${n.id}`, {
-        key: `node:${n.id}`,
-        kind: 'node',
-        node: n,
-        nodeId: n.id,
-        label: n.name,
-        cityName: geo.name,
-        enName: geo.enName,
-        flag: geo.flag,
-        lat: geo.lat,
-        lon: geo.lon,
-        online: n.online,
-        uploadBps: up,
-        downloadBps: down,
-        totalBps: up + down,
-      });
-    }
-
-    interface ArcAccum {
-      fromKey: string;
-      toKey: string;
-      fromNodeId?: number;
-      toNodeId?: number;
-      ruleIds: number[];
-      ruleNames: string[];
-      enabledCount: number;
-      uploadBps: number;
-      downloadBps: number;
-      statuses: LatencyStatus[];
-      worstRttMs: number | null;
-      worstLossPct: number;
-    }
-
-    const arcMap = new Map<string, ArcAccum>();
-
-    const addDirectedHop = (
-      fromKey: string,
-      toKey: string,
-      rule: ForwardRule,
-      fromNodeId: number,
-      toNodeId: number | undefined,
-      targetStr: string | undefined,
-    ) => {
-      if (fromKey === toKey) return;
-      const epA = endpointMap.get(fromKey);
-      const epB = endpointMap.get(toKey);
-      if (!epA || !epB) return;
-
-      const pairKey = `${fromKey}->${toKey}`;
-      let acc = arcMap.get(pairKey);
-      if (!acc) {
-        acc = {
-          fromKey,
-          toKey,
-          fromNodeId,
-          toNodeId,
-          ruleIds: [],
-          ruleNames: [],
-          enabledCount: 0,
-          uploadBps: 0,
-          downloadBps: 0,
-          statuses: [],
-          worstRttMs: null,
-          worstLossPct: 0,
-        };
-        arcMap.set(pairKey, acc);
-      }
-
-      if (!acc.ruleIds.includes(rule.id)) {
-        acc.ruleIds.push(rule.id);
-        acc.ruleNames.push(rule.name);
-        if (rule.enabled) {
-          acc.enabledCount += 1;
-          const rRate = ruleRateMap.get(rule.id);
-          if (rRate) {
-            acc.uploadBps += rRate.upload_bps;
-            acc.downloadBps += rRate.download_bps;
-          }
-        }
-      }
-
-      const lat = resolveHopLatency({
+  // Build map endpoints (configured located nodes, virtual China Direct origin, and distinct target cities)
+  // and aggregated directed arcs with accurate per-hop rate attribution.
+  const { endpoints, arcs, maxArcBps } = useMemo(
+    () =>
+      buildTrafficMapGraph({
+        nodes,
+        rules,
+        nodeGeoMap,
+        nodeRateMap,
+        ruleRateMap,
+        nodeRuleRateMap,
+        hasNodeRuleTelemetry,
         hopLatencies,
         hopIndex,
-        rules,
-        rule,
-        fromNodeId,
-        toNodeId,
-        target: targetStr,
-      });
-      if (lat.status !== 'unknown') {
-        acc.statuses.push(lat.status);
-        if (lat.displayMs !== null) {
-          acc.worstRttMs =
-            acc.worstRttMs === null ? lat.displayMs : Math.max(acc.worstRttMs, lat.displayMs);
-        }
-        acc.worstLossPct = Math.max(acc.worstLossPct, lat.lossPct);
-      }
-    };
-
-    for (const rule of rules) {
-      const stages = getRuleStages(rule);
-      const activeByStage = stages
-        .map((st) => ({ st, eps: getEnabledStageNodes(st) }))
-        .filter((s) => s.eps.length > 0);
-      if (activeByStage.length === 0) continue;
-
-      for (let sIdx = 0; sIdx < activeByStage.length - 1; sIdx += 1) {
-        const fromEps = activeByStage[sIdx].eps;
-        const toEps = activeByStage[sIdx + 1].eps;
-        for (const fromEp of fromEps) {
-          if (!nodeById.has(fromEp.node_id)) continue;
-          for (const toEp of toEps) {
-            if (!nodeById.has(toEp.node_id)) continue;
-            addDirectedHop(
-              `node:${fromEp.node_id}`,
-              `node:${toEp.node_id}`,
-              rule,
-              fromEp.node_id,
-              toEp.node_id,
-              undefined,
-            );
-          }
-        }
-      }
-
-      const lastEps = activeByStage[activeByStage.length - 1].eps;
-      const seenTargetCitiesForRule = new Set<string>();
-      for (const leafEp of lastEps) {
-        const leafGeo = nodeGeoMap.get(leafEp.node_id);
-        if (!leafGeo) continue;
-
-        for (const target of rule.targets) {
-          if (!target.enabled) continue;
-          const targetPlace = resolveGeoFromText(target.host);
-          if (!targetPlace) continue;
-          if (targetPlace.id === leafGeo.placeId) continue;
-          if (
-            Math.abs(targetPlace.lat - leafGeo.lat) <= 0.35 &&
-            Math.abs(targetPlace.lon - leafGeo.lon) <= 0.35
-          ) {
-            continue;
-          }
-
-          const tKey = `target:${targetPlace.id}`;
-          const existingTarget = endpointMap.get(tKey);
-          const hostLabel = `${target.host}:${target.port}`;
-          if (!existingTarget) {
-            endpointMap.set(tKey, {
-              key: tKey,
-              kind: 'target',
-              label: `${targetPlace.name}`,
-              cityName: targetPlace.name,
-              enName: targetPlace.enName,
-              flag: targetPlace.flag,
-              lat: targetPlace.lat,
-              lon: targetPlace.lon,
-              online: true,
-              uploadBps: 0,
-              downloadBps: 0,
-              totalBps: 0,
-              targetHosts: [hostLabel],
-            });
-          } else if (existingTarget.targetHosts && !existingTarget.targetHosts.includes(hostLabel)) {
-            existingTarget.targetHosts.push(hostLabel);
-          }
-
-          if (!seenTargetCitiesForRule.has(tKey)) {
-            seenTargetCitiesForRule.add(tKey);
-            const ruleRate = rule.enabled ? ruleRateMap.get(rule.id) : undefined;
-            if (ruleRate) {
-              const tEp = endpointMap.get(tKey)!;
-              tEp.uploadBps += ruleRate.upload_bps;
-              tEp.downloadBps += ruleRate.download_bps;
-              tEp.totalBps = tEp.uploadBps + tEp.downloadBps;
-            }
-          }
-          addDirectedHop(
-            `node:${leafEp.node_id}`,
-            tKey,
-            rule,
-            leafEp.node_id,
-            undefined,
-            hostLabel,
-          );
-        }
-      }
-    }
-
-    const arcList: AggregatedArc[] = [];
-    let maxBps = 0;
-    for (const [key, acc] of arcMap.entries()) {
-      const totalBps = acc.uploadBps + acc.downloadBps;
-      if (totalBps > maxBps) maxBps = totalBps;
-      const reverseKey = `${acc.toKey}->${acc.fromKey}`;
-      const bowSign: 1 | -1 = arcMap.has(reverseKey) && acc.fromKey > acc.toKey ? -1 : 1;
-      arcList.push({
-        key,
-        fromKey: acc.fromKey,
-        toKey: acc.toKey,
-        fromNodeId: acc.fromNodeId,
-        toNodeId: acc.toNodeId,
-        ruleIds: acc.ruleIds,
-        ruleNames: acc.ruleNames,
-        enabledCount: acc.enabledCount,
-        uploadBps: acc.uploadBps,
-        downloadBps: acc.downloadBps,
-        totalBps,
-        worstStatus: worstLatencyStatus(acc.statuses),
-        displayMs: acc.worstRttMs,
-        lossPct: acc.worstLossPct,
-        bowSign,
-      });
-    }
-
-    return {
-      endpoints: Array.from(endpointMap.values()),
-      arcs: arcList,
-      maxArcBps: Math.max(1, maxBps),
-    };
-  }, [nodes, rules, nodeGeoMap, nodeRateMap, ruleRateMap, hopLatencies, hopIndex]);
+      }),
+    [
+      nodes,
+      rules,
+      nodeGeoMap,
+      nodeRateMap,
+      ruleRateMap,
+      nodeRuleRateMap,
+      hasNodeRuleTelemetry,
+      hopLatencies,
+      hopIndex,
+    ],
+  );
 
   // Selected node detail summary for left inspector
   const selectedNode = useMemo(
@@ -844,12 +618,19 @@ export function GlobalTrafficMapCard({
       .filter((r) => getRuleNodeIds(r).includes(selectedNode.id))
       .map((r) => {
         const rate = ruleRateMap.get(r.id);
-        const totalBps = (rate?.upload_bps ?? 0) + (rate?.download_bps ?? 0);
         const stages = getRuleStages(r);
         const stageIdx = stages.findIndex((st) =>
           st.nodes.some((ep) => ep.node_id === selectedNode.id),
         );
         const curStage = stageIdx >= 0 ? stages[stageIdx] : undefined;
+        const totalBps = resolveSelectedNodeRuleBps({
+          rule: r,
+          nodeId: selectedNode.id,
+          nodeById,
+          ruleRate: rate,
+          nodeRuleRateMap,
+          hasNodeRuleTelemetry,
+        });
         const nextStage = stageIdx >= 0 ? stages[stageIdx + 1] : undefined;
         const nextEps = nextStage ? getEnabledStageNodes(nextStage) : [];
         const nextNodeId = nextEps[0]?.node_id;
@@ -882,7 +663,16 @@ export function GlobalTrafficMapCard({
         return { rule: r, totalBps, peerLabel, lat };
       })
       .sort((a, b) => b.totalBps - a.totalBps || Number(b.rule.enabled) - Number(a.rule.enabled));
-  }, [selectedNode, nodes, rules, ruleRateMap, hopLatencies, hopIndex]);
+  }, [
+    selectedNode,
+    nodes,
+    rules,
+    ruleRateMap,
+    nodeRuleRateMap,
+    hasNodeRuleTelemetry,
+    hopLatencies,
+    hopIndex,
+  ]);
 
   // Optimal cut meridian and focus point subset
   const cutLon = useMemo(() => chooseOptimalCutLon(endpoints, arcs), [endpoints, arcs]);
@@ -2017,13 +1807,17 @@ function MapCanvasViewport({
         const markerColor =
           ep.kind === 'target'
             ? palette.accentText
-            : !ep.online
-              ? palette.err
-              : isSelected
-                ? palette.accent
-                : ep.totalBps > 0
-                  ? palette.ok
-                  : palette.accent;
+            : ep.kind === 'origin'
+              ? ep.totalBps > 0
+                ? palette.ok
+                : palette.accent
+              : !ep.online
+                ? palette.err
+                : isSelected
+                  ? palette.accent
+                  : ep.totalBps > 0
+                    ? palette.ok
+                    : palette.accent;
 
         ctx.save();
         ctx.globalAlpha = dimmed ? 0.25 : 1;
@@ -2042,6 +1836,27 @@ function MapCanvasViewport({
           ctx.closePath();
           ctx.fill();
           ctx.stroke();
+        } else if (ep.kind === 'origin') {
+          // Beacon ring for synthetic China Direct ingress origin
+          if (ep.totalBps > 0) {
+            const pulse = reducedMotion ? 0.35 : 0.22 + 0.16 * Math.sin(elapsedSec * 3.1 + ep.x * 0.02);
+            ctx.fillStyle = rgbaFromCss(markerColor, pulse, [15, 98, 254]);
+            ctx.beginPath();
+            ctx.arc(ep.x, ep.y, 10, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.fillStyle = palette.bgSurfaceSolid;
+          ctx.strokeStyle = markerColor;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(ep.x, ep.y, isHovered ? 6 : 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = markerColor;
+          ctx.beginPath();
+          ctx.arc(ep.x, ep.y, 2.2, 0, Math.PI * 2);
+          ctx.fill();
         } else {
           // Pulse halo for active or selected nodes
           if ((ep.totalBps > 0 || isSelected) && ep.online) {
@@ -2075,7 +1890,9 @@ function MapCanvasViewport({
         }
 
         // Concise marker label with collision avoidance
-        const showLabel = !dimmed && (isSelected || isConnected || isHovered || endpoints.length <= 16);
+        const showLabel =
+          !dimmed &&
+          (ep.kind === 'origin' || isSelected || isConnected || isHovered || endpoints.length <= 16);
         if (showLabel) {
           const text = ep.kind === 'target' ? `${ep.cityName}` : ep.cityName;
           ctx.font = '500 10.5px "IBM Plex Sans", sans-serif';
@@ -2386,21 +2203,28 @@ function MapCanvasViewport({
                       color:
                         hover.endpoint.kind === 'target'
                           ? 'var(--accent-text)'
-                          : hover.endpoint.online
+                          : hover.endpoint.kind === 'origin'
                             ? 'var(--ok)'
-                            : 'var(--err)',
+                            : hover.endpoint.online
+                              ? 'var(--ok)'
+                              : 'var(--err)',
                     }}
                   >
                     {hover.endpoint.kind === 'target'
                       ? '目标'
-                      : hover.endpoint.online
-                        ? '在线'
-                        : '离线'}
+                      : hover.endpoint.kind === 'origin'
+                        ? '直连入口'
+                        : hover.endpoint.online
+                          ? '在线'
+                          : '离线'}
                   </span>
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)]">
-                  {hover.endpoint.cityName} · {hover.endpoint.enName}
-                  {hover.endpoint.node ? ` · ${roleLabel(hover.endpoint.node.role)}` : ''}
+                  {hover.endpoint.kind === 'origin'
+                    ? '中国大陆 · 回国优化直连'
+                    : `${hover.endpoint.cityName} · ${hover.endpoint.enName}${
+                        hover.endpoint.node ? ` · ${roleLabel(hover.endpoint.node.role)}` : ''
+                      }`}
                 </div>
                 <div className="font-mono text-[11px] tabular text-[var(--text-primary)]">
                   ↓ {formatRate(hover.endpoint.downloadBps)} · ↑{' '}

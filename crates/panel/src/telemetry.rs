@@ -4,8 +4,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use conduit_deck_shared::protocol::{
     HopLatencyHistorySeries, HopLatencyPoint, HopLatencyReport, LatencyHistoryResponse,
-    LiveTrafficResponse, NodeLiveRate, NodeSecurityHealth, RuleLatencyReport, RuleLiveRate,
-    TrafficDelta, TrafficHistoryPoint,
+    LiveTrafficResponse, NodeLiveRate, NodeRuleLiveRate, NodeSecurityHealth, RuleLatencyReport,
+    RuleLiveRate, TrafficDelta, TrafficHistoryPoint,
 };
 use tokio::sync::Mutex;
 
@@ -61,6 +61,7 @@ struct SecurityHealthEntry {
 struct TelemetryInner {
     node_last_report_ts: HashMap<i64, i64>,
     node_rates: HashMap<i64, RateEntry>,
+    node_rule_rates: HashMap<(i64, i64), RateEntry>,
     rule_entry_rates: HashMap<(i64, i64), RateEntry>,
     rule_latencies: HashMap<i64, LatencyEntry>,
     hop_latencies: HashMap<(i64, i64), HopLatencyEntry>,
@@ -122,6 +123,24 @@ impl TrafficTelemetry {
             },
         );
 
+        inner.node_rule_rates.retain(|&(nid, _), _| nid != node_id);
+        let mut node_rule_sums: HashMap<i64, (u64, u64)> = HashMap::new();
+        for d in all_deltas {
+            let entry = node_rule_sums.entry(d.rule_id).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(d.upload);
+            entry.1 = entry.1.saturating_add(d.download);
+        }
+        for (rid, (up, down)) in node_rule_sums {
+            inner.node_rule_rates.insert(
+                (node_id, rid),
+                RateEntry {
+                    upload_bps: up / elapsed_secs,
+                    download_bps: down / elapsed_secs,
+                    updated_at: now_ts,
+                },
+            );
+        }
+
         inner.rule_entry_rates.retain(|&(_, nid), _| nid != node_id);
 
         let mut rule_sums: HashMap<i64, (u64, u64)> = HashMap::new();
@@ -170,6 +189,9 @@ impl TrafficTelemetry {
         inner
             .node_rates
             .retain(|_, entry| now_ts - entry.updated_at <= STALE_CUTOFF_SECS);
+        inner
+            .node_rule_rates
+            .retain(|_, entry| now_ts - entry.updated_at <= STALE_CUTOFF_SECS);
 
         let mut aggregated_rule_rates: HashMap<i64, (u64, u64)> = HashMap::new();
         for (&(rule_id, _), entry) in &inner.rule_entry_rates {
@@ -201,6 +223,19 @@ impl TrafficTelemetry {
             .collect();
         node_rates.sort_by_key(|n| n.node_id);
 
+        let mut node_rule_rates: Vec<NodeRuleLiveRate> = inner
+            .node_rule_rates
+            .iter()
+            .filter(|(_, entry)| entry.upload_bps > 0 || entry.download_bps > 0)
+            .map(|(&(node_id, rule_id), entry)| NodeRuleLiveRate {
+                node_id,
+                rule_id,
+                upload_bps: entry.upload_bps,
+                download_bps: entry.download_bps,
+            })
+            .collect();
+        node_rule_rates.sort_by_key(|r| (r.node_id, r.rule_id));
+
         let total_upload_bps = rule_rates.iter().fold(0u64, |acc, r| acc.saturating_add(r.upload_bps));
         let total_download_bps = rule_rates
             .iter()
@@ -227,6 +262,7 @@ impl TrafficTelemetry {
             total_download_bps,
             rule_rates,
             node_rates,
+            node_rule_rates,
             history,
         }
     }
@@ -941,5 +977,47 @@ mod tests {
         assert_eq!(last_bucket.ts, 1_000);
         assert_eq!(last_bucket.upload_bps, 3_000);
         assert_eq!(last_bucket.download_bps, 8_000);
+    }
+
+    #[tokio::test]
+    async fn records_per_node_rule_rates_for_active_hops_without_double_counting_totals() {
+        let telemetry = TrafficTelemetry::new();
+
+        // Entry node 1 and active exit node 2 forward rule 10; standby exit node 3 is idle.
+        telemetry
+            .record_node_report_at(2_000, 1, &[delta(10, 5_000, 20_000)], &[delta(10, 5_000, 20_000)])
+            .await;
+        telemetry
+            .record_node_report_at(2_001, 2, &[delta(10, 5_000, 20_000)], &[])
+            .await;
+        telemetry
+            .record_node_report_at(2_001, 3, &[], &[])
+            .await;
+
+        let snap = telemetry.snapshot_at(2_005).await;
+        // Total rate equals entry node 1 only (no double counting across exit node 2)
+        assert_eq!(snap.total_upload_bps, 1_000);
+        assert_eq!(snap.total_download_bps, 4_000);
+        assert_eq!(
+            snap.node_rule_rates,
+            vec![
+                NodeRuleLiveRate {
+                    node_id: 1,
+                    rule_id: 10,
+                    upload_bps: 1_000,
+                    download_bps: 4_000,
+                },
+                NodeRuleLiveRate {
+                    node_id: 2,
+                    rule_id: 10,
+                    upload_bps: 1_000,
+                    download_bps: 4_000,
+                },
+            ]
+        );
+
+        // Stale entries expire after >15s (2001 + 16 = 2017)
+        let expired = telemetry.snapshot_at(2_017).await;
+        assert!(expired.node_rule_rates.is_empty());
     }
 }

@@ -219,6 +219,13 @@ export interface NodeLiveRate {
   download_bps: number;
 }
 
+export interface NodeRuleLiveRate {
+  node_id: number;
+  rule_id: number;
+  upload_bps: number;
+  download_bps: number;
+}
+
 export interface TrafficHistoryPoint {
   ts: number;
   upload_bps: number;
@@ -232,6 +239,7 @@ export interface LiveTrafficResponse {
   total_download_bps: number;
   rule_rates: RuleLiveRate[];
   node_rates: NodeLiveRate[];
+  node_rule_rates?: NodeRuleLiveRate[];
   history: TrafficHistoryPoint[];
 }
 

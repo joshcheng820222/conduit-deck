@@ -657,6 +657,14 @@ pub struct NodeLiveRate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRuleLiveRate {
+    pub node_id: i64,
+    pub rule_id: i64,
+    pub upload_bps: u64,
+    pub download_bps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrafficHistoryPoint {
     pub ts: i64,
     pub upload_bps: u64,
@@ -671,6 +679,8 @@ pub struct LiveTrafficResponse {
     pub total_download_bps: u64,
     pub rule_rates: Vec<RuleLiveRate>,
     pub node_rates: Vec<NodeLiveRate>,
+    #[serde(default)]
+    pub node_rule_rates: Vec<NodeRuleLiveRate>,
     pub history: Vec<TrafficHistoryPoint>,
 }
 
@@ -992,5 +1002,19 @@ mod tests {
         .expect("CreateNodeRequest overseas_direct");
         assert_eq!(req.role, NodeRole::OverseasDirect);
         assert_eq!(req.blocked_protocols, None);
+
+        let legacy_live: LiveTrafficResponse = serde_json::from_str(
+            r#"{
+                "generated_at": 1000,
+                "window_secs": 600,
+                "total_upload_bps": 10,
+                "total_download_bps": 20,
+                "rule_rates": [],
+                "node_rates": [],
+                "history": []
+            }"#,
+        )
+        .expect("legacy LiveTrafficResponse JSON without node_rule_rates");
+        assert!(legacy_live.node_rule_rates.is_empty());
     }
 }

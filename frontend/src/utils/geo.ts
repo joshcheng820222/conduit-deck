@@ -1948,6 +1948,155 @@ const COMPILED_BY_GRANULARITY: Record<GeoGranularity, CompiledAlias[]> = {
   country: [],
 };
 
+const PLACE_BY_COUNTRY_CODE = new Map<string, GeoPlace>();
+
+for (const place of GEO_PLACES) {
+  const cc = place.countryCode.toUpperCase();
+  const existing = PLACE_BY_COUNTRY_CODE.get(cc);
+  if (!existing || (existing.granularity !== 'country' && place.granularity === 'country')) {
+    PLACE_BY_COUNTRY_CODE.set(cc, place);
+  }
+}
+
+const FLAG_EMOJI_RE = /[\u{1F1E6}-\u{1F1FF}]{2}/u;
+
+function matchFlagEmoji(text: string): GeoPlace | null {
+  const m = FLAG_EMOJI_RE.exec(text);
+  if (!m) return null;
+  const chars = [...m[0]];
+  if (chars.length < 2) return null;
+  const c0 = chars[0].codePointAt(0);
+  const c1 = chars[1].codePointAt(0);
+  if (c0 === undefined || c1 === undefined) return null;
+  const iso =
+    String.fromCharCode(65 + (c0 - 0x1f1e6)) + String.fromCharCode(65 + (c1 - 0x1f1e6));
+  return PLACE_BY_COUNTRY_CODE.get(iso) ?? null;
+}
+
+function parseIpv4Octets(raw: string): number[] | null {
+  if (!IPV4_RE.test(raw)) return null;
+  const parts = raw.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return null;
+  }
+  return parts;
+}
+
+function isLoopbackOrLinkLocalIpv4Octets(parts: number[]): boolean {
+  const [a, b] = parts;
+  return a === 0 || a === 127 || (a === 169 && b === 254);
+}
+
+function isPrivateOrLoopbackIpv4Octets(parts: number[]): boolean {
+  const [a, b] = parts;
+  if (isLoopbackOrLinkLocalIpv4Octets(parts)) return true;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function parseIpv6Side(side: string, allowEmbeddedIpv4AtEnd: boolean): number[] | null {
+  if (!side) return [];
+  const tokens = side.split(':');
+  const out: number[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok) return null;
+    if (allowEmbeddedIpv4AtEnd && i === tokens.length - 1 && tok.includes('.')) {
+      const octets = parseIpv4Octets(tok);
+      if (!octets) return null;
+      out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+    } else if (/^[0-9a-f]{1,4}$/i.test(tok)) {
+      out.push(parseInt(tok, 16));
+    } else {
+      return null;
+    }
+  }
+  return out;
+}
+
+function parseIpv6Hextets(raw: string): number[] | null {
+  const unbracketed = raw.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const zoneIdx = unbracketed.indexOf('%');
+  const candidate = zoneIdx >= 0 ? unbracketed.slice(0, zoneIdx) : unbracketed;
+  if (!candidate.includes(':')) return null;
+
+  const pieces = candidate.split('::');
+  if (pieces.length > 2) return null;
+
+  if (pieces.length === 2) {
+    const left = parseIpv6Side(pieces[0], false);
+    const right = parseIpv6Side(pieces[1], true);
+    if (!left || !right) return null;
+    const missing = 8 - (left.length + right.length);
+    if (missing < 1) return null;
+    return [...left, ...Array<number>(missing).fill(0), ...right];
+  }
+
+  const hextets = parseIpv6Side(pieces[0], true);
+  if (!hextets || hextets.length !== 8) return null;
+  return hextets;
+}
+
+function ipv4EmbeddedInIpv6(h: number[]): number[] | null {
+  const isV4Mapped =
+    h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0xffff;
+  const isV4Compat =
+    h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
+  if (!isV4Mapped && !isV4Compat) return null;
+  return [(h[6] >> 8) & 0xff, h[6] & 0xff, (h[7] >> 8) & 0xff, h[7] & 0xff];
+}
+
+/**
+ * Returns true when `host` is a loopback, unspecified, link-local, or multicast literal
+ * (still allowing RFC1918/ULA internal VPC addresses used between managed nodes).
+ */
+export function isLoopbackOrLinkLocalHost(host: string): boolean {
+  const normalized = host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!normalized || normalized === 'localhost') {
+    return true;
+  }
+  const v4 = parseIpv4Octets(normalized);
+  if (v4) {
+    return isLoopbackOrLinkLocalIpv4Octets(v4);
+  }
+  const v6 = parseIpv6Hextets(normalized);
+  if (v6) {
+    if (v6.every((g) => g === 0)) return true;
+    if (v6.slice(0, 7).every((g) => g === 0) && v6[7] === 1) return true;
+    if ((v6[0] & 0xffc0) === 0xfe80) return true;
+    if ((v6[0] & 0xff00) === 0xff00) return true;
+    const embedded = ipv4EmbeddedInIpv6(v6);
+    if (embedded) {
+      return isLoopbackOrLinkLocalIpv4Octets(embedded);
+    }
+  }
+  return false;
+}
+
+export function isPrivateOrLoopbackHost(host: string): boolean {
+  if (isLoopbackOrLinkLocalHost(host)) {
+    return true;
+  }
+  const normalized = host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const v4 = parseIpv4Octets(normalized);
+  if (v4) {
+    return isPrivateOrLoopbackIpv4Octets(v4);
+  }
+  const v6 = parseIpv6Hextets(normalized);
+  if (v6) {
+    if ((v6[0] & 0xfe00) === 0xfc00) return true;
+    const embedded = ipv4EmbeddedInIpv6(v6);
+    if (embedded) {
+      return isPrivateOrLoopbackIpv4Octets(embedded);
+    }
+  }
+  return false;
+}
+
 for (const place of GEO_PLACES) {
   const bucket = COMPILED_BY_GRANULARITY[place.granularity];
   for (const alias of place.aliases) {
@@ -1973,7 +2122,7 @@ for (const place of GEO_PLACES) {
         place,
         len: code.length,
         kind: 'exact_upper',
-        regex: new RegExp(`(?<![A-Za-z0-9])${escapeRegex(code)}(?![A-Za-z])`),
+        regex: new RegExp(`(?<![A-Za-z0-9&])${escapeRegex(code)}(?![A-Za-z0-9&])`),
       });
     }
   }
@@ -1985,12 +2134,17 @@ function scrubNonGeoTokens(raw: string): string {
     .replace(LINE_TECH_TOKEN_RE, (m) => ' '.repeat(m.length));
 }
 
-function matchBucket(text: string, bucket: CompiledAlias[]): GeoPlace | null {
+function matchBucket(
+  text: string,
+  bucket: CompiledAlias[],
+  includeExactUpper = true,
+): GeoPlace | null {
   let bestPlace: GeoPlace | null = null;
   let bestIndex = Infinity;
   let bestLen = -1;
 
   for (const entry of bucket) {
+    if (!includeExactUpper && entry.kind === 'exact_upper') continue;
     let idx = -1;
     let matchedLen = entry.len;
     if (entry.kind === 'cjk' && entry.literal) {
@@ -2018,15 +2172,23 @@ export function resolveGeoFromText(text: string): GeoPlace | null {
   if (!trimmed) return null;
   if (trimmed.toLowerCase() === 'localhost') return null;
   if (IPV4_RE.test(trimmed)) return null;
-  if (trimmed.includes(':') && IPV6_RE.test(trimmed)) return null;
+  if ((trimmed.includes(':') && IPV6_RE.test(trimmed)) || parseIpv6Hextets(trimmed) !== null) {
+    return null;
+  }
 
   const cleaned = scrubNonGeoTokens(trimmed);
-  if (!cleaned.trim()) return null;
+  if (!cleaned.trim()) {
+    return matchFlagEmoji(trimmed);
+  }
 
   return (
-    matchBucket(cleaned, COMPILED_BY_GRANULARITY.city) ??
-    matchBucket(cleaned, COMPILED_BY_GRANULARITY.province) ??
-    matchBucket(cleaned, COMPILED_BY_GRANULARITY.country)
+    matchBucket(cleaned, COMPILED_BY_GRANULARITY.city, false) ??
+    matchBucket(cleaned, COMPILED_BY_GRANULARITY.province, false) ??
+    matchBucket(cleaned, COMPILED_BY_GRANULARITY.country, false) ??
+    matchFlagEmoji(trimmed) ??
+    matchBucket(cleaned, COMPILED_BY_GRANULARITY.city, true) ??
+    matchBucket(cleaned, COMPILED_BY_GRANULARITY.province, true) ??
+    matchBucket(cleaned, COMPILED_BY_GRANULARITY.country, true)
   );
 }
 
