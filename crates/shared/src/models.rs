@@ -48,6 +48,7 @@ pub enum BlockedProtocol {
 
 impl BlockedProtocol {
     pub const ALL: [Self; 4] = [Self::Socks, Self::Fet, Self::Http, Self::Tls];
+    pub const DEFAULT_BLOCKED: [Self; 2] = [Self::Http, Self::Tls];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -58,8 +59,8 @@ impl BlockedProtocol {
         }
     }
 
-    pub fn default_all() -> Vec<Self> {
-        Self::ALL.to_vec()
+    pub fn default_blocked() -> Vec<Self> {
+        Self::DEFAULT_BLOCKED.to_vec()
     }
 
     pub fn normalize_for_role(role: NodeRole, raw: Option<&[Self]>) -> Vec<Self> {
@@ -67,7 +68,7 @@ impl BlockedProtocol {
             return Vec::new();
         }
         match raw {
-            None => Self::default_all(),
+            None => Self::default_blocked(),
             Some(items) => Self::ALL
                 .into_iter()
                 .filter(|p| items.contains(p))
@@ -949,10 +950,14 @@ mod tests {
 
         assert_eq!(
             BlockedProtocol::normalize_for_role(NodeRole::Exit, None),
-            BlockedProtocol::ALL.to_vec()
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
         );
         assert_eq!(
             BlockedProtocol::normalize_for_role(NodeRole::Egress, None),
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
+        assert_eq!(
+            BlockedProtocol::normalize_for_role(NodeRole::Exit, Some(&BlockedProtocol::ALL)),
             BlockedProtocol::ALL.to_vec()
         );
         assert!(BlockedProtocol::normalize_for_role(

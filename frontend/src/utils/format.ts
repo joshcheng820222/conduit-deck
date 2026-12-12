@@ -74,7 +74,8 @@ export function roleBadgeTone(role: NodeRole): 'neutral' | 'accent' | 'warn' | '
   }
 }
 
-export const DEFAULT_BLOCKED_PROTOCOLS: BlockedProtocol[] = ['socks', 'fet', 'http', 'tls'];
+export const ALL_BLOCKED_PROTOCOLS: BlockedProtocol[] = ['socks', 'fet', 'http', 'tls'];
+export const DEFAULT_BLOCKED_PROTOCOLS: BlockedProtocol[] = ['http', 'tls'];
 
 export const BLOCKED_PROTOCOL_OPTIONS: {
   value: BlockedProtocol;
@@ -115,13 +116,13 @@ export function roleSupportsBlockedProtocols(role: NodeRole): boolean {
 export function normalizeBlockedProtocols(list?: BlockedProtocol[]): BlockedProtocol[] {
   if (!list || list.length === 0) return [];
   const set = new Set(list);
-  return DEFAULT_BLOCKED_PROTOCOLS.filter((p) => set.has(p));
+  return ALL_BLOCKED_PROTOCOLS.filter((p) => set.has(p));
 }
 
 export function formatBlockedProtocolsBadge(list?: BlockedProtocol[]): string {
   const ordered = normalizeBlockedProtocols(list);
   if (ordered.length === 0) return '';
-  if (ordered.length === DEFAULT_BLOCKED_PROTOCOLS.length) {
+  if (ordered.length === ALL_BLOCKED_PROTOCOLS.length) {
     return '禁 4 协议';
   }
   return `禁 ${ordered

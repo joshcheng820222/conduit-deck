@@ -1049,7 +1049,7 @@ async fn update_node(
     } else if !node.role.supports_blocked_protocols() {
         node.blocked_protocols.clear();
     } else if !prev_role.supports_blocked_protocols() && node.role.supports_blocked_protocols() {
-        node.blocked_protocols = BlockedProtocol::default_all();
+        node.blocked_protocols = BlockedProtocol::default_blocked();
     } else {
         node.blocked_protocols =
             BlockedProtocol::normalize_for_role(node.role, Some(&node.blocked_protocols));
@@ -5621,7 +5621,7 @@ mod tests {
         assert_eq!(od_view.node.role, NodeRole::OverseasDirect);
         assert!(od_view.node.blocked_protocols.is_empty());
 
-        // 2. Exit defaults to all 4 blocked protocols when omitted
+        // 2. Exit defaults to HTTP + TLS blocked protocols when omitted
         let (_, Json(exit_view)) = create_node(
             AdminAuth,
             State(state.clone()),
@@ -5629,7 +5629,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(exit_view.node.blocked_protocols, BlockedProtocol::ALL.to_vec());
+        assert_eq!(
+            exit_view.node.blocked_protocols,
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
 
         // 3. Overview counts entry_nodes = 1 (OverseasDirect), exit_nodes = 1 (Exit)
         let ov = build_overview_response(&state).await.unwrap();
@@ -5706,7 +5709,7 @@ mod tests {
         assert!(updated_eg.node.blocked_protocols.is_empty());
         assert_eq!(drain_config_changed(&mut rx_eg), 1);
 
-        // 6. Switching role from OverseasDirect -> Exit auto-defaults all 4 blocked;
+        // 6. Switching role from OverseasDirect -> Exit auto-defaults HTTP + TLS blocked;
         //    switching back Exit -> OverseasDirect clears blocked_protocols to []
         let Json(promoted) = update_node(
             AdminAuth,
@@ -5719,7 +5722,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(promoted.node.blocked_protocols, BlockedProtocol::ALL.to_vec());
+        assert_eq!(
+            promoted.node.blocked_protocols,
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
 
         let Json(demoted) = update_node(
             AdminAuth,

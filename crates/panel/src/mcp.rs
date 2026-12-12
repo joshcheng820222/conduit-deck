@@ -860,8 +860,10 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(exit_text.contains("Exit-IX-MCP"));
-        assert!(exit_text.contains("\"socks\""));
-        assert!(exit_text.contains("\"fet\""));
+        assert!(exit_text.contains("\"http\""));
+        assert!(exit_text.contains("\"tls\""));
+        assert!(!exit_text.contains("\"socks\""));
+        assert!(!exit_text.contains("\"fet\""));
 
         // list_rules filters by rule_group
         let rules_resp = handle_mcp_post(

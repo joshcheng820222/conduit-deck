@@ -19,6 +19,7 @@ import {
   nodeServiceName,
 } from '../utils/deploy';
 import {
+  ALL_BLOCKED_PROTOCOLS,
   BLOCKED_PROTOCOL_OPTIONS,
   DEFAULT_BLOCKED_PROTOCOLS,
   formatBytes,
@@ -465,7 +466,7 @@ export function NodeDrawer({
                       禁用协议类型（blocked_protocol）
                     </div>
                     <div className="text-[11.5px] text-[var(--text-muted)]">
-                      防止国内专线出口因明文建站/全加密特征触发通报，默认全部勾选禁用
+                      防止国内专线出口因明文建站/TLS 特征触发通报，默认勾选禁用 HTTP 与 TLS（fet / socks 默认放行）
                     </div>
                   </div>
                 </div>
@@ -480,7 +481,14 @@ export function NodeDrawer({
                     onClick={() => setBlockedProtocols([...DEFAULT_BLOCKED_PROTOCOLS])}
                     className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
-                    默认全选
+                    恢复默认
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBlockedProtocols([...ALL_BLOCKED_PROTOCOLS])}
+                    className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    全部禁用
                   </button>
                   <button
                     type="button"
@@ -535,7 +543,7 @@ export function NodeDrawer({
               </div>
 
               <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                参考 Nyan 面板 <code className="font-mono">blocked_protocol</code> 语义：IX 出口与出口节点默认勾选全部 4 项。注意协议嗅探并不能 100% 杜绝绕过或通报风险，建议同时配合规范的传输层策略使用。
+                参考 Nyan 面板 <code className="font-mono">blocked_protocol</code> 语义：IX 出口与出口节点默认勾选 HTTP 与 TLS（fet 与 socks 默认不禁用，避免影响 SS / SOCKS 落地；可按需手动勾选）。注意协议嗅探并不能 100% 杜绝绕过或通报风险，建议同时配合规范的传输层策略使用。
               </p>
 
               {activeNode &&
