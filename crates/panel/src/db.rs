@@ -356,6 +356,45 @@ impl Db {
             }
         }
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        {
+            const DEFAULT_BLOCKED_PROTOCOLS_MIGRATION: &str =
+                "20261213_default_exit_egress_blocked_protocols";
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let migration_applied: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM schema_migrations WHERE name = ?")
+                    .bind(DEFAULT_BLOCKED_PROTOCOLS_MIGRATION)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if migration_applied.is_none() {
+                let default_blocked_json = serde_json::to_string(&BlockedProtocol::ALL)
+                    .unwrap_or_else(|_| r#"["socks","fet","http","tls"]"#.to_string());
+                sqlx::query(
+                    "UPDATE nodes SET blocked_protocols_json = ? \
+                     WHERE role IN ('exit', 'egress') \
+                       AND REPLACE(REPLACE(REPLACE(REPLACE(TRIM(blocked_protocols_json), ' ', ''), char(9), ''), char(10), ''), char(13), '') IN ('', '[]')",
+                )
+                .bind(&default_blocked_json)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("INSERT INTO schema_migrations (name) VALUES (?)")
+                    .bind(DEFAULT_BLOCKED_PROTOCOLS_MIGRATION)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        }
+
         if added_ip_stack {
             sqlx::query(
                 "UPDATE nodes SET ip_stack = 'ipv6' \
@@ -2423,7 +2462,9 @@ mod tests {
         let egress = db.create_node(&egress_req, "tok-eg").await.unwrap();
         assert!(egress.blocked_protocols.is_empty());
 
-        // Legacy table migration without blocked_protocols_json defaults existing rows to []
+        // Migration backfills existing exit/egress nodes to default all 4 blocked protocols once,
+        // both for pre-v1.4.0 DBs without blocked_protocols_json and v1.4.0 DBs created before
+        // the backfill migration, while preserving custom overrides and future empty [] choices.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2439,7 +2480,18 @@ mod tests {
             let old = Db::connect(path_str).await.unwrap();
             old.create_node(
                 &sample_node_req("Old-Exit", NodeRole::Exit, "4.4.4.4", "10.1.1.1"),
-                "tok-old",
+                "tok-old-exit",
+            )
+            .await
+            .unwrap();
+            let mut eg_req = sample_node_req("Old-Egress", NodeRole::Egress, "5.5.5.5", "");
+            eg_req.blocked_protocols = Some(Vec::new());
+            old.create_node(&eg_req, "tok-old-egress")
+                .await
+                .unwrap();
+            old.create_node(
+                &sample_node_req("Old-Entry", NodeRole::Entry, "6.6.6.6", ""),
+                "tok-old-entry",
             )
             .await
             .unwrap();
@@ -2456,13 +2508,79 @@ mod tests {
                 .execute(&raw)
                 .await
                 .unwrap();
+            sqlx::query("DROP TABLE IF EXISTS schema_migrations")
+                .execute(&raw)
+                .await
+                .unwrap();
             raw.close().await;
         }
         let migrated = Db::connect(path_str).await.unwrap();
         let nodes = migrated.list_nodes().await.unwrap();
-        assert_eq!(nodes.len(), 1);
-        assert!(nodes[0].blocked_protocols.is_empty());
+        assert_eq!(nodes.len(), 3);
+        let find_node = |list: &[Node], name: &str| -> Node {
+            list.iter().find(|n| n.name == name).unwrap().clone()
+        };
+        assert_eq!(
+            find_node(&nodes, "Old-Exit").blocked_protocols,
+            BlockedProtocol::ALL.to_vec()
+        );
+        assert_eq!(
+            find_node(&nodes, "Old-Egress").blocked_protocols,
+            BlockedProtocol::ALL.to_vec()
+        );
+        assert!(find_node(&nodes, "Old-Entry").blocked_protocols.is_empty());
         migrated.pool().close().await;
+
+        // Pre-backfill v1.4.0 DB: column already exists with untouched '[]' and custom subset
+        {
+            let opts = SqliteConnectOptions::new().filename(&db_path);
+            let raw = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE IF EXISTS schema_migrations")
+                .execute(&raw)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE nodes SET blocked_protocols_json = '[ ]' WHERE name = 'Old-Exit'")
+                .execute(&raw)
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"UPDATE nodes SET blocked_protocols_json = '["socks"]' WHERE name = 'Old-Egress'"#,
+            )
+            .execute(&raw)
+            .await
+            .unwrap();
+            raw.close().await;
+        }
+        let backfilled = Db::connect(path_str).await.unwrap();
+        let backfilled_nodes = backfilled.list_nodes().await.unwrap();
+        assert_eq!(
+            find_node(&backfilled_nodes, "Old-Exit").blocked_protocols,
+            BlockedProtocol::ALL.to_vec()
+        );
+        assert_eq!(
+            find_node(&backfilled_nodes, "Old-Egress").blocked_protocols,
+            vec![BlockedProtocol::Socks]
+        );
+        assert!(find_node(&backfilled_nodes, "Old-Entry")
+            .blocked_protocols
+            .is_empty());
+
+        // Subsequent restarts must preserve explicit empty [] overrides
+        let mut cleared_exit = find_node(&backfilled_nodes, "Old-Exit");
+        cleared_exit.blocked_protocols = Vec::new();
+        assert!(backfilled.update_node_record(&cleared_exit).await.unwrap());
+        backfilled.pool().close().await;
+
+        let reopened = Db::connect(path_str).await.unwrap();
+        let reopened_nodes = reopened.list_nodes().await.unwrap();
+        assert!(find_node(&reopened_nodes, "Old-Exit")
+            .blocked_protocols
+            .is_empty());
+        reopened.pool().close().await;
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
         }

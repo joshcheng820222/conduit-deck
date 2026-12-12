@@ -163,7 +163,9 @@ export function NodeDrawer({
       setDisableTerminal(Boolean(editing.disable_terminal));
       setBlockedProtocols(
         roleSupportsBlockedProtocols(editing.role)
-          ? normalizeBlockedProtocols(editing.blocked_protocols)
+          ? editing.blocked_protocols === undefined
+            ? [...DEFAULT_BLOCKED_PROTOCOLS]
+            : normalizeBlockedProtocols(editing.blocked_protocols)
           : [...DEFAULT_BLOCKED_PROTOCOLS],
       );
       const cycle = editing.traffic_quota_cycle || 'unlimited';
@@ -533,7 +535,7 @@ export function NodeDrawer({
               </div>
 
               <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
-                参考 Nyan 面板 <code className="font-mono">blocked_protocol</code> 语义：新建节点默认勾选全部 4 项。注意协议嗅探并不能 100% 杜绝绕过或通报风险，建议同时配合规范的传输层策略使用。
+                参考 Nyan 面板 <code className="font-mono">blocked_protocol</code> 语义：IX 出口与出口节点默认勾选全部 4 项。注意协议嗅探并不能 100% 杜绝绕过或通报风险，建议同时配合规范的传输层策略使用。
               </p>
 
               {activeNode &&

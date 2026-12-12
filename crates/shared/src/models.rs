@@ -266,6 +266,9 @@ pub fn is_virtual_or_ignored_interface_name(name: &str) -> bool {
         "ip6gre",
         "ip_vti",
         "erspan",
+        "vxlan",
+        "geneve",
+        "ipip",
     ];
     IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
@@ -280,12 +283,14 @@ pub fn is_ignored_interface_ipv4(ipv4: &str) -> bool {
         return true;
     };
     let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
+    let is_reserved_class_e = octets[0] >= 240;
     let is_benchmark_or_fake_ip = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
-    ip.is_unspecified()
+    is_this_network
+        || is_reserved_class_e
         || ip.is_loopback()
         || ip.is_link_local()
         || ip.is_multicast()
-        || ip.is_broadcast()
         || is_benchmark_or_fake_ip
 }
 
@@ -1044,6 +1049,9 @@ mod tests {
             "gre0",
             "ip6tnl0",
             "ip_vti0",
+            "vxlan0",
+            "geneve0",
+            "ipip0",
         ]
         .into_iter()
         .map(|name| nic(name, "10.99.0.1"))
@@ -1053,11 +1061,13 @@ mod tests {
         // Filter non-routable / Fake-IP / malformed IPv4s even on eth0
         let bad_ips = [
             "0.0.0.0",
+            "0.1.2.3",
             "127.0.0.1",
             "169.254.169.254",
             "198.18.0.1",
             "198.19.255.1",
             "224.0.0.1",
+            "240.0.0.1",
             "255.255.255.255",
             "not-an-ip",
         ]
