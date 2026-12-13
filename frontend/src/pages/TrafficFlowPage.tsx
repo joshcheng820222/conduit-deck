@@ -14,6 +14,7 @@ import type {
   LiveTrafficResponse,
   NodeView,
   RuleLiveRate,
+  RuleTarget,
   TrafficHistoryPoint,
 } from '../api/types';
 import {
@@ -48,12 +49,13 @@ import {
   getEgressStages,
   getEnabledStageNodes,
   getEntryHops,
-  getRuleNodeIds,
+  getRuleReferencedNodeIds,
   getRuleStages,
   isEgressStageKind,
   ruleTopologyBadgeLabel,
   type EgressStageKind,
 } from '../utils/ruleHops';
+import { buildUniqueNodeIpIndex } from '../utils/trafficMap';
 
 type FlowFilter = 'all' | 'active' | 'ix';
 
@@ -82,7 +84,7 @@ interface TargetBox {
   totalBytes: number;
 }
 
-type InterFlowColumnKey = 'mid' | EgressStageKind;
+type InterFlowColumnKey = 'mid' | EgressStageKind | 'landing';
 type FlowColumnKey = 'left' | InterFlowColumnKey;
 
 interface PlacedNode {
@@ -847,13 +849,39 @@ export function TrafficFlowPage({
 
   // Build non-overlapping SVG graph geometry for online nodes and filtered rules.
   const graph = useMemo(() => {
+    const ipToNodeId = buildUniqueNodeIpIndex(onlineNodes);
+    const onlineNodeMap = new Map(onlineNodes.map((n) => [n.id, n]));
+    const resolveTargetOnlineNodeId = (target: RuleTarget): number | undefined => {
+      if (target.landing_node_id !== undefined && target.landing_node_id !== null) {
+        return onlineNodeMap.has(target.landing_node_id) ? target.landing_node_id : undefined;
+      }
+      const cleanHost = target.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+      const matched = ipToNodeId.get(cleanHost);
+      return matched !== undefined && onlineNodeMap.has(matched) ? matched : undefined;
+    };
+
     const visibleNodeSet = new Set<number>();
     if (filter === 'all') {
       for (const n of onlineNodes) visibleNodeSet.add(n.id);
     } else {
       for (const r of filteredRules) {
-        for (const nid of getRuleNodeIds(r)) {
+        for (const nid of getRuleReferencedNodeIds(r)) {
           visibleNodeSet.add(nid);
+        }
+        for (const t of r.targets) {
+          if (!t.enabled) continue;
+          const matched = resolveTargetOnlineNodeId(t);
+          if (matched !== undefined) {
+            visibleNodeSet.add(matched);
+          }
+        }
+      }
+      if (filter === 'active') {
+        for (const n of onlineNodes) {
+          const rate = nodeRateMap.get(n.id);
+          if (rate && rate.upload_bps + rate.download_bps > 0) {
+            visibleNodeSet.add(n.id);
+          }
         }
       }
     }
@@ -863,6 +891,7 @@ export function TrafficFlowPage({
     const entryUsedIds = new Set<number>();
     const egressUsedByKind = new Map<EgressStageKind, Set<number>>();
     const anyEgressUsedIds = new Set<number>();
+    const landingTargetedIds = new Set<number>();
     for (const r of filteredRules) {
       for (const st of getRuleStages(r)) {
         for (const ep of getEnabledStageNodes(st)) {
@@ -879,6 +908,13 @@ export function TrafficFlowPage({
             set.add(ep.node_id);
             anyEgressUsedIds.add(ep.node_id);
           }
+        }
+      }
+      for (const t of r.targets) {
+        if (!t.enabled) continue;
+        const matched = resolveTargetOnlineNodeId(t);
+        if (matched !== undefined) {
+          landingTargetedIds.add(matched);
         }
       }
     }
@@ -899,7 +935,7 @@ export function TrafficFlowPage({
         if (kindUsed?.has(n.id)) return true;
         return (
           idx === 0 &&
-          (n.role === 'egress' || n.role === 'landing') &&
+          n.role === 'egress' &&
           !ixExitIds.has(n.id) &&
           !anyEgressUsedIds.has(n.id)
         );
@@ -909,6 +945,14 @@ export function TrafficFlowPage({
         for (const n of list) assignedIds.add(n.id);
       }
     });
+
+    const landingRaw = visibleNodes.filter(
+      (n) =>
+        !assignedIds.has(n.id) &&
+        !entryUsedIds.has(n.id) &&
+        (n.role === 'landing' || landingTargetedIds.has(n.id)),
+    );
+    for (const n of landingRaw) assignedIds.add(n.id);
 
     const leftRaw = visibleNodes.filter((n) => !assignedIds.has(n.id));
 
@@ -938,20 +982,82 @@ export function TrafficFlowPage({
         interCols.push(kind);
       }
     }
+    if (landingRaw.length > 0) {
+      interCols.push('landing');
+    }
 
-    const colCount = 2 + interCols.length;
+    const nodeColumnById = new Map<number, FlowColumnKey>();
+    for (const n of leftRaw) nodeColumnById.set(n.id, 'left');
+    for (const n of midRaw) nodeColumnById.set(n.id, 'mid');
+    for (const kind of EGRESS_STAGE_KINDS) {
+      for (const n of egressRawByKind.get(kind) ?? []) {
+        nodeColumnById.set(n.id, kind);
+      }
+    }
+    const landingRawIds = new Set<number>();
+    for (const n of landingRaw) {
+      nodeColumnById.set(n.id, 'landing');
+      landingRawIds.add(n.id);
+    }
+
+    const activeColRank = new Map<FlowColumnKey, number>([['left', 0]]);
+    interCols.forEach((ck, idx) => activeColRank.set(ck, idx + 1));
+
+    const resolveLandingEdgeTargetId = (
+      target: RuleTarget,
+      leafNodeId: number,
+    ): number | undefined => {
+      const matchedId = resolveTargetOnlineNodeId(target);
+      if (matchedId === undefined || matchedId === leafNodeId) return undefined;
+      if (!landingRawIds.has(matchedId)) return undefined;
+      const leafRank = activeColRank.get(nodeColumnById.get(leafNodeId) ?? 'left') ?? 0;
+      const landingRank = activeColRank.get(nodeColumnById.get(matchedId) ?? 'left') ?? 0;
+      return landingRank > leafRank ? matchedId : undefined;
+    };
+
+    let hasExternalTargets = false;
+    for (const rule of filteredRules) {
+      const stages = getRuleStages(rule);
+      const lastStage = stages[stages.length - 1];
+      const leafEps = lastStage ? getEnabledStageNodes(lastStage) : [];
+      for (const leafEp of leafEps) {
+        for (const t of rule.targets.filter((item) => item.enabled)) {
+          if (resolveLandingEdgeTargetId(t, leafEp.node_id) === undefined) {
+            hasExternalTargets = true;
+            break;
+          }
+        }
+        if (hasExternalTargets) break;
+      }
+      if (hasExternalTargets) break;
+    }
+
+    const hasLeftColumn = leftOrdered.length > 0;
+    const showTargetColumn = hasExternalTargets || interCols.length === 0;
+    const leftColOffset = hasLeftColumn ? 1 : 0;
+    const totalNodeCols = leftColOffset + interCols.length;
+    const colCount = totalNodeCols + (showTargetColumn ? 1 : 0);
     const cardW =
       colCount >= 7 ? 188 : colCount >= 5 ? 208 : colCount >= 4 ? 232 : colCount === 3 ? 248 : 268;
     const cardH = 104;
-    const targetW =
-      colCount >= 7 ? 174 : colCount >= 5 ? 192 : colCount >= 4 ? 210 : colCount === 3 ? 224 : 244;
+    const targetW = showTargetColumn
+      ? colCount >= 7
+        ? 174
+        : colCount >= 5
+          ? 192
+          : colCount >= 4
+            ? 210
+            : colCount === 3
+              ? 224
+              : 244
+      : 0;
     const targetH = 74;
     const rowGap = 22;
     const topPad = 46;
     const bottomPad = 34;
 
-    const nodeColsTotal = interCols.length + 1;
-    const naturalMinW = 56 + nodeColsTotal * cardW + targetW + nodeColsTotal * 96;
+    const gapCount = showTargetColumn ? totalNodeCols : Math.max(0, totalNodeCols - 1);
+    const naturalMinW = 56 + totalNodeCols * cardW + targetW + gapCount * 96;
     const baseMinW = colCount >= 5 ? 1480 : colCount >= 4 ? 1320 : colCount === 3 ? 1080 : 860;
     const minWidth = Math.max(baseMinW, naturalMinW);
     const maxCanvas =
@@ -962,9 +1068,10 @@ export function TrafficFlowPage({
 
     const interColX = new Map<InterFlowColumnKey, number>();
     if (interCols.length > 0) {
-      const colGap = (svgWidth - 56 - nodeColsTotal * cardW - targetW) / nodeColsTotal;
+      const colGap =
+        gapCount > 0 ? (svgWidth - 56 - totalNodeCols * cardW - targetW) / gapCount : 0;
       interCols.forEach((ck, idx) => {
-        interColX.set(ck, Math.round(xLeft + (idx + 1) * (cardW + colGap)));
+        interColX.set(ck, Math.round(xLeft + (idx + leftColOffset) * (cardW + colGap)));
       });
     }
 
@@ -993,7 +1100,7 @@ export function TrafficFlowPage({
         : topPad;
     };
 
-    const activeEgressCount = interCols.filter((c) => c !== 'mid').length;
+    const activeEgressCount = interCols.filter((c) => c !== 'mid' && c !== 'landing').length;
     const interColumnsMeta: {
       key: InterFlowColumnKey;
       x: number;
@@ -1003,16 +1110,23 @@ export function TrafficFlowPage({
     let intermediateBottomY = topPad;
 
     for (const ck of interCols) {
-      const items = ck === 'mid' ? midRaw : (egressRawByKind.get(ck) ?? []);
+      const items =
+        ck === 'mid'
+          ? midRaw
+          : ck === 'landing'
+            ? landingRaw
+            : (egressRawByKind.get(ck) ?? []);
       const xCoord = interColX.get(ck) ?? xLeft;
       const bottomY = placeColumn(items, ck, xCoord);
       intermediateBottomY = Math.max(intermediateBottomY, bottomY);
       const label =
         ck === 'mid'
           ? 'IX 出口节点'
-          : activeEgressCount === 1 && ck === 'egress1'
-            ? '出口节点'
-            : `出口 ${egressStageIndex(ck) + 1} 节点`;
+          : ck === 'landing'
+            ? '落地节点'
+            : activeEgressCount === 1 && ck === 'egress1'
+              ? '出口节点'
+              : `出口 ${egressStageIndex(ck) + 1} 节点`;
       interColumnsMeta.push({
         key: ck,
         x: xCoord,
@@ -1044,7 +1158,8 @@ export function TrafficFlowPage({
       leftCursorY += cardH + rowGap;
     });
 
-    // Deduplicate landing targets (isolate loopback 127.0.0.1 per final landing machine)
+    // Deduplicate external targets (isolate loopback 127.0.0.1 per final machine;
+    // online landing nodes are rendered directly as nodes in the 'landing' column).
     const targetMap = new Map<
       string,
       Omit<TargetBox, 'x' | 'y'> & { ixOrder: number; anchorY: number }
@@ -1067,12 +1182,18 @@ export function TrafficFlowPage({
         const sourceNode = placedNodes.get(leafEp.node_id);
         const sourceName = sourceNode?.node.name ?? `#${leafEp.node_id}`;
         for (const target of rule.targets.filter((t) => t.enabled)) {
+          if (resolveLandingEdgeTargetId(target, leafEp.node_id) !== undefined) {
+            continue;
+          }
           const loopback = isLoopbackHost(target.host);
           const key = loopback
             ? `local:${leafEp.node_id}:${target.host}:${target.port}`
             : `ext:${target.host}:${target.port}`;
           const existing = targetMap.get(key);
           const anchorY = sourceNode ? sourceNode.y + cardH / 2 - targetH / 2 : topPad;
+          const offlineLanding = target.landing_node_id
+            ? nodeMap.get(target.landing_node_id)
+            : undefined;
 
           if (existing) {
             if (!existing.ruleIds.includes(rule.id)) {
@@ -1086,7 +1207,11 @@ export function TrafficFlowPage({
               key,
               host: target.host,
               port: target.port,
-              subLabel: loopback ? `${truncateText(sourceName, 14)} · 本机服务` : lbLabel(rule.load_balance_strategy),
+              subLabel: loopback
+                ? `${truncateText(sourceName, 14)} · 本机服务`
+                : offlineLanding
+                  ? `${truncateText(offlineLanding.name, 14)} · 离线`
+                  : lbLabel(rule.load_balance_strategy),
               ruleIds: [rule.id],
               lbText: lbLabel(rule.load_balance_strategy),
               totalBps: ruleTotalBps,
@@ -1155,9 +1280,6 @@ export function TrafficFlowPage({
       clearYBelow?: number;
     }
 
-    const activeColRank = new Map<FlowColumnKey, number>([['left', 0]]);
-    interCols.forEach((ck, idx) => activeColRank.set(ck, idx + 1));
-
     const rawEdges: RawEdge[] = [];
     for (const rule of filteredRules) {
       const rate = ruleRateMap.get(rule.id) ?? {
@@ -1225,6 +1347,49 @@ export function TrafficFlowPage({
         const leafHasLaterCols =
           (activeColRank.get(leafPlaced.column) ?? 0) < interCols.length;
         for (const t of rule.targets.filter((item) => item.enabled)) {
+          const matchedLandingId = resolveLandingEdgeTargetId(t, leafEp.node_id);
+          if (matchedLandingId !== undefined) {
+            const landingPlaced = placedNodes.get(matchedLandingId);
+            if (landingPlaced) {
+              const skipsColumn =
+                (activeColRank.get(landingPlaced.column) ?? 0) -
+                  (activeColRank.get(leafPlaced.column) ?? 0) >
+                1;
+              rawEdges.push({
+                key: `leaf-${rule.id}-${leafEp.node_id}-node:${matchedLandingId}-${t.port}`,
+                pairKey: `n:${leafEp.node_id}->n:${matchedLandingId}`,
+                rule,
+                fromNodeId: leafEp.node_id,
+                toNodeId: matchedLandingId,
+                x1: leafPlaced.x + cardW,
+                y1: leafPlaced.y + cardH / 2,
+                x2: landingPlaced.x,
+                y2: landingPlaced.y + cardH / 2,
+                portLabel:
+                  activeByStage.length === 1
+                    ? `:${leafEp.port} → :${t.port}`
+                    : `:${t.port}`,
+                rate,
+                latency: resolveHopLatency({
+                  hopLatencies,
+                  hopIndex,
+                  rules,
+                  rule,
+                  fromNodeId: leafEp.node_id,
+                  target: `${t.host}:${t.port}`,
+                }),
+                tone: 'ok',
+                clearYBelow:
+                  skipsColumn &&
+                  hasIntermediate &&
+                  Math.min(leafPlaced.y, landingPlaced.y) < intermediateBottomY + 10
+                    ? intermediateBottomY + 26
+                    : undefined,
+              });
+            }
+            continue;
+          }
+
           const loopback = isLoopbackHost(t.host);
           const targetKey = loopback
             ? `local:${leafEp.node_id}:${t.host}:${t.port}`
@@ -1314,6 +1479,8 @@ export function TrafficFlowPage({
     return {
       width: svgWidth,
       height: Math.max(240, Math.ceil(maxBottom)),
+      hasLeftColumn,
+      showTargetColumn,
       interColumns: interColumnsMeta,
       cardW,
       cardH,
@@ -1328,6 +1495,7 @@ export function TrafficFlowPage({
   }, [
     filter,
     onlineNodes,
+    nodeMap,
     filteredRules,
     rules,
     hopLatencies,
@@ -1640,15 +1808,17 @@ export function TrafficFlowPage({
               aria-label="在线节点实时流量拓扑图"
             >
               {/* Column Headers */}
-              <text
-                x={graph.xLeft}
-                y={26}
-                fill="var(--text-muted)"
-                fontSize={11.5}
-                fontWeight={600}
-              >
-                入口 / 通用 / 海外直连 ({graph.nodes.filter((n) => n.column === 'left').length})
-              </text>
+              {graph.hasLeftColumn && (
+                <text
+                  x={graph.xLeft}
+                  y={26}
+                  fill="var(--text-muted)"
+                  fontSize={11.5}
+                  fontWeight={600}
+                >
+                  入口 / 通用 / 海外直连 ({graph.nodes.filter((n) => n.column === 'left').length})
+                </text>
+              )}
               {graph.interColumns.map((col) => (
                 <text
                   key={col.key}
@@ -1661,15 +1831,17 @@ export function TrafficFlowPage({
                   {col.label} ({col.count})
                 </text>
               ))}
-              <text
-                x={graph.xRight}
-                y={26}
-                fill="var(--text-muted)"
-                fontSize={11.5}
-                fontWeight={600}
-              >
-                最终落地目标 ({graph.targets.length})
-              </text>
+              {graph.showTargetColumn && (
+                <text
+                  x={graph.xRight}
+                  y={26}
+                  fill="var(--text-muted)"
+                  fontSize={11.5}
+                  fontWeight={600}
+                >
+                  最终落地目标 ({graph.targets.length})
+                </text>
+              )}
 
               {/* Edges & Flow Animations */}
               {graph.segments.map((seg) => {
@@ -1828,7 +2000,8 @@ export function TrafficFlowPage({
                 const active = placed.uploadBps > 0 || placed.downloadBps > 0;
                 const isHovered = hoveredNodeId === n.id;
                 const isIxCol = placed.column === 'mid';
-                const isEgressCol = isEgressStageKind(placed.column);
+                const isEgressCol =
+                  isEgressStageKind(placed.column) || placed.column === 'landing';
                 const accentColor =
                   isIxCol || isEgressCol ? 'var(--ok)' : 'var(--accent)';
                 const ipLabel =
@@ -2099,7 +2272,7 @@ export function TrafficFlowPage({
                 ↑ {formatRate(hoveredNodeRate?.upload_bps ?? 0)}
               </span>
               {hoveredNode.traffic_quota &&
-                hoveredNode.traffic_quota.cycle !== 'unlimited' && (
+                (hoveredNode.traffic_quota.cycle !== 'unlimited' ? (
                   <span
                     className="font-mono tabular"
                     style={{
@@ -2113,7 +2286,11 @@ export function TrafficFlowPage({
                       : '—'}
                     )
                   </span>
-                )}
+                ) : hoveredNode.traffic_quota.used_bytes > 0 ? (
+                  <span className="font-mono tabular text-[var(--text-secondary)]">
+                    累计 {formatBytes(hoveredNode.traffic_quota.used_bytes)}
+                  </span>
+                ) : null)}
             </div>
           ) : (
             <span className="text-[var(--text-muted)]">

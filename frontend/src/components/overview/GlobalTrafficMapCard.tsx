@@ -21,6 +21,7 @@ import type {
   RuleLiveRate,
 } from '../../api/types';
 import {
+  formatBytes,
   formatRate,
   roleBadgeTone,
   roleLabel,
@@ -44,12 +45,13 @@ import {
 } from '../../utils/latency';
 import {
   getEnabledStageNodes,
-  getRuleNodeIds,
+  getRuleReferencedNodeIds,
   getRuleStages,
   isEgressStageKind,
 } from '../../utils/ruleHops';
 import {
   buildTrafficMapGraph,
+  buildUniqueNodeIpIndex,
   resolveSelectedNodeRuleBps,
   type AggregatedArc,
   type MapEndpoint,
@@ -606,6 +608,7 @@ export function GlobalTrafficMapCard({
   );
 
   // Selected node detail summary for left inspector
+  const ipToNodeId = useMemo(() => buildUniqueNodeIpIndex(nodes), [nodes]);
   const selectedNode = useMemo(
     () => (selectedNodeId !== null ? nodes.find((n) => n.id === selectedNodeId) ?? null : null),
     [nodes, selectedNodeId],
@@ -615,8 +618,19 @@ export function GlobalTrafficMapCard({
   const selectedNodeRules = useMemo(() => {
     if (!selectedNode) return [];
     const nodeById = new Map(nodes.map((n) => [n.id, n]));
+    const targetMatchesSelected = (t: ForwardRule['targets'][number]) => {
+      if (!t.enabled) return false;
+      if (t.landing_node_id === selectedNode.id) return true;
+      if (t.landing_node_id !== undefined && t.landing_node_id !== null) return false;
+      const clean = t.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+      return ipToNodeId.get(clean) === selectedNode.id;
+    };
     return rules
-      .filter((r) => getRuleNodeIds(r).includes(selectedNode.id))
+      .filter(
+        (r) =>
+          getRuleReferencedNodeIds(r).includes(selectedNode.id) ||
+          r.targets.some(targetMatchesSelected),
+      )
       .map((r) => {
         const rate = ruleRateMap.get(r.id);
         const stages = getRuleStages(r);
@@ -631,36 +645,68 @@ export function GlobalTrafficMapCard({
           ruleRate: rate,
           nodeRuleRateMap,
           hasNodeRuleTelemetry,
+          ipToNodeId,
         });
-        const nextStage = stageIdx >= 0 ? stages[stageIdx + 1] : undefined;
-        const nextEps = nextStage ? getEnabledStageNodes(nextStage) : [];
-        const nextNodeId = nextEps[0]?.node_id;
-
-        let peerLabel = '节点落地';
-        if (nextNodeId) {
-          const nextName = nodeById.get(nextNodeId)?.name ?? `#${nextNodeId}`;
-          peerLabel =
-            nextEps.length > 1
-              ? `→ ${nextName} (+${nextEps.length - 1})`
-              : `→ ${nextName}`;
-        } else if (curStage?.kind === 'entry') {
-          peerLabel = '直连目标';
-        } else if (curStage?.kind === 'exit') {
-          peerLabel = 'IX 落地';
-        } else if (curStage && isEgressStageKind(curStage.kind)) {
-          peerLabel = '出口落地';
-        }
         const firstTarget = r.targets.find((t) => t.enabled);
         const targetStr = firstTarget ? `${firstTarget.host}:${firstTarget.port}` : undefined;
-        const lat = resolveHopLatency({
-          hopLatencies,
-          hopIndex,
-          rules,
-          rule: r,
-          fromNodeId: selectedNode.id,
-          toNodeId: nextNodeId,
-          target: nextNodeId ? undefined : targetStr,
-        });
+
+        let peerLabel = '节点落地';
+        let lat;
+        if (stageIdx < 0) {
+          const lastStage = stages[stages.length - 1];
+          const lastEps = lastStage ? getEnabledStageNodes(lastStage) : [];
+          const lastPrimaryEp = lastEps[0];
+          const matchedTarget = r.targets.find(targetMatchesSelected) ?? firstTarget;
+          if (lastPrimaryEp) {
+            const prevName =
+              nodeById.get(lastPrimaryEp.node_id)?.name ?? `#${lastPrimaryEp.node_id}`;
+            peerLabel =
+              lastEps.length > 1
+                ? `← ${prevName} (+${lastEps.length - 1}) (落地)`
+                : `← ${prevName} (落地)`;
+          } else {
+            peerLabel = '落地目标';
+          }
+          const landingTargetStr = matchedTarget
+            ? `${matchedTarget.host}:${matchedTarget.port}`
+            : targetStr;
+          lat = resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule: r,
+            fromNodeId: lastPrimaryEp ? lastPrimaryEp.node_id : selectedNode.id,
+            toNodeId: undefined,
+            target: landingTargetStr,
+          });
+        } else {
+          const nextStage = stages[stageIdx + 1];
+          const nextEps = nextStage ? getEnabledStageNodes(nextStage) : [];
+          const nextNodeId = nextEps[0]?.node_id;
+
+          if (nextNodeId) {
+            const nextName = nodeById.get(nextNodeId)?.name ?? `#${nextNodeId}`;
+            peerLabel =
+              nextEps.length > 1
+                ? `→ ${nextName} (+${nextEps.length - 1})`
+                : `→ ${nextName}`;
+          } else if (curStage?.kind === 'entry') {
+            peerLabel = '直连目标';
+          } else if (curStage?.kind === 'exit') {
+            peerLabel = 'IX 落地';
+          } else if (curStage && isEgressStageKind(curStage.kind)) {
+            peerLabel = '出口落地';
+          }
+          lat = resolveHopLatency({
+            hopLatencies,
+            hopIndex,
+            rules,
+            rule: r,
+            fromNodeId: selectedNode.id,
+            toNodeId: nextNodeId,
+            target: nextNodeId ? undefined : targetStr,
+          });
+        }
         return { rule: r, totalBps, peerLabel, lat };
       })
       .sort((a, b) => b.totalBps - a.totalBps || Number(b.rule.enabled) - Number(a.rule.enabled));
@@ -673,6 +719,7 @@ export function GlobalTrafficMapCard({
     hasNodeRuleTelemetry,
     hopLatencies,
     hopIndex,
+    ipToNodeId,
   ]);
 
   // Optimal cut meridian and focus point subset
@@ -1086,23 +1133,31 @@ export function GlobalTrafficMapCard({
                   const up = r?.upload_bps ?? 0;
                   const down = r?.download_bps ?? 0;
                   return (
-                    <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular">
-                      <div className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)]/50 px-2 py-1">
-                        <div className="text-[10px] text-[var(--text-muted)]">实时速率</div>
-                        <div className="mt-0.5 text-[var(--text-primary)]">
-                          ↑{formatRate(up)} · ↓{formatRate(down)}
+                    <>
+                      <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular">
+                        <div className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)]/50 px-2 py-1">
+                          <div className="text-[10px] text-[var(--text-muted)]">实时速率</div>
+                          <div className="mt-0.5 text-[var(--text-primary)]">
+                            ↑{formatRate(up)} · ↓{formatRate(down)}
+                          </div>
+                        </div>
+                        <div className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)]/50 px-2 py-1">
+                          <div className="text-[10px] text-[var(--text-muted)]">连接 / 负载</div>
+                          <div className="mt-0.5 text-[var(--text-primary)]">
+                            {selectedNode.active_connections} 连接 ·{' '}
+                            {selectedNode.online && selectedNode.cpu_usage !== null
+                              ? `${selectedNode.cpu_usage.toFixed(0)}%/${selectedNode.mem_usage?.toFixed(0) ?? '—'}%`
+                              : '离线'}
+                          </div>
                         </div>
                       </div>
-                      <div className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)]/50 px-2 py-1">
-                        <div className="text-[10px] text-[var(--text-muted)]">连接 / 负载</div>
-                        <div className="mt-0.5 text-[var(--text-primary)]">
-                          {selectedNode.active_connections} 连接 ·{' '}
-                          {selectedNode.online && selectedNode.cpu_usage !== null
-                            ? `${selectedNode.cpu_usage.toFixed(0)}%/${selectedNode.mem_usage?.toFixed(0) ?? '—'}%`
-                            : '离线'}
+                      {(selectedNode.traffic_quota?.used_bytes ?? 0) > 0 && (
+                        <div className="flex items-center justify-between font-mono text-[10.5px] tabular text-[var(--text-secondary)]">
+                          <span>本周期累计</span>
+                          <span>{formatBytes(selectedNode.traffic_quota.used_bytes)}</span>
                         </div>
-                      </div>
-                    </div>
+                      )}
+                    </>
                   );
                 })()}
 
@@ -2237,14 +2292,21 @@ function MapCanvasViewport({
                   {formatRate(hover.endpoint.uploadBps)}
                 </div>
                 {hover.endpoint.node ? (
-                  <div className="font-mono text-[10.5px] tabular text-[var(--text-secondary)]">
-                    连接 {hover.endpoint.node.active_connections}
-                    {hover.endpoint.node.online &&
-                    hover.endpoint.node.cpu_usage !== null &&
-                    hover.endpoint.node.mem_usage !== null
-                      ? ` · CPU ${hover.endpoint.node.cpu_usage.toFixed(0)}% / MEM ${hover.endpoint.node.mem_usage.toFixed(0)}%`
-                      : ''}
-                  </div>
+                  <>
+                    <div className="font-mono text-[10.5px] tabular text-[var(--text-secondary)]">
+                      连接 {hover.endpoint.node.active_connections}
+                      {hover.endpoint.node.online &&
+                      hover.endpoint.node.cpu_usage !== null &&
+                      hover.endpoint.node.mem_usage !== null
+                        ? ` · CPU ${hover.endpoint.node.cpu_usage.toFixed(0)}% / MEM ${hover.endpoint.node.mem_usage.toFixed(0)}%`
+                        : ''}
+                    </div>
+                    {(hover.endpoint.node.traffic_quota?.used_bytes ?? 0) > 0 && (
+                      <div className="font-mono text-[10.5px] tabular text-[var(--text-muted)]">
+                        累计 {formatBytes(hover.endpoint.node.traffic_quota.used_bytes)}
+                      </div>
+                    )}
+                  </>
                 ) : hover.endpoint.targetHosts && hover.endpoint.targetHosts.length > 0 ? (
                   <div className="truncate font-mono text-[10.5px] text-[var(--text-secondary)]">
                     {hover.endpoint.targetHosts.slice(0, 2).join(', ')}

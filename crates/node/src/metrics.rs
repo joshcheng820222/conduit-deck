@@ -171,6 +171,53 @@ pub fn collect_occupied_ports() -> (Vec<u16>, Vec<u16>) {
     }
 }
 
+pub fn count_proc_net_tcp_established_on_ports(content: &str, local_ports: &HashSet<u16>) -> u32 {
+    if local_ports.is_empty() {
+        return 0;
+    }
+    let mut count = 0u32;
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 || cols[0] == "sl" {
+            continue;
+        }
+        if cols[3] != "01" {
+            continue;
+        }
+        if let Some((_, port_hex)) = cols[1].rsplit_once(':') {
+            if let Ok(port) = u16::from_str_radix(port_hex, 16) {
+                if local_ports.contains(&port) {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+    count
+}
+
+pub fn collect_established_tcp_on_ports(local_ports: &HashSet<u16>) -> u32 {
+    if local_ports.is_empty() {
+        return 0;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut total = 0u32;
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                total = total.saturating_add(count_proc_net_tcp_established_on_ports(
+                    &content,
+                    local_ports,
+                ));
+            }
+        }
+        total
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
 pub struct MetricsCollector {
     sys: System,
     started: Instant,
@@ -209,23 +256,37 @@ fn is_ignored_quota_interface(iface: &str) -> bool {
 pub fn parse_proc_net_dev_bytes(content: &str) -> (u64, u64) {
     let mut rx_total = 0u64;
     let mut tx_total = 0u64;
+    let mut primary_count = 0usize;
+    let mut fallback_rx = 0u64;
+    let mut fallback_tx = 0u64;
     for line in content.lines() {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
-        if is_ignored_quota_interface(iface) {
-            continue;
-        }
         let cols: Vec<&str> = rest.split_whitespace().collect();
         if cols.len() < 9 {
             continue;
         }
         let rx = cols[0].parse::<u64>().unwrap_or(0);
         let tx = cols[8].parse::<u64>().unwrap_or(0);
+        let lower = iface.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower == "lo" || lower.starts_with("lo:") {
+            continue;
+        }
+        fallback_rx = fallback_rx.saturating_add(rx);
+        fallback_tx = fallback_tx.saturating_add(tx);
+        if is_ignored_quota_interface(iface) {
+            continue;
+        }
+        primary_count += 1;
         rx_total = rx_total.saturating_add(rx);
         tx_total = tx_total.saturating_add(tx);
     }
-    (rx_total, tx_total)
+    if primary_count > 0 {
+        (rx_total, tx_total)
+    } else {
+        (fallback_rx, fallback_tx)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -342,5 +403,32 @@ tailscale0: 333333  100    0    0    0     0          0         0  222222     10
         // Counter wrap / NIC reset (cur < last) -> 0 delta via saturating_sub, re-anchors cleanly
         assert_eq!(c.sample_from_totals(300, 400), (0, 0));
         assert_eq!(c.sample_from_totals(800, 1_400), (500, 1_000));
+    }
+
+    #[test]
+    fn parse_proc_net_dev_bytes_falls_back_to_non_loopback_if_only_virtual_nics_exist() {
+        let container_only = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 99999999   1000    0    0    0     0          0         0 99999999   1000    0    0    0       0       0          0
+ veth0: 1234567     500    0    0    0     0          0         0  7654321     800    0    0    0       0       0          0
+";
+        assert_eq!(parse_proc_net_dev_bytes(container_only), (1_234_567, 7_654_321));
+    }
+
+    #[test]
+    fn count_proc_net_tcp_established_on_ports_counts_only_established_inbound_ports() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:20C4 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 10001 1
+   1: 01010101:20C4 02020202:C001 01 00000000:00000000 00:00000000 00000000     0        0 10002 1
+   2: 01010101:20C4 02020202:C002 01 00000000:00000000 00:00000000 00000000     0        0 10003 1
+   3: 01010101:20C4 02020202:C003 06 00000000:00000000 00:00000000 00000000     0        0 10004 1
+   4: 01010101:B123 03030303:01BB 01 00000000:00000000 00:00000000 00000000     0        0 10005 1
+   5: 01010101:1F90 04040404:D001 01 00000000:00000000 00:00000000 00000000     0        0 10006 1
+";
+        let ports: HashSet<u16> = [8388, 8080].into_iter().collect();
+        assert_eq!(count_proc_net_tcp_established_on_ports(sample, &ports), 3);
+        assert_eq!(count_proc_net_tcp_established_on_ports(sample, &HashSet::new()), 0);
     }
 }

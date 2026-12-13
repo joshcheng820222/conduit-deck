@@ -960,3 +960,117 @@ test('country defaults apply CN only to entry and landingShare rewrites endpoint
   assert.equal(country.formatCountryBadge('TW'), '🇼🇸 台湾');
   assert.equal(country.normalizeCountryCode('🇹🇼'), 'TW');
 });
+
+test('resolveSelectedNodeRuleBps and buildTrafficMapGraph handle landing node live rates and fallback', () => {
+  const entry = makeNode({
+    id: 1,
+    name: 'SZ-Entry',
+    role: 'entry',
+    country: 'CN',
+    region: 'CN-GD',
+    public_ip: '203.0.113.10',
+  });
+  const landingById = makeNode({
+    id: 2,
+    name: 'SoftBank-Landing',
+    role: 'landing',
+    country: 'JP',
+    region: 'JP',
+    public_ip: '198.51.100.20',
+  });
+  const landingByIp = makeNode({
+    id: 3,
+    name: 'IIJ-Landing',
+    role: 'landing',
+    country: 'JP',
+    region: 'JP',
+    public_ip: '198.51.100.30',
+  });
+  const nodeById = new Map([entry, landingById, landingByIp].map((n) => [n.id, n]));
+  const ipToNodeId = trafficMap.buildUniqueNodeIpIndex([entry, landingById, landingByIp]);
+
+  const ruleById = makeRule({
+    id: 101,
+    name: 'JP-SB',
+    entry_node_id: 1,
+    targets: [
+      {
+        host: 'jp-sb.example.net',
+        port: 8388,
+        enabled: true,
+        landing_node_id: 2,
+        landing_protocol: 'ss',
+      },
+    ],
+  });
+  const ruleByIp = makeRule({
+    id: 102,
+    name: 'JP-IIJ',
+    entry_node_id: 1,
+    targets: [
+      {
+        host: '198.51.100.30',
+        port: 18443,
+        enabled: true,
+        landing_node_id: null,
+        landing_protocol: null,
+      },
+    ],
+  });
+
+  const inputsWithNodeRates = buildGraphInputs({
+    nodes: [entry, landingById, landingByIp],
+    rules: [ruleById, ruleByIp],
+    nodeRates: [
+      { node_id: 1, upload_bps: 4000, download_bps: 12000 },
+      { node_id: 2, upload_bps: 9999, download_bps: 8888 },
+    ],
+    ruleRates: [
+      { rule_id: 101, upload_bps: 1500, download_bps: 3500 },
+      { rule_id: 102, upload_bps: 2500, download_bps: 8500 },
+    ],
+    nodeRuleRates: [
+      { node_id: 1, rule_id: 101, upload_bps: 1500, download_bps: 3500 },
+      { node_id: 1, rule_id: 102, upload_bps: 2500, download_bps: 8500 },
+    ],
+    hasNodeRuleTelemetry: true,
+  });
+
+  assert.equal(
+    trafficMap.resolveSelectedNodeRuleBps({
+      rule: ruleById,
+      nodeId: 2,
+      nodeById,
+      ruleRate: inputsWithNodeRates.ruleRateMap.get(101),
+      nodeRuleRateMap: inputsWithNodeRates.nodeRuleRateMap,
+      hasNodeRuleTelemetry: true,
+      ipToNodeId,
+    }),
+    5000,
+  );
+  assert.equal(
+    trafficMap.resolveSelectedNodeRuleBps({
+      rule: ruleByIp,
+      nodeId: 3,
+      nodeById,
+      ruleRate: inputsWithNodeRates.ruleRateMap.get(102),
+      nodeRuleRateMap: inputsWithNodeRates.nodeRuleRateMap,
+      hasNodeRuleTelemetry: true,
+      ipToNodeId,
+    }),
+    11000,
+  );
+
+  const graph = trafficMap.buildTrafficMapGraph(inputsWithNodeRates);
+  const ep2 = graph.endpoints.find((ep) => ep.key === 'node:2');
+  const ep3 = graph.endpoints.find((ep) => ep.key === 'node:3');
+  assert.ok(ep2 && ep3);
+  // Real NIC node_rates on node 2 are preserved verbatim (not overwritten by incoming arc)
+  assert.equal(ep2.uploadBps, 9999);
+  assert.equal(ep2.downloadBps, 8888);
+  assert.equal(ep2.totalBps, 18887);
+  // Node 3 omitted node_rates -> falls back to incoming arc rate (2500 + 8500)
+  assert.equal(ep3.uploadBps, 2500);
+  assert.equal(ep3.downloadBps, 8500);
+  assert.equal(ep3.totalBps, 11000);
+});

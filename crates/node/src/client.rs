@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +18,8 @@ use tokio_tungstenite::WebSocketStream;
 use crate::config::NodeConfig;
 use crate::forwarder::manager::ForwarderManager;
 use crate::metrics::{
-    collect_interfaces, collect_occupied_ports, ConnectionTracker, MetricsCollector,
-    NicTrafficCollector, TrafficCounter,
+    collect_established_tcp_on_ports, collect_interfaces, collect_occupied_ports,
+    ConnectionTracker, MetricsCollector, NicTrafficCollector, TrafficCounter,
 };
 use crate::probe::LatencyProber;
 use crate::proxy::{connect_tcp_via_proxy, ProxyConfig};
@@ -555,12 +556,25 @@ pub async fn run_poll_and_report_loop(
             &occupied_tcp_ports,
             &occupied_udp_ports,
         );
+        let landing_tcp_ports: HashSet<u16> = landing_protocols
+            .iter()
+            .filter(|p| {
+                p.installed
+                    && p.running
+                    && p.port > 0
+                    && p.transport != conduit_deck_shared::models::Protocol::Udp
+            })
+            .map(|p| p.port)
+            .collect();
+        let active_connections = connections
+            .count()
+            .saturating_add(collect_established_tcp_on_ports(&landing_tcp_ports));
         let rule_latencies = prober.snapshot().await;
         let report = NodeStatusReport {
             node_version: env!("CARGO_PKG_VERSION").to_string(),
             cpu_usage,
             mem_usage,
-            active_connections: connections.count(),
+            active_connections,
             uptime_secs,
             interfaces: collect_interfaces(),
             listener_errors,
