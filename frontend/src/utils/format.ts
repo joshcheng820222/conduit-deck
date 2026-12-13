@@ -1,4 +1,5 @@
 import type {
+  BlockedProtocol,
   HealthLevel,
   LoadBalanceStrategy,
   NodeRole,
@@ -53,10 +54,12 @@ export function roleLabel(role: NodeRole): string {
       return '通用节点';
     case 'egress':
       return '出口';
+    case 'overseas_direct':
+      return '海外直连机';
   }
 }
 
-export function roleBadgeTone(role: NodeRole): 'neutral' | 'accent' | 'warn' | 'ok' {
+export function roleBadgeTone(role: NodeRole): 'neutral' | 'accent' | 'warn' | 'ok' | 'info' {
   switch (role) {
     case 'entry':
       return 'neutral';
@@ -66,7 +69,79 @@ export function roleBadgeTone(role: NodeRole): 'neutral' | 'accent' | 'warn' | '
       return 'warn';
     case 'egress':
       return 'ok';
+    case 'overseas_direct':
+      return 'info';
   }
+}
+
+export const ALL_BLOCKED_PROTOCOLS: BlockedProtocol[] = ['socks', 'fet', 'http', 'tls'];
+export const DEFAULT_BLOCKED_PROTOCOLS: BlockedProtocol[] = ['http', 'tls'];
+
+export const BLOCKED_PROTOCOL_OPTIONS: {
+  value: BlockedProtocol;
+  label: string;
+  shortLabel: string;
+  hint: string;
+}[] = [
+  {
+    value: 'socks',
+    label: 'socks',
+    shortLabel: 'SOCKS',
+    hint: '屏蔽 SOCKS4 / SOCKS4a / SOCKS5 入站握手',
+  },
+  {
+    value: 'fet',
+    label: 'fet 屏蔽全加密（ss/vmess）协议',
+    shortLabel: 'FET',
+    hint: '基于熵值与可打印字符启发式识别 Shadowsocks / VMess 等全加密载荷',
+  },
+  {
+    value: 'http',
+    label: 'http',
+    shortLabel: 'HTTP',
+    hint: '屏蔽 HTTP 明文请求、CONNECT 代理与 HTTP/2 明文前导',
+  },
+  {
+    value: 'tls',
+    label: 'tls',
+    shortLabel: 'TLS',
+    hint: '屏蔽 TLS / SSLv2 ClientHello 握手（防专线出站被判定建站）',
+  },
+];
+
+export function roleSupportsBlockedProtocols(role: NodeRole): boolean {
+  return role === 'exit' || role === 'egress';
+}
+
+export function normalizeBlockedProtocols(list?: BlockedProtocol[]): BlockedProtocol[] {
+  if (!list || list.length === 0) return [];
+  const set = new Set(list);
+  return ALL_BLOCKED_PROTOCOLS.filter((p) => set.has(p));
+}
+
+export function formatBlockedProtocolsBadge(list?: BlockedProtocol[]): string {
+  const ordered = normalizeBlockedProtocols(list);
+  if (ordered.length === 0) return '';
+  if (ordered.length === ALL_BLOCKED_PROTOCOLS.length) {
+    return '禁 4 协议';
+  }
+  return `禁 ${ordered
+    .map((p) => BLOCKED_PROTOCOL_OPTIONS.find((o) => o.value === p)?.shortLabel ?? p.toUpperCase())
+    .join('/')}`;
+}
+
+export function formatBlockedProtocolsTooltip(
+  list?: BlockedProtocol[],
+  needsUpgrade = false,
+): string {
+  const ordered = normalizeBlockedProtocols(list);
+  if (ordered.length === 0) return '当前未禁用任何出站协议';
+  const names = ordered
+    .map((p) => BLOCKED_PROTOCOL_OPTIONS.find((o) => o.value === p)?.label ?? p)
+    .join('、');
+  return needsUpgrade
+    ? `已配置禁用协议：${names}（当前节点版本低于 v1.4.0，请升级节点程序后生效）`
+    : `已禁用出站协议：${names}`;
 }
 
 export function protocolLabel(p: Protocol): string {

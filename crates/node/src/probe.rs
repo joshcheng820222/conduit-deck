@@ -789,6 +789,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::Smart,
                     outbound_bind_ipv4: Some("127.0.0.1".into()),
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 }],
             })
             .await;

@@ -205,6 +205,7 @@ mod tests {
             traffic_count_mode: mode,
             traffic_reset_day: reset_day,
             traffic_reset_month: reset_month,
+            blocked_protocols: Vec::new(),
             created_at: String::new(),
         }
     }

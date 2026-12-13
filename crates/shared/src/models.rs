@@ -8,6 +8,7 @@ pub enum NodeRole {
     Exit,
     Relay,
     Egress,
+    OverseasDirect,
 }
 
 impl NodeRole {
@@ -17,6 +18,7 @@ impl NodeRole {
             Self::Exit => "exit",
             Self::Relay => "relay",
             Self::Egress => "egress",
+            Self::OverseasDirect => "overseas_direct",
         }
     }
 
@@ -25,7 +27,52 @@ impl NodeRole {
             "exit" => Self::Exit,
             "relay" => Self::Relay,
             "egress" => Self::Egress,
+            "overseas_direct" => Self::OverseasDirect,
             _ => Self::Entry,
+        }
+    }
+
+    pub fn supports_blocked_protocols(self) -> bool {
+        matches!(self, Self::Exit | Self::Egress)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedProtocol {
+    Socks,
+    Fet,
+    Http,
+    Tls,
+}
+
+impl BlockedProtocol {
+    pub const ALL: [Self; 4] = [Self::Socks, Self::Fet, Self::Http, Self::Tls];
+    pub const DEFAULT_BLOCKED: [Self; 2] = [Self::Http, Self::Tls];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Socks => "socks",
+            Self::Fet => "fet",
+            Self::Http => "http",
+            Self::Tls => "tls",
+        }
+    }
+
+    pub fn default_blocked() -> Vec<Self> {
+        Self::DEFAULT_BLOCKED.to_vec()
+    }
+
+    pub fn normalize_for_role(role: NodeRole, raw: Option<&[Self]>) -> Vec<Self> {
+        if !role.supports_blocked_protocols() {
+            return Vec::new();
+        }
+        match raw {
+            None => Self::default_blocked(),
+            Some(items) => Self::ALL
+                .into_iter()
+                .filter(|p| items.contains(p))
+                .collect(),
         }
     }
 }
@@ -158,6 +205,8 @@ pub struct Node {
     pub traffic_reset_day: u8,
     #[serde(default = "default_reset_month")]
     pub traffic_reset_month: u8,
+    #[serde(default)]
+    pub blocked_protocols: Vec<BlockedProtocol>,
     pub created_at: String,
 }
 
@@ -165,6 +214,116 @@ pub struct Node {
 pub struct NodeInterfaceInfo {
     pub name: String,
     pub ipv4: String,
+}
+
+/// Returns true for loopback, container/Docker/CNI/LXC bridges and veths,
+/// hypervisor virtual NAT/TAP devices, and pseudo/tunnel interfaces that
+/// should be excluded from node address display and host NIC quota billing.
+///
+/// Matches `"br-"` (Docker custom bridges like `br-35c1af5f8d90`) while
+/// intentionally keeping host bridges such as `br0` and `vmbr0`.
+pub fn is_virtual_or_ignored_interface_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "lo" || lower.starts_with("lo:") {
+        return true;
+    }
+    const IGNORED_PREFIXES: &[&str] = &[
+        // Container / Docker / Podman / K8s / CNI / LXC bridges & veths
+        // Note: "br-" matches Docker custom bridges (br-35c1af5f8d90) while
+        // preserving real host bridges like br0 / vmbr0.
+        "docker",
+        "br-",
+        "veth",
+        "podman",
+        "nerdctl",
+        "cni",
+        "flannel",
+        "cali",
+        "cilium",
+        "kube",
+        "weave",
+        "lxc",
+        "lxdbr",
+        "incusbr",
+        "nodelocaldns",
+        // Hypervisor / VM virtual NAT bridges & TAPs
+        "virbr",
+        "vboxnet",
+        "vmnet",
+        "vnet",
+        "tap",
+        // Kernel pseudo / dummy / overlay / tunnel devices
+        "dummy",
+        "ifb",
+        "teql",
+        "tun",
+        "utun",
+        "wg",
+        "tailscale",
+        "zt",
+        "sit",
+        "gre",
+        "ip6tnl",
+        "ip6gre",
+        "ip_vti",
+        "erspan",
+        "vxlan",
+        "geneve",
+        "ipip",
+    ];
+    IGNORED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Returns true for non-routable / local / benchmark (Fake-IP) IPv4 addresses
+/// that have no meaning as forwarding bind or inspection addresses.
+///
+/// Preserves RFC1918 (`10/8`, `172.16/12`, `192.168/16`) and CGNAT (`100.64/10`)
+/// because cloud VPC and IX nodes legitimately bind those on physical NICs.
+pub fn is_ignored_interface_ipv4(ipv4: &str) -> bool {
+    let Ok(ip) = ipv4.trim().parse::<std::net::Ipv4Addr>() else {
+        return true;
+    };
+    let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
+    let is_reserved_class_e = octets[0] >= 240;
+    let is_benchmark_or_fake_ip = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    is_this_network
+        || is_reserved_class_e
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || is_benchmark_or_fake_ip
+}
+
+impl NodeInterfaceInfo {
+    /// Returns true if both the interface name and IPv4 address are meaningful to display.
+    pub fn is_displayable(&self) -> bool {
+        !is_virtual_or_ignored_interface_name(&self.name) && !is_ignored_interface_ipv4(&self.ipv4)
+    }
+}
+
+/// Trims, filters out meaningless virtual/non-routable interfaces, deduplicates,
+/// and sorts deterministically by `(name, ipv4)`.
+pub fn filter_displayable_interfaces(
+    interfaces: impl IntoIterator<Item = NodeInterfaceInfo>,
+) -> Vec<NodeInterfaceInfo> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for iface in interfaces {
+        let cleaned = NodeInterfaceInfo {
+            name: iface.name.trim().to_string(),
+            ipv4: iface.ipv4.trim().to_string(),
+        };
+        if !cleaned.is_displayable() {
+            continue;
+        }
+        let key = (cleaned.name.clone(), cleaned.ipv4.clone());
+        if seen.insert(key) {
+            out.push(cleaned);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then(a.ipv4.cmp(&b.ipv4)));
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -767,5 +926,175 @@ mod tests {
         assert_eq!(serialized, "\"smart\"");
         let parsed: LoadBalanceStrategy = serde_json::from_str(&serialized).unwrap();
         assert_eq!(parsed, LoadBalanceStrategy::Smart);
+    }
+
+    #[test]
+    fn overseas_direct_role_and_blocked_protocol_normalization() {
+        assert_eq!(NodeRole::OverseasDirect.as_str(), "overseas_direct");
+        assert_eq!(
+            NodeRole::from_db_str("overseas_direct"),
+            NodeRole::OverseasDirect
+        );
+        let role_json = serde_json::to_string(&NodeRole::OverseasDirect).unwrap();
+        assert_eq!(role_json, "\"overseas_direct\"");
+        assert_eq!(
+            serde_json::from_str::<NodeRole>(&role_json).unwrap(),
+            NodeRole::OverseasDirect
+        );
+
+        assert!(!NodeRole::Entry.supports_blocked_protocols());
+        assert!(!NodeRole::Relay.supports_blocked_protocols());
+        assert!(!NodeRole::OverseasDirect.supports_blocked_protocols());
+        assert!(NodeRole::Exit.supports_blocked_protocols());
+        assert!(NodeRole::Egress.supports_blocked_protocols());
+
+        assert_eq!(
+            BlockedProtocol::normalize_for_role(NodeRole::Exit, None),
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
+        assert_eq!(
+            BlockedProtocol::normalize_for_role(NodeRole::Egress, None),
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
+        assert_eq!(
+            BlockedProtocol::normalize_for_role(NodeRole::Exit, Some(&BlockedProtocol::ALL)),
+            BlockedProtocol::ALL.to_vec()
+        );
+        assert!(BlockedProtocol::normalize_for_role(
+            NodeRole::OverseasDirect,
+            Some(&BlockedProtocol::ALL)
+        )
+        .is_empty());
+        assert!(BlockedProtocol::normalize_for_role(NodeRole::Exit, Some(&[])).is_empty());
+
+        let deduped = BlockedProtocol::normalize_for_role(
+            NodeRole::Egress,
+            Some(&[
+                BlockedProtocol::Tls,
+                BlockedProtocol::Http,
+                BlockedProtocol::Tls,
+            ]),
+        );
+        assert_eq!(deduped, vec![BlockedProtocol::Http, BlockedProtocol::Tls]);
+
+        let encoded = serde_json::to_string(&BlockedProtocol::ALL).unwrap();
+        assert_eq!(encoded, r#"["socks","fet","http","tls"]"#);
+        let decoded: Vec<BlockedProtocol> = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, BlockedProtocol::ALL.to_vec());
+    }
+
+    #[test]
+    fn filter_displayable_interfaces_strips_docker_virtual_and_non_routable_ips() {
+        let nic = |name: &str, ipv4: &str| NodeInterfaceInfo {
+            name: name.to_string(),
+            ipv4: ipv4.to_string(),
+        };
+
+        // Turin-like host: strip docker0 and br-*, keep eth0
+        let turin = filter_displayable_interfaces(vec![
+            nic("br-35c1af5f8d90", "172.19.0.1"),
+            nic("docker0", "172.17.0.1"),
+            nic("eth0", "216.236.61.26"),
+        ]);
+        assert_eq!(turin, vec![nic("eth0", "216.236.61.26")]);
+
+        // [V5] CNIX HK-like host: preserve real host bridge br0 while stripping br-*, docker0, virbr0
+        let v5_cnix = filter_displayable_interfaces(vec![
+            nic("br-1d6cb359c316", "172.24.0.1"),
+            nic("docker0", "172.17.0.1"),
+            nic("virbr0", "192.168.122.1"),
+            nic("br0", "138.252.162.111"),
+            nic("br0", "193.227.109.112"),
+        ]);
+        assert_eq!(
+            v5_cnix,
+            vec![
+                nic("br0", "138.252.162.111"),
+                nic("br0", "193.227.109.112"),
+            ]
+        );
+
+        // Preserve legitimate VPC/IX RFC1918 and host NICs
+        let valid_vpc = vec![
+            nic("bond0", "203.0.113.5"),
+            nic("ens5", "10.0.16.10"),
+            nic("eth0", "172.30.5.227"),
+            nic("eth2", "192.168.80.143"),
+            nic("venet0", "198.51.100.20"),
+            nic("vmbr0", "198.51.100.10"),
+        ];
+        assert_eq!(filter_displayable_interfaces(valid_vpc.clone()), valid_vpc);
+
+        // Filter all ignored virtual/container/hypervisor/tunnel interface prefixes
+        let ignored_ifaces = [
+            "lo",
+            "lo:0",
+            "docker_gwbridge",
+            "veth12a",
+            "podman0",
+            "cni0",
+            "flannel.1",
+            "cali123",
+            "cilium_host",
+            "kube-ipvs0",
+            "lxcbr0",
+            "lxdbr0",
+            "incusbr0",
+            "vboxnet0",
+            "vmnet8",
+            "vnet0",
+            "tap0",
+            "dummy0",
+            "tun0",
+            "utun0",
+            "wg0",
+            "tailscale0",
+            "zt1234",
+            "sit0",
+            "gre0",
+            "ip6tnl0",
+            "ip_vti0",
+            "vxlan0",
+            "geneve0",
+            "ipip0",
+        ]
+        .into_iter()
+        .map(|name| nic(name, "10.99.0.1"))
+        .collect::<Vec<_>>();
+        assert!(filter_displayable_interfaces(ignored_ifaces).is_empty());
+
+        // Filter non-routable / Fake-IP / malformed IPv4s even on eth0
+        let bad_ips = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "169.254.169.254",
+            "198.18.0.1",
+            "198.19.255.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "not-an-ip",
+        ]
+        .into_iter()
+        .map(|ip| nic("eth0", ip))
+        .collect::<Vec<_>>();
+        assert!(filter_displayable_interfaces(bad_ips).is_empty());
+
+        // Deduplicates and sorts deterministically
+        let dupes = filter_displayable_interfaces(vec![
+            nic(" eth1 ", " 10.0.0.2 "),
+            nic("eth0", "10.0.0.3"),
+            nic("eth0", "10.0.0.1"),
+            nic("eth1", "10.0.0.2"),
+        ]);
+        assert_eq!(
+            dupes,
+            vec![
+                nic("eth0", "10.0.0.1"),
+                nic("eth0", "10.0.0.3"),
+                nic("eth1", "10.0.0.2"),
+            ]
+        );
     }
 }

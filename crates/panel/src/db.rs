@@ -3,9 +3,10 @@ use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
-    ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
-    Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
-    TrafficCountMode, TrafficQuotaCycle,
+    filter_displayable_interfaces, BlockedProtocol, ForwardRule, IpStack, ListenerError,
+    LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole, Protocol, ProxyProtocolVersion,
+    RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, TrafficCountMode,
+    TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
     CreateNodeRequest, CreateRuleRequest, McpSettingsView, NodeRuntimeView, NodeStatusReport,
@@ -75,7 +76,7 @@ impl Default for TelegramSettingsRecord {
 const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, private_ip, region, line_tag, \
     port_range, remark, is_po_intranet, proxy_protocol, proxy_host, proxy_port, \
     proxy_username, proxy_password, disable_terminal, traffic_quota_cycle, traffic_limit_bytes, \
-    traffic_count_mode, traffic_reset_day, traffic_reset_month, created_at";
+    traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, created_at";
 
 const RULE_SELECT_COLS: &str = "id, name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
     exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
@@ -188,6 +189,7 @@ impl Db {
                 traffic_count_mode TEXT NOT NULL DEFAULT 'bidirectional',
                 traffic_reset_day INTEGER NOT NULL DEFAULT 1,
                 traffic_reset_month INTEGER NOT NULL DEFAULT 1,
+                blocked_protocols_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             "#,
@@ -344,10 +346,79 @@ impl Db {
                 "traffic_reset_month",
                 "ALTER TABLE nodes ADD COLUMN traffic_reset_month INTEGER NOT NULL DEFAULT 1",
             ),
+            (
+                "blocked_protocols_json",
+                "ALTER TABLE nodes ADD COLUMN blocked_protocols_json TEXT NOT NULL DEFAULT '[]'",
+            ),
         ] {
             if !node_col_names.contains(col) {
                 sqlx::query(ddl).execute(&self.pool).await?;
             }
+        }
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        {
+            const DEFAULT_BLOCKED_PROTOCOLS_MIGRATION: &str =
+                "20261213_default_exit_egress_blocked_protocols";
+            const RELAX_DEFAULT_BLOCKED_PROTOCOLS_MIGRATION: &str =
+                "20261213_relax_default_blocked_protocols_http_tls";
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let default_applied: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM schema_migrations WHERE name = ?")
+                    .bind(DEFAULT_BLOCKED_PROTOCOLS_MIGRATION)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let relax_applied: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM schema_migrations WHERE name = ?")
+                    .bind(RELAX_DEFAULT_BLOCKED_PROTOCOLS_MIGRATION)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let default_blocked_json = serde_json::to_string(&BlockedProtocol::DEFAULT_BLOCKED)
+                .unwrap_or_else(|_| r#"["http","tls"]"#.to_string());
+            if default_applied.is_none() {
+                sqlx::query(
+                    "UPDATE nodes SET blocked_protocols_json = ? \
+                     WHERE role IN ('exit', 'egress') \
+                       AND REPLACE(REPLACE(REPLACE(REPLACE(TRIM(blocked_protocols_json), ' ', ''), char(9), ''), char(10), ''), char(13), '') IN ('', '[]')",
+                )
+                .bind(&default_blocked_json)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("INSERT INTO schema_migrations (name) VALUES (?)")
+                    .bind(DEFAULT_BLOCKED_PROTOCOLS_MIGRATION)
+                    .execute(&mut *tx)
+                    .await?;
+                if relax_applied.is_none() {
+                    sqlx::query("INSERT INTO schema_migrations (name) VALUES (?)")
+                        .bind(RELAX_DEFAULT_BLOCKED_PROTOCOLS_MIGRATION)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            } else if relax_applied.is_none() {
+                sqlx::query(
+                    "UPDATE nodes SET blocked_protocols_json = ? \
+                     WHERE role IN ('exit', 'egress') \
+                       AND REPLACE(REPLACE(REPLACE(REPLACE(TRIM(blocked_protocols_json), ' ', ''), char(9), ''), char(10), ''), char(13), '') = '[\"socks\",\"fet\",\"http\",\"tls\"]'",
+                )
+                .bind(&default_blocked_json)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query("INSERT INTO schema_migrations (name) VALUES (?)")
+                    .bind(RELAX_DEFAULT_BLOCKED_PROTOCOLS_MIGRATION)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
         }
 
         if added_ip_stack {
@@ -555,11 +626,15 @@ impl Db {
     }
 
     pub async fn create_node(&self, req: &CreateNodeRequest, token: &str) -> Result<Node, sqlx::Error> {
+        let normalized_blocked =
+            BlockedProtocol::normalize_for_role(req.role, req.blocked_protocols.as_deref());
+        let blocked_json =
+            serde_json::to_string(&normalized_blocked).unwrap_or_else(|_| "[]".to_string());
         let res = sqlx::query(
             "INSERT INTO nodes (name, role, ip_stack, token, public_ip, private_ip, region, line_tag, port_range, remark, \
              is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password, disable_terminal, \
-             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.name.trim())
         .bind(req.role.as_str())
@@ -583,6 +658,7 @@ impl Db {
         .bind(req.traffic_count_mode.as_str())
         .bind(req.traffic_reset_day.clamp(1, 31) as i64)
         .bind(req.traffic_reset_month.clamp(1, 12) as i64)
+        .bind(&blocked_json)
         .execute(&self.pool)
         .await?;
         let id = res.last_insert_rowid();
@@ -590,12 +666,16 @@ impl Db {
     }
 
     pub async fn update_node_record(&self, node: &Node) -> Result<bool, sqlx::Error> {
+        let normalized_blocked =
+            BlockedProtocol::normalize_for_role(node.role, Some(&node.blocked_protocols));
+        let blocked_json =
+            serde_json::to_string(&normalized_blocked).unwrap_or_else(|_| "[]".to_string());
         let res = sqlx::query(
             "UPDATE nodes SET name = ?, role = ?, ip_stack = ?, public_ip = ?, private_ip = ?, region = ?, line_tag = ?, \
              port_range = ?, remark = ?, is_po_intranet = ?, proxy_protocol = ?, proxy_host = ?, proxy_port = ?, \
              proxy_username = ?, proxy_password = ?, disable_terminal = ?, \
              traffic_quota_cycle = ?, traffic_limit_bytes = ?, traffic_count_mode = ?, \
-             traffic_reset_day = ?, traffic_reset_month = ? WHERE id = ?",
+             traffic_reset_day = ?, traffic_reset_month = ?, blocked_protocols_json = ? WHERE id = ?",
         )
         .bind(&node.name)
         .bind(node.role.as_str())
@@ -618,6 +698,7 @@ impl Db {
         .bind(node.traffic_count_mode.as_str())
         .bind(node.traffic_reset_day.clamp(1, 31) as i64)
         .bind(node.traffic_reset_month.clamp(1, 12) as i64)
+        .bind(&blocked_json)
         .bind(node.id)
         .execute(&self.pool)
         .await?;
@@ -905,8 +986,9 @@ impl Db {
         report: &NodeStatusReport,
     ) -> Result<(), sqlx::Error> {
         let now = Utc::now().to_rfc3339();
+        let filtered_interfaces = filter_displayable_interfaces(report.interfaces.iter().cloned());
         let interfaces_json =
-            serde_json::to_string(&report.interfaces).unwrap_or_else(|_| "[]".into());
+            serde_json::to_string(&filtered_interfaces).unwrap_or_else(|_| "[]".into());
         let errors_json =
             serde_json::to_string(&report.listener_errors).unwrap_or_else(|_| "[]".into());
         let occupied_tcp_json =
@@ -1255,9 +1337,10 @@ impl Db {
             let online = DateTime::parse_from_rfc3339(&last_seen)
                 .map(|dt| (now - dt.with_timezone(&Utc)).num_seconds() <= ONLINE_WINDOW_SECS)
                 .unwrap_or(false);
-            let interfaces: Vec<NodeInterfaceInfo> =
+            let raw_interfaces: Vec<NodeInterfaceInfo> =
                 serde_json::from_str(row.get::<String, _>("interfaces_json").as_str())
                     .unwrap_or_default();
+            let interfaces = filter_displayable_interfaces(raw_interfaces);
             let listener_errors: Vec<ListenerError> =
                 serde_json::from_str(row.get::<String, _>("listener_errors_json").as_str())
                     .unwrap_or_default();
@@ -1660,6 +1743,15 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
         ),
         traffic_reset_day: row.get::<i64, _>("traffic_reset_day").clamp(1, 31) as u8,
         traffic_reset_month: row.get::<i64, _>("traffic_reset_month").clamp(1, 12) as u8,
+        blocked_protocols: BlockedProtocol::normalize_for_role(
+            NodeRole::from_db_str(row.get::<String, _>("role").as_str()),
+            Some(
+                &serde_json::from_str::<Vec<BlockedProtocol>>(
+                    row.get::<String, _>("blocked_protocols_json").as_str(),
+                )
+                .unwrap_or_default(),
+            ),
+        ),
         created_at: row.get("created_at"),
     }
 }
@@ -1875,6 +1967,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             initial_used_bytes: None,
+            blocked_protocols: None,
         }
     }
 
@@ -2362,6 +2455,341 @@ mod tests {
         assert_eq!(
             views.iter().find(|v| v.node.id == unused.id).unwrap().rule_count,
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn node_role_overseas_direct_and_blocked_protocols_persist_and_migrate() {
+        let db = Db::connect(":memory:").await.unwrap();
+
+        let od = db
+            .create_node(
+                &sample_node_req("US-GIA-1", NodeRole::OverseasDirect, "9.9.9.9", ""),
+                "tok-od",
+            )
+            .await
+            .unwrap();
+        assert_eq!(od.role, NodeRole::OverseasDirect);
+        assert!(od.blocked_protocols.is_empty());
+
+        // Exit/Egress with omitted blocked_protocols defaults to HTTP + TLS blocked
+        let exit = db
+            .create_node(
+                &sample_node_req("HK-IX-1", NodeRole::Exit, "2.2.2.2", "10.0.0.2"),
+                "tok-exit",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            exit.blocked_protocols,
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
+
+        // Explicit empty [] is preserved
+        let mut egress_req = sample_node_req("JP-EG-1", NodeRole::Egress, "3.3.3.3", "");
+        egress_req.blocked_protocols = Some(Vec::new());
+        let egress = db.create_node(&egress_req, "tok-eg").await.unwrap();
+        assert!(egress.blocked_protocols.is_empty());
+
+        // Migrations backfill existing exit/egress nodes to HTTP + TLS default once:
+        // (a) pre-v1.4.0 DB without blocked_protocols_json
+        // (b) pre-backfill v1.4.0 DB with empty '[ ]' and custom subset
+        // (c) previously all-4 migrated DB relaxed once to HTTP + TLS
+        // while preserving custom subsets, empty [] and explicit all-4 on later restarts.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "conduit_deck_bp_mig_{}_{}.db",
+            std::process::id(),
+            nanos
+        ));
+        let path_str = db_path.to_str().unwrap();
+        let _ = std::fs::remove_file(&db_path);
+        {
+            let old = Db::connect(path_str).await.unwrap();
+            old.create_node(
+                &sample_node_req("Old-Exit", NodeRole::Exit, "4.4.4.4", "10.1.1.1"),
+                "tok-old-exit",
+            )
+            .await
+            .unwrap();
+            let mut eg_req = sample_node_req("Old-Egress", NodeRole::Egress, "5.5.5.5", "");
+            eg_req.blocked_protocols = Some(Vec::new());
+            old.create_node(&eg_req, "tok-old-egress")
+                .await
+                .unwrap();
+            old.create_node(
+                &sample_node_req("Old-Entry", NodeRole::Entry, "6.6.6.6", ""),
+                "tok-old-entry",
+            )
+            .await
+            .unwrap();
+            old.pool().close().await;
+        }
+        {
+            let opts = SqliteConnectOptions::new().filename(&db_path);
+            let raw = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            sqlx::query("ALTER TABLE nodes DROP COLUMN blocked_protocols_json")
+                .execute(&raw)
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE IF EXISTS schema_migrations")
+                .execute(&raw)
+                .await
+                .unwrap();
+            raw.close().await;
+        }
+        let migrated = Db::connect(path_str).await.unwrap();
+        let nodes = migrated.list_nodes().await.unwrap();
+        assert_eq!(nodes.len(), 3);
+        let find_node = |list: &[Node], name: &str| -> Node {
+            list.iter().find(|n| n.name == name).unwrap().clone()
+        };
+        assert_eq!(
+            find_node(&nodes, "Old-Exit").blocked_protocols,
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
+        assert_eq!(
+            find_node(&nodes, "Old-Egress").blocked_protocols,
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
+        assert!(find_node(&nodes, "Old-Entry").blocked_protocols.is_empty());
+        migrated.pool().close().await;
+
+        // Pre-backfill v1.4.0 DB: column already exists with untouched '[ ]' and custom subset
+        {
+            let opts = SqliteConnectOptions::new().filename(&db_path);
+            let raw = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            sqlx::query("DROP TABLE IF EXISTS schema_migrations")
+                .execute(&raw)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE nodes SET blocked_protocols_json = '[ ]' WHERE name = 'Old-Exit'")
+                .execute(&raw)
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"UPDATE nodes SET blocked_protocols_json = '["socks"]' WHERE name = 'Old-Egress'"#,
+            )
+            .execute(&raw)
+            .await
+            .unwrap();
+            raw.close().await;
+        }
+        let backfilled = Db::connect(path_str).await.unwrap();
+        let backfilled_nodes = backfilled.list_nodes().await.unwrap();
+        assert_eq!(
+            find_node(&backfilled_nodes, "Old-Exit").blocked_protocols,
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
+        assert_eq!(
+            find_node(&backfilled_nodes, "Old-Egress").blocked_protocols,
+            vec![BlockedProtocol::Socks]
+        );
+        assert!(find_node(&backfilled_nodes, "Old-Entry")
+            .blocked_protocols
+            .is_empty());
+        backfilled.pool().close().await;
+
+        // Previously all-4 migrated DB (only default migration recorded): relaxes all-4 rows to HTTP+TLS
+        {
+            let opts = SqliteConnectOptions::new().filename(&db_path);
+            let raw = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+            sqlx::query(
+                "DELETE FROM schema_migrations WHERE name = '20261213_relax_default_blocked_protocols_http_tls'",
+            )
+            .execute(&raw)
+            .await
+            .unwrap();
+            sqlx::query(
+                r#"UPDATE nodes SET blocked_protocols_json = '["socks","fet","http","tls"]' WHERE name = 'Old-Exit'"#,
+            )
+            .execute(&raw)
+            .await
+            .unwrap();
+            sqlx::query(
+                r#"UPDATE nodes SET blocked_protocols_json = '["socks"]' WHERE name = 'Old-Egress'"#,
+            )
+            .execute(&raw)
+            .await
+            .unwrap();
+            raw.close().await;
+        }
+        let relaxed = Db::connect(path_str).await.unwrap();
+        let relaxed_nodes = relaxed.list_nodes().await.unwrap();
+        assert_eq!(
+            find_node(&relaxed_nodes, "Old-Exit").blocked_protocols,
+            BlockedProtocol::DEFAULT_BLOCKED.to_vec()
+        );
+        assert_eq!(
+            find_node(&relaxed_nodes, "Old-Egress").blocked_protocols,
+            vec![BlockedProtocol::Socks]
+        );
+        assert!(find_node(&relaxed_nodes, "Old-Entry")
+            .blocked_protocols
+            .is_empty());
+
+        // Subsequent restarts preserve both explicit [] and explicit all-4 overrides
+        let mut cleared_exit = find_node(&relaxed_nodes, "Old-Exit");
+        cleared_exit.blocked_protocols = Vec::new();
+        assert!(relaxed.update_node_record(&cleared_exit).await.unwrap());
+        let mut all_egress = find_node(&relaxed_nodes, "Old-Egress");
+        all_egress.blocked_protocols = BlockedProtocol::ALL.to_vec();
+        assert!(relaxed.update_node_record(&all_egress).await.unwrap());
+        relaxed.pool().close().await;
+
+        let reopened = Db::connect(path_str).await.unwrap();
+        let reopened_nodes = reopened.list_nodes().await.unwrap();
+        assert!(find_node(&reopened_nodes, "Old-Exit")
+            .blocked_protocols
+            .is_empty());
+        assert_eq!(
+            find_node(&reopened_nodes, "Old-Egress").blocked_protocols,
+            BlockedProtocol::ALL.to_vec()
+        );
+        reopened.pool().close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{path_str}{suffix}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn node_status_filters_virtual_and_docker_interfaces_on_write_and_read() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let node = db
+            .create_node(
+                &sample_node_req("Turin-Mix", NodeRole::OverseasDirect, "216.236.61.26", ""),
+                "tok-iface-filter",
+            )
+            .await
+            .unwrap();
+
+        let report = NodeStatusReport {
+            node_version: "1.4.0".into(),
+            cpu_usage: 1.0,
+            mem_usage: 2.0,
+            active_connections: 0,
+            uptime_secs: 60,
+            interfaces: vec![
+                NodeInterfaceInfo {
+                    name: "docker0".into(),
+                    ipv4: "172.17.0.1".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "br-35c1af5f8d90".into(),
+                    ipv4: "172.19.0.1".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "virbr0".into(),
+                    ipv4: "192.168.122.1".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "eth0".into(),
+                    ipv4: "169.254.1.1".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "br0".into(),
+                    ipv4: "138.252.162.111".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "eth0".into(),
+                    ipv4: "216.236.61.26".into(),
+                },
+            ],
+            listener_errors: vec![],
+            traffic: vec![],
+            occupied_tcp_ports: vec![],
+            occupied_udp_ports: vec![],
+            rule_latencies: vec![],
+            security_health: None,
+            terminal_disabled: false,
+            applied_revision: Some(1),
+            nic_rx_delta: None,
+            nic_tx_delta: None,
+        };
+
+        db.upsert_node_status(node.id, &report).await.unwrap();
+
+        let stored_raw: String =
+            sqlx::query_scalar("SELECT interfaces_json FROM node_runtime_status WHERE node_id = ?")
+                .bind(node.id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let stored_ifaces: Vec<NodeInterfaceInfo> = serde_json::from_str(&stored_raw).unwrap();
+        assert_eq!(
+            stored_ifaces,
+            vec![
+                NodeInterfaceInfo {
+                    name: "br0".into(),
+                    ipv4: "138.252.162.111".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "eth0".into(),
+                    ipv4: "216.236.61.26".into(),
+                },
+            ]
+        );
+
+        // Simulate legacy dirty DB row directly before read
+        let legacy_dirty = serde_json::to_string(&vec![
+            NodeInterfaceInfo {
+                name: "docker0".into(),
+                ipv4: "172.17.0.1".into(),
+            },
+            NodeInterfaceInfo {
+                name: "br-abc123".into(),
+                ipv4: "172.24.0.1".into(),
+            },
+            NodeInterfaceInfo {
+                name: "virbr0".into(),
+                ipv4: "192.168.122.1".into(),
+            },
+            NodeInterfaceInfo {
+                name: "br0".into(),
+                ipv4: "193.227.109.112".into(),
+            },
+            NodeInterfaceInfo {
+                name: "ens5".into(),
+                ipv4: "10.0.16.10".into(),
+            },
+        ])
+        .unwrap();
+        sqlx::query("UPDATE node_runtime_status SET interfaces_json = ? WHERE node_id = ?")
+            .bind(&legacy_dirty)
+            .bind(node.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let views = db.list_node_views().await.unwrap();
+        let view = views.into_iter().find(|v| v.node.id == node.id).unwrap();
+        assert_eq!(
+            view.runtime.interfaces,
+            vec![
+                NodeInterfaceInfo {
+                    name: "br0".into(),
+                    ipv4: "193.227.109.112".into(),
+                },
+                NodeInterfaceInfo {
+                    name: "ens5".into(),
+                    ipv4: "10.0.16.10".into(),
+                },
+            ]
         );
     }
 }

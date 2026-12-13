@@ -235,11 +235,11 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "list_nodes",
-            "description": "列出所有纳管节点及其角色（entry/exit/relay/egress）、监听协议栈（ipv4/ipv6/dual）、在线状态、CPU/内存、连接数、安全健康度、上报网卡 IPv4 及端口异常（已脱敏 token 与代理密码）。",
+            "description": "列出所有纳管节点及其角色（entry/exit/relay/egress/overseas_direct）、监听协议栈（ipv4/ipv6/dual）、出站禁用协议（blocked_protocols）、在线状态、CPU/内存、连接数、安全健康度、上报网卡 IPv4 及端口异常（已脱敏 token 与代理密码）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "role": { "type": "string", "enum": ["entry", "exit", "relay", "egress"] },
+                    "role": { "type": "string", "enum": ["entry", "exit", "relay", "egress", "overseas_direct"] },
                     "online_only": { "type": "boolean" }
                 },
                 "additionalProperties": false
@@ -414,6 +414,7 @@ fn redact_node_view(v: &conduit_deck_shared::protocol::NodeView) -> Value {
         "port_range": v.node.port_range,
         "remark": v.node.remark,
         "is_po_intranet": v.node.is_po_intranet,
+        "blocked_protocols": v.node.blocked_protocols,
         "online": v.runtime.online,
         "ws_connected": v.runtime.ws_connected,
         "last_seen": v.runtime.last_seen,
@@ -727,6 +728,7 @@ mod tests {
                     traffic_reset_day: 1,
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
+                    blocked_protocols: None,
                 },
                 "node-secret-token",
             )
@@ -786,6 +788,82 @@ mod tests {
         let text = nodes_json["result"]["content"][0]["text"].as_str().unwrap();
         assert!(!text.contains("node-secret-token"));
         assert!(!text.contains("secret-proxy-password"));
+        assert!(text.contains("\"blocked_protocols\""));
+
+        // Create an overseas_direct node and an exit node with default blocked_protocols,
+        // and verify role filtering in list_nodes.
+        let mut exit_req = CreateNodeRequest {
+            name: "Exit-IX-MCP".into(),
+            role: NodeRole::Exit,
+            ip_stack: IpStack::Ipv4,
+            public_ip: "2.2.2.2".into(),
+            private_ip: "10.0.0.2".into(),
+            region: "HK".into(),
+            line_tag: "IX".into(),
+            port_range: "20000-20010".into(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+            blocked_protocols: None,
+        };
+        state.db.create_node(&exit_req, "tok-exit-mcp").await.unwrap();
+        exit_req.name = "OD-GIA-MCP".into();
+        exit_req.role = NodeRole::OverseasDirect;
+        exit_req.private_ip = String::new();
+        state.db.create_node(&exit_req, "tok-od-mcp").await.unwrap();
+
+        let od_resp = handle_mcp_post(
+            State(state.clone()),
+            hdrs.clone(),
+            Query(McpQuery::default()),
+            Json(JsonRpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(20)),
+                method: "tools/call".into(),
+                params: json!({ "name": "list_nodes", "arguments": { "role": "overseas_direct" } }),
+            }),
+        )
+        .await;
+        let od_text = json_body(od_resp).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(od_text.contains("OD-GIA-MCP"));
+        assert!(od_text.contains("overseas_direct"));
+        assert!(!od_text.contains("Exit-IX-MCP"));
+
+        let exit_resp = handle_mcp_post(
+            State(state.clone()),
+            hdrs.clone(),
+            Query(McpQuery::default()),
+            Json(JsonRpcRequest {
+                jsonrpc: Some("2.0".into()),
+                id: Some(json!(21)),
+                method: "tools/call".into(),
+                params: json!({ "name": "list_nodes", "arguments": { "role": "exit" } }),
+            }),
+        )
+        .await;
+        let exit_text = json_body(exit_resp).await["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(exit_text.contains("Exit-IX-MCP"));
+        assert!(exit_text.contains("\"http\""));
+        assert!(exit_text.contains("\"tls\""));
+        assert!(!exit_text.contains("\"socks\""));
+        assert!(!exit_text.contains("\"fet\""));
 
         // list_rules filters by rule_group
         let rules_resp = handle_mcp_post(

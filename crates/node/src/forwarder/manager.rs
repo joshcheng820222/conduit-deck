@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use conduit_deck_shared::models::{ListenerError, LoadBalanceStrategy, Protocol};
+use conduit_deck_shared::models::{BlockedProtocol, ListenerError, LoadBalanceStrategy, Protocol};
 use conduit_deck_shared::protocol::{ListenerConfig, NodeConfigResponse, ProxyProtocolConfig};
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
@@ -38,6 +38,7 @@ struct ListenerFingerprint {
     load_balance_strategy: LoadBalanceStrategy,
     outbound_bind_ipv4: Option<String>,
     proxy_protocol: ProxyProtocolConfig,
+    blocked_protocols: Vec<BlockedProtocol>,
 }
 
 impl ListenerFingerprint {
@@ -48,6 +49,7 @@ impl ListenerFingerprint {
             load_balance_strategy: l.load_balance_strategy,
             outbound_bind_ipv4: l.outbound_bind_ipv4.clone(),
             proxy_protocol: l.proxy_protocol.clone(),
+            blocked_protocols: l.blocked_protocols.clone(),
         }
     }
 }
@@ -250,14 +252,16 @@ impl ForwarderManager {
                         continue;
                     }
                     let pp = Arc::new(listener.proxy_protocol.clone());
+                    let bp = Arc::new(listener.blocked_protocols.clone());
                     tokio::spawn(async move {
                         type SrvResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
-                        let (tgt4, sel4, ctr4, cn4, pp4) = (
+                        let (tgt4, sel4, ctr4, cn4, pp4, bp4) = (
                             targets.clone(),
                             Arc::clone(&selector),
                             Arc::clone(&counter),
                             Arc::clone(&connections),
                             Arc::clone(&pp),
+                            Arc::clone(&bp),
                         );
                         let v4_fut = async move {
                             if let Some(l) = v4_listener {
@@ -270,6 +274,7 @@ impl ForwarderManager {
                                     rule_id,
                                     source_ipv4,
                                     pp4,
+                                    bp4,
                                 )
                                 .await
                             } else {
@@ -287,6 +292,7 @@ impl ForwarderManager {
                                     rule_id,
                                     source_ipv4,
                                     pp,
+                                    bp,
                                 )
                                 .await
                             } else {
@@ -601,6 +607,7 @@ mod tests {
                         accept: false,
                         trusted: vec![],
                     },
+                    blocked_protocols: Vec::new(),
                 }],
             })
             .await;
@@ -620,6 +627,7 @@ mod tests {
                         accept: true,
                         trusted: vec!["127.0.0.1".into()],
                     },
+                    blocked_protocols: Vec::new(),
                 }],
             })
             .await;
@@ -665,6 +673,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::First,
                     outbound_bind_ipv4: None,
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 },
                 ListenerConfig {
                     rule_id: 20,
@@ -674,6 +683,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::First,
                     outbound_bind_ipv4: None,
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 },
                 ListenerConfig {
                     rule_id: 30,
@@ -683,6 +693,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::First,
                     outbound_bind_ipv4: None,
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 },
                 ListenerConfig {
                     rule_id: 30,
@@ -692,6 +703,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::First,
                     outbound_bind_ipv4: None,
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 },
             ],
         })
@@ -728,6 +740,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::Smart,
                     outbound_bind_ipv4: None,
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 },
                 ListenerConfig {
                     rule_id: 1,
@@ -737,6 +750,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::Smart,
                     outbound_bind_ipv4: None,
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 },
                 ListenerConfig {
                     rule_id: 2,
@@ -746,6 +760,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::Smart,
                     outbound_bind_ipv4: None,
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 },
                 ListenerConfig {
                     rule_id: 3,
@@ -755,6 +770,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::Failover,
                     outbound_bind_ipv4: None,
                     proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: Vec::new(),
                 },
             ],
         })
@@ -811,6 +827,7 @@ mod tests {
                 load_balance_strategy: LoadBalanceStrategy::Smart,
                 outbound_bind_ipv4: Some("127.0.0.1".into()),
                 proxy_protocol: ProxyProtocolConfig::default(),
+                blocked_protocols: Vec::new(),
             }],
         })
         .await;
@@ -837,5 +854,489 @@ mod tests {
         mgr.shutdown().await;
         task_a.abort();
         task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn blocked_protocols_rejects_before_dial_and_hot_reloads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_accepts = Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let accepts_ref = Arc::clone(&target_accepts);
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = target_listener.accept().await {
+                accepts_ref.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let listen_port = free_port();
+        let cfg = test_cfg();
+        let mut mgr = ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            &cfg,
+        );
+
+        async fn apply_with_blocked(
+            mgr: &mut ForwarderManager,
+            port: u16,
+            target: std::net::SocketAddr,
+            rev: u64,
+            blocked: Vec<BlockedProtocol>,
+        ) {
+            let listeners = vec![ListenerConfig {
+                rule_id: 99,
+                port,
+                protocol: Protocol::Tcp,
+                targets: vec![target.to_string()],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                outbound_bind_ipv4: Some("127.0.0.1".into()),
+                proxy_protocol: ProxyProtocolConfig::default(),
+                blocked_protocols: blocked,
+            }];
+            mgr.apply_config(&NodeConfigResponse { revision: rev, listeners })
+                .await;
+        }
+
+        apply_with_blocked(
+            &mut mgr,
+            listen_port,
+            target_addr,
+            1,
+            BlockedProtocol::ALL.to_vec(),
+        )
+        .await;
+
+        async fn expect_blocked(port: u16, chunks: &[&[u8]]) {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
+            for chunk in chunks {
+                c.write_all(chunk).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            let mut buf = [0u8; 64];
+            let res = tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf))
+                .await
+                .expect("blocked read timeout");
+            match res {
+                Ok(0) | Err(_) => {}
+                Ok(n) => panic!("expected EOF/reset for blocked payload, got {n} bytes"),
+            }
+        }
+
+        // 1. Block HTTP, TLS, SOCKS5, FET, and fragmented HTTP/TLS without dialing target
+        expect_blocked(listen_port, &[b"GET / HTTP/1.1\r\nHost: a.com\r\n\r\n"]).await;
+        let mut tls_hello = vec![0x16, 0x03, 0x01, 0x00, 0x20, 0x01, 0x00, 0x00, 0x1c, 0x03, 0x03];
+        tls_hello.extend_from_slice(&[0xab; 26]);
+        expect_blocked(listen_port, &[&tls_hello]).await;
+        expect_blocked(listen_port, &[&[0x05, 0x01, 0x00]]).await;
+
+        let fet: Vec<u8> = (0..48)
+            .map(|i| {
+                let raw = ((i * 73 + 19) & 0xff) as u8;
+                if i % 2 == 0 {
+                    raw & 0x1f | 0x80
+                } else {
+                    (!raw) & 0x1f | 0x80
+                }
+            })
+            .collect();
+        expect_blocked(listen_port, &[&fet]).await;
+
+        // Fragmented HTTP & fragmented TLS across multiple TCP segments
+        expect_blocked(listen_port, &[b"GET ", b"/path HTTP/1.1\r\n\r\n"]).await;
+        expect_blocked(listen_port, &[&tls_hello[..4], &tls_hello[4..]]).await;
+
+        // Immediate TCP health probe EOF closes cleanly without dialing target
+        {
+            let c = TcpStream::connect(format!("127.0.0.1:{listen_port}"))
+                .await
+                .unwrap();
+            drop(c);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            target_accepts.load(Ordering::SeqCst),
+            0,
+            "blocked traffic and probes must never dial outbound target"
+        );
+
+        // Allowed non-blocked protocol (SSH banner) forwards cleanly
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{listen_port}"))
+                .await
+                .unwrap();
+            c.write_all(b"SSH-2.0-OpenSSH_9.0\r\n").await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = c.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"SSH-2.0-OpenSSH_9.0\r\n");
+        }
+        assert_eq!(target_accepts.load(Ordering::SeqCst), 1);
+
+        // Hot-reload removing TLS from blocked_protocols allows TLS while still blocking HTTP
+        apply_with_blocked(
+            &mut mgr,
+            listen_port,
+            target_addr,
+            2,
+            vec![BlockedProtocol::Socks, BlockedProtocol::Fet, BlockedProtocol::Http],
+        )
+        .await;
+        expect_blocked(listen_port, &[b"CONNECT a.com:443 HTTP/1.1\r\n\r\n"]).await;
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{listen_port}"))
+                .await
+                .unwrap();
+            c.write_all(&tls_hello).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = c.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], tls_hello.as_slice());
+        }
+        assert_eq!(target_accepts.load(Ordering::SeqCst), 2);
+
+        mgr.shutdown().await;
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn blocked_protocols_strips_proxy_protocol_v2_and_handles_server_speaks_first() {
+        // Test 1: PROXY protocol v2 + blocked_protocols (strips PPv2 before inspecting inner payload)
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_ref = Arc::clone(&echo_accepts);
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                accepts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 128];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let pp_port = free_port();
+        let cfg = test_cfg();
+        let mut mgr = ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            &cfg,
+        );
+        mgr.apply_config(&NodeConfigResponse {
+            revision: 1,
+            listeners: vec![ListenerConfig {
+                rule_id: 101,
+                port: pp_port,
+                protocol: Protocol::Tcp,
+                targets: vec![echo_addr.to_string()],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                outbound_bind_ipv4: Some("127.0.0.1".into()),
+                proxy_protocol: ProxyProtocolConfig {
+                    send: ProxyProtocolVersion::Off,
+                    accept: true,
+                    trusted: vec!["127.0.0.1".into()],
+                },
+                blocked_protocols: vec![BlockedProtocol::Http, BlockedProtocol::Tls],
+            }],
+        })
+        .await;
+
+        let pp_hdr = crate::forwarder::proxy_protocol::encode(
+            ProxyProtocolVersion::V2,
+            "1.2.3.4:12345".parse().unwrap(),
+            "5.6.7.8:443".parse().unwrap(),
+        );
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{pp_port}"))
+                .await
+                .unwrap();
+            let mut combined = pp_hdr.clone();
+            combined.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+            c.write_all(&combined).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = c.read(&mut buf).await.unwrap_or(0);
+            assert_eq!(n, 0);
+        }
+        assert_eq!(echo_accepts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{pp_port}"))
+                .await
+                .unwrap();
+            let mut combined = pp_hdr;
+            combined.extend_from_slice(b"SSH-2.0-OpenSSH_9.0\r\n");
+            c.write_all(&combined).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = c.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"SSH-2.0-OpenSSH_9.0\r\n");
+        }
+        assert_eq!(echo_accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Test 2: Server-speaks-first protocol (banner sent before client writes, >500ms delay)
+        let ssf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ssf_addr = ssf_listener.local_addr().unwrap();
+        let ssf_client_bytes = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let seen_ref = Arc::clone(&ssf_client_bytes);
+        let ssf_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = ssf_listener.accept().await {
+                let seen = Arc::clone(&seen_ref);
+                tokio::spawn(async move {
+                    let _ = s.write_all(b"220 ready\r\n").await;
+                    let mut buf = [0u8; 128];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        if n > 0 {
+                            seen.lock().await.push(buf[..n].to_vec());
+                            let _ = s.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let ssf_port = free_port();
+        mgr.apply_config(&NodeConfigResponse {
+            revision: 2,
+            listeners: vec![ListenerConfig {
+                rule_id: 102,
+                port: ssf_port,
+                protocol: Protocol::Tcp,
+                targets: vec![ssf_addr.to_string()],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                outbound_bind_ipv4: Some("127.0.0.1".into()),
+                proxy_protocol: ProxyProtocolConfig::default(),
+                blocked_protocols: vec![BlockedProtocol::Http],
+            }],
+        })
+        .await;
+
+        // Slow client receives server banner after 500ms pre-dial wait, then sends HTTP -> blocked before reaching server
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{ssf_port}"))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"220 ready\r\n");
+
+            c.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+            let n2 = c.read(&mut buf).await.unwrap_or(0);
+            assert_eq!(n2, 0);
+        }
+        assert!(ssf_client_bytes.lock().await.is_empty());
+
+        // Slow client receives server banner, then sends allowed protocol -> forwarded cleanly
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{ssf_port}"))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], b"220 ready\r\n");
+
+            c.write_all(b"EHLO client\r\n").await.unwrap();
+            let n2 = c.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n2], b"EHLO client\r\n");
+        }
+        assert_eq!(ssf_client_bytes.lock().await.len(), 1);
+
+        mgr.shutdown().await;
+        echo_task.abort();
+        ssf_task.abort();
+    }
+
+    #[tokio::test]
+    async fn blocked_protocols_fails_closed_allows_fragmented_socks4a_under_fet_and_keeps_half_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Fail-closed on slow-drip incomplete HTTP and >2KB URL prefix without dialing target
+        let target_accepts = Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let accepts_ref = Arc::clone(&target_accepts);
+        let target_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = target_listener.accept().await {
+                accepts_ref.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        let cfg = test_cfg();
+        let mut mgr = ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            &cfg,
+        );
+        let http_port = free_port();
+        let fet_port = free_port();
+        let half_open_port = free_port();
+
+        // Server that immediately half-closes write side after sending banner, then echoes client payload
+        let hc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hc_addr = hc_listener.local_addr().unwrap();
+        let hc_received = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let hc_ref = Arc::clone(&hc_received);
+        let hc_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = hc_listener.accept().await {
+                let rec = Arc::clone(&hc_ref);
+                tokio::spawn(async move {
+                    let _ = s.write_all(b"220 half-close-banner\r\n").await;
+                    let _ = s.shutdown().await;
+                    let mut buf = [0u8; 128];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        if n > 0 {
+                            rec.lock().await.push(buf[..n].to_vec());
+                        }
+                    }
+                });
+            }
+        });
+
+        mgr.apply_config(&NodeConfigResponse {
+            revision: 1,
+            listeners: vec![
+                ListenerConfig {
+                    rule_id: 201,
+                    port: http_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec![target_addr.to_string()],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: Some("127.0.0.1".into()),
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: vec![BlockedProtocol::Http],
+                },
+                ListenerConfig {
+                    rule_id: 202,
+                    port: fet_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec![target_addr.to_string()],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: Some("127.0.0.1".into()),
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: vec![BlockedProtocol::Fet],
+                },
+                ListenerConfig {
+                    rule_id: 203,
+                    port: half_open_port,
+                    protocol: Protocol::Tcp,
+                    targets: vec![hc_addr.to_string()],
+                    load_balance_strategy: LoadBalanceStrategy::First,
+                    outbound_bind_ipv4: Some("127.0.0.1".into()),
+                    proxy_protocol: ProxyProtocolConfig::default(),
+                    blocked_protocols: vec![BlockedProtocol::Http],
+                },
+            ],
+        })
+        .await;
+
+        // Slow-drip incomplete "GET " (>1s SNIFF_MORE_TIMEOUT) -> fails closed without dialing target
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{http_port}"))
+                .await
+                .unwrap();
+            c.write_all(b"GET ").await.unwrap();
+            let mut buf = [0u8; 32];
+            let res = tokio::time::timeout(std::time::Duration::from_secs(3), c.read(&mut buf))
+                .await
+                .expect("slow-drip fail-closed timeout");
+            assert!(matches!(res, Ok(0) | Err(_)));
+        }
+
+        // Over-2KB incomplete HTTP request prefix -> fails closed without dialing target
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{http_port}"))
+                .await
+                .unwrap();
+            let mut big_get = b"GET /".to_vec();
+            big_get.extend(std::iter::repeat_n(b'x', 2200));
+            c.write_all(&big_get).await.unwrap();
+            let mut buf = [0u8; 32];
+            let res = tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf))
+                .await
+                .expect("over-2KB fail-closed timeout");
+            assert!(matches!(res, Ok(0) | Err(_)));
+        }
+        assert_eq!(target_accepts.load(Ordering::SeqCst), 0);
+
+        // Fragmented >=16B SOCKS4a request with ONLY FET blocked -> allowed once trailing NUL arrives
+        {
+            let mut socks4a = vec![0x04, 0x01, 0x01, 0xbb, 0, 0, 0, 1, 0x00];
+            socks4a.extend_from_slice(b"example.com\0");
+            let mut c = TcpStream::connect(format!("127.0.0.1:{fet_port}"))
+                .await
+                .unwrap();
+            c.write_all(&socks4a[..18]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            c.write_all(&socks4a[18..]).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], socks4a.as_slice());
+        }
+        assert_eq!(target_accepts.load(Ordering::SeqCst), 1);
+
+        // Server half-close after banner + client waits >2.2s before sending allowed payload -> succeeds
+        {
+            let mut c = TcpStream::connect(format!("127.0.0.1:{half_open_port}"))
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let mut got = Vec::new();
+            while let Ok(n) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), c.read(&mut buf))
+                    .await
+                    .unwrap()
+            {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got, b"220 half-close-banner\r\n");
+
+            tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+            c.write_all(b"CLIENT-AFTER-HALF-CLOSE\r\n").await.unwrap();
+            let _ = c.shutdown().await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            hc_received.lock().await.as_slice(),
+            &[b"CLIENT-AFTER-HALF-CLOSE\r\n".to_vec()]
+        );
+
+        mgr.shutdown().await;
+        target_task.abort();
+        hc_task.abort();
     }
 }

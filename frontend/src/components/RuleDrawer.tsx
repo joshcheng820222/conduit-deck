@@ -5,6 +5,7 @@ import type {
   CreateRulePayload,
   ForwardRule,
   LoadBalanceStrategy,
+  NodeRole,
   NodeView,
   Protocol,
   ProxyProtocolVersion,
@@ -15,7 +16,7 @@ import type {
   RulePrefill,
   RuleTarget,
 } from '../api/types';
-import { RULE_GROUP_OPTIONS } from '../utils/format';
+import { RULE_GROUP_OPTIONS, roleLabel } from '../utils/format';
 import {
   getEgressStages,
   getEntryHops,
@@ -47,6 +48,11 @@ interface EgressStageDraft {
   nodes: HopDraft[];
   load_balance_strategy: LoadBalanceStrategy;
   proxy_protocol: boolean;
+}
+
+function isEntryRoleForMode(role: NodeRole, mode: RuleMode): boolean {
+  if (mode === 'ix_chain') return role === 'entry';
+  return role === 'relay' || role === 'overseas_direct';
 }
 
 function toHopDraft(ep: RuleHopEndpoint): HopDraft {
@@ -133,6 +139,7 @@ function HopEndpointList({
   outboundLabel,
   outboundHint,
   preferPrivateAddr,
+  showRoleLabel,
   addLabel,
   onChange,
   onAdd,
@@ -148,6 +155,7 @@ function HopEndpointList({
   outboundLabel: string;
   outboundHint: string;
   preferPrivateAddr?: boolean;
+  showRoleLabel?: boolean;
   addLabel: string;
   onChange: (next: HopDraft[]) => void;
   onAdd: () => void;
@@ -237,6 +245,7 @@ function HopEndpointList({
                       {!hop.node_id && <option value={0}>{selectPromptText}</option>}
                       {options.map((n) => (
                         <option key={n.id} value={n.id}>
+                          {showRoleLabel ? `[${roleLabel(n.role)}] ` : ''}
                           {n.name} (
                           {(preferPrivateAddr
                             ? n.private_ip || n.public_ip
@@ -344,7 +353,9 @@ export function RuleDrawer({
     const latestNodes = nodesRef.current;
     const entryNodes = latestNodes.filter((n) => n.role === 'entry');
     const exitNodes = latestNodes.filter((n) => n.role === 'exit');
-    const relayNodes = latestNodes.filter((n) => n.role === 'relay');
+    const relayNodes = latestNodes.filter(
+      (n) => n.role === 'relay' || n.role === 'overseas_direct',
+    );
     const egressNodes = latestNodes.filter((n) => n.role === 'egress');
     setError(null);
     if (editing) {
@@ -510,14 +521,12 @@ export function RuleDrawer({
     return used;
   };
 
-  const entryRoleForMode = mode === 'ix_chain' ? 'entry' : 'relay';
-
   const getEntryOptions = (slotIndex: number, currentNodeId: number): NodeView[] => {
     const used = getOtherSelectedNodeIds('entry', slotIndex);
     return nodes.filter(
       (n) =>
         (!used.has(n.id) || n.id === currentNodeId) &&
-        (n.role === entryRoleForMode ||
+        (isEntryRoleForMode(n.role, mode) ||
           (editing !== null && editing.mode === mode && editingEntryIds.has(n.id))),
     );
   };
@@ -551,11 +560,11 @@ export function RuleDrawer({
       nodes.find(
         (n) =>
           !used.has(n.id) &&
-          (n.role === entryRoleForMode ||
+          (isEntryRoleForMode(n.role, mode) ||
             (editing !== null && editing.mode === mode && editingEntryIds.has(n.id))),
       )?.id ?? 0
     );
-  }, [nodes, entryRoleForMode, editing, mode, editingEntryIds, entryHops, exitHops, egressStages]);
+  }, [nodes, editing, mode, editingEntryIds, entryHops, exitHops, egressStages]);
 
   const nextAvailableExitNodeId = useMemo(() => {
     const used = getOtherSelectedNodeIds('exit', -1);
@@ -582,14 +591,13 @@ export function RuleDrawer({
 
   const handleModeChange = (nextMode: RuleMode) => {
     setMode(nextMode);
-    const nextEntryRole = nextMode === 'ix_chain' ? 'entry' : 'relay';
     const downstreamIds = new Set<number>(
       egressStages.flatMap((st) => st.nodes.map((h) => h.node_id)).filter((id) => id > 0),
     );
     const validEntryPool = nodes.filter(
       (n) =>
         !downstreamIds.has(n.id) &&
-        (n.role === nextEntryRole ||
+        (isEntryRoleForMode(n.role, nextMode) ||
           (editing !== null && editing.mode === nextMode && editingEntryIds.has(n.id))),
     );
     const validEntrySet = new Set(validEntryPool.map((n) => n.id));
@@ -971,7 +979,7 @@ export function RuleDrawer({
                 {
                   val: 'direct',
                   title: '直连 / 通用起跳',
-                  desc: '通用节点直连最终目标，或经多级出口负载均衡转发',
+                  desc: '通用节点或海外直连机直连最终目标，或经多级出口负载均衡转发',
                 },
               ] as const
             ).map((opt) => {
@@ -1103,7 +1111,9 @@ export function RuleDrawer({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                {mode === 'ix_chain' ? '入口段（前置节点 · 支持多入口并行）' : '入口段（通用节点 · 支持多入口并行）'}
+                {mode === 'ix_chain'
+                  ? '入口段（前置节点 · 支持多入口并行）'
+                  : '入口段（通用 / 海外直连机 · 支持多入口并行）'}
               </div>
               <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
                 所有已启用的入口节点将同时监听，规则流量按入口聚合计量（下游节点不重复计算）。
@@ -1128,8 +1138,13 @@ export function RuleDrawer({
             getOptionsForSlot={getEntryOptions}
             nodeLabel="入口节点"
             portLabel="入口监听端口"
-            emptyOptionText={mode === 'ix_chain' ? '暂无可用「前置入口」节点' : '暂无可用「通用节点」'}
+            emptyOptionText={
+              mode === 'ix_chain'
+                ? '暂无可用「前置入口」节点'
+                : '暂无可用「通用节点 / 海外直连机」'
+            }
             selectPromptText="请选择入口节点"
+            showRoleLabel={mode === 'direct'}
             outboundLabel="入口出站绑定 IP（可选）"
             outboundHint={
               mode === 'ix_chain'

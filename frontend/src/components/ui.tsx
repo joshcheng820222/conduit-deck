@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import type { HealthLevel } from '../api/types';
 
-export type BadgeTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'err';
+export type BadgeTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'err' | 'info';
 
 const BADGE_STYLES: Record<BadgeTone, React.CSSProperties> = {
   neutral: {
@@ -28,6 +28,11 @@ const BADGE_STYLES: Record<BadgeTone, React.CSSProperties> = {
   err: {
     backgroundColor: 'var(--err-soft)',
     color: 'var(--err-soft-fg)',
+    borderColor: 'transparent',
+  },
+  info: {
+    backgroundColor: 'var(--info-soft)',
+    color: 'var(--info-soft-fg)',
     borderColor: 'transparent',
   },
 };

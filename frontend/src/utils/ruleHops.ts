@@ -28,7 +28,12 @@ export function egressStageIndex(kind: string): number {
   return (EGRESS_STAGE_KINDS as readonly string[]).indexOf(kind);
 }
 
-export function parseSemverSupportsSmart(version: string | null | undefined): boolean {
+export function parseSemverAtLeast(
+  version: string | null | undefined,
+  minMajor: number,
+  minMinor: number,
+  minPatch: number,
+): boolean {
   if (!version) return false;
   const trimmed = version.trim().replace(/^[vV]/, '');
   const core = trimmed.split(/[-+]/)[0]?.trim() ?? '';
@@ -37,9 +42,19 @@ export function parseSemverSupportsSmart(version: string | null | undefined): bo
   const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : NaN));
   if (nums.some((n) => !Number.isFinite(n))) return false;
   const [major, minor, patch] = nums;
-  if (major !== 1) return major > 1;
-  if (minor !== 3) return minor > 3;
-  return patch >= 0;
+  if (major !== minMajor) return major > minMajor;
+  if (minor !== minMinor) return minor > minMinor;
+  return patch >= minPatch;
+}
+
+export function parseSemverSupportsSmart(version: string | null | undefined): boolean {
+  return parseSemverAtLeast(version, 1, 3, 0);
+}
+
+export function parseSemverSupportsBlockedProtocols(
+  version: string | null | undefined,
+): boolean {
+  return parseSemverAtLeast(version, 1, 4, 0);
 }
 
 export interface ResolvedRuleStage {

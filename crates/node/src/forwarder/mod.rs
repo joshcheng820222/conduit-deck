@@ -1,6 +1,7 @@
 pub mod admission;
 pub mod manager;
 pub mod outbound;
+pub mod protocol_filter;
 pub mod proxy_protocol;
 pub mod selector;
 pub mod splice;
