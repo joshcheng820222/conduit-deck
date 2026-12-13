@@ -15,6 +15,7 @@ import type {
   RuleTarget,
 } from '../api/types';
 import { RULE_GROUP_OPTIONS, roleLabel } from '../utils/format';
+import { countryTextFlag, resolveNodeCountry } from '../utils/country';
 import { MAX_EXTRA_EGRESS_STAGES } from '../utils/ruleHops';
 import { Badge, Drawer } from './ui';
 
@@ -632,12 +633,16 @@ export function BatchImportDrawer({
                   onChange={(e) => setEntryNodeId(Number(e.target.value))}
                 >
                   <option value={0}>请选择入口节点</option>
-                  {entryOptions.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {mode === 'direct' ? `[${roleLabel(n.role)}] ` : ''}
-                      {n.name} ({n.online ? '在线' : '离线'})
-                    </option>
-                  ))}
+                  {entryOptions.map((n) => {
+                    const cFlag = countryTextFlag(resolveNodeCountry(n));
+                    return (
+                      <option key={n.id} value={n.id}>
+                        {cFlag ? `${cFlag} ` : ''}
+                        {mode === 'direct' ? `[${roleLabel(n.role)}] ` : ''}
+                        {n.name} ({n.online ? '在线' : '离线'})
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
               <div>
@@ -880,7 +885,7 @@ export function BatchSwitchNodesModal({
     (n) => n.role === 'entry' || n.role === 'relay' || n.role === 'overseas_direct',
   );
   const exitCandidates = nodes.filter((n) => n.role === 'exit');
-  const egressCandidates = nodes.filter((n) => n.role === 'egress');
+  const egressCandidates = nodes.filter((n) => n.role === 'egress' || n.role === 'landing');
 
   const pickedEntryNode =
     entryChoice !== 'keep' ? nodes.find((n) => n.id === Number(entryChoice)) : undefined;
@@ -1010,11 +1015,15 @@ export function BatchSwitchNodesModal({
               }}
             >
               <option value="keep">— 保持原入口节点不变 —</option>
-              {entryCandidates.map((n) => (
-                <option key={n.id} value={String(n.id)}>
-                  [{roleLabel(n.role)}] {n.name} ({n.public_ip || n.private_ip || '无地址'})
-                </option>
-              ))}
+              {entryCandidates.map((n) => {
+                const cFlag = countryTextFlag(resolveNodeCountry(n));
+                return (
+                  <option key={n.id} value={String(n.id)}>
+                    {cFlag ? `${cFlag} ` : ''}[{roleLabel(n.role)}] {n.name} (
+                    {n.public_ip || n.private_ip || '无地址'})
+                  </option>
+                );
+              })}
             </select>
             {pickedEntryNode && (
               <div className="space-y-1.5">
@@ -1055,11 +1064,15 @@ export function BatchSwitchNodesModal({
               }}
             >
               <option value="keep">— 保持原 IX 出口不变 —</option>
-              {exitCandidates.map((n) => (
-                <option key={n.id} value={String(n.id)}>
-                  [IX 出口] {n.name} ({n.private_ip || n.public_ip || '无地址'})
-                </option>
-              ))}
+              {exitCandidates.map((n) => {
+                const cFlag = countryTextFlag(resolveNodeCountry(n));
+                return (
+                  <option key={n.id} value={String(n.id)}>
+                    {cFlag ? `${cFlag} ` : ''}[IX 出口] {n.name} (
+                    {n.private_ip || n.public_ip || '无地址'})
+                  </option>
+                );
+              })}
             </select>
             {pickedExitNode && (
               <div className="space-y-1.5">
@@ -1101,11 +1114,15 @@ export function BatchSwitchNodesModal({
             >
               <option value="keep">— 保持原出口跳设置不变 —</option>
               <option value="clear">✕ 移除独立出口跳（改由上一跳直连最终目标）</option>
-              {egressCandidates.map((n) => (
-                <option key={n.id} value={String(n.id)}>
-                  [出口] {n.name} ({n.public_ip || n.private_ip || '无地址'})
-                </option>
-              ))}
+              {egressCandidates.map((n) => {
+                const cFlag = countryTextFlag(resolveNodeCountry(n));
+                return (
+                  <option key={n.id} value={String(n.id)}>
+                    {cFlag ? `${cFlag} ` : ''}[{roleLabel(n.role)}] {n.name} (
+                    {n.public_ip || n.private_ip || '无地址'})
+                  </option>
+                );
+              })}
             </select>
             {pickedEgressNode && (
               <input

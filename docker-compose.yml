@@ -17,4 +17,5 @@ services:
       STATIC_DIR: "/app/frontend/dist"
       DOWNLOADS_DIR: "/app/downloads"
       INSTALL_SCRIPT_PATH: "/app/scripts/install-node.sh"
+      SS_RUST_SCRIPT_PATH: "/app/scripts/ss-rust.sh"
       RUST_LOG: "info"

@@ -25,6 +25,7 @@ import {
   roleBadgeTone,
   roleLabel,
 } from '../../utils/format';
+import { CountryFlag } from '../CountryFlag';
 import {
   loadNodeGeoOverrides,
   PRESET_CITIES,
@@ -908,7 +909,7 @@ export function GlobalTrafficMapCard({
                                   }
                                   className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0 text-[10.5px] text-[var(--text-secondary)]"
                                 >
-                                  <span>{geo.flag}</span>
+                                  <CountryFlag code={geo.countryCode} flag={geo.flag} />
                                   <span>{geo.name}</span>
                                 </span>
                               ) : (
@@ -1008,7 +1009,7 @@ export function GlobalTrafficMapCard({
                                   className="flex w-full items-center justify-between rounded-[2px] px-2 py-1 text-left text-[12px] hover:bg-[var(--bg-muted)] cursor-pointer"
                                 >
                                   <span className="flex items-center gap-1.5 truncate">
-                                    <span>{city.flag}</span>
+                                    <CountryFlag code={city.countryCode} flag={city.flag} />
                                     <span className="font-medium">{city.name}</span>
                                     <span className="text-[11px] text-[var(--text-muted)]">
                                       {city.enName}
@@ -1062,8 +1063,12 @@ export function GlobalTrafficMapCard({
                       {selectedNode.name}
                     </span>
                     {selectedNodeGeo && (
-                      <span className="text-[11.5px] text-[var(--text-muted)]">
-                        {selectedNodeGeo.flag} {selectedNodeGeo.name}
+                      <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)]">
+                        <CountryFlag
+                          code={selectedNodeGeo.countryCode}
+                          flag={selectedNodeGeo.flag}
+                        />
+                        <span>{selectedNodeGeo.name}</span>
                       </span>
                     )}
                   </div>
@@ -2194,8 +2199,9 @@ function MapCanvasViewport({
             {hover.kind === 'node' ? (
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-semibold text-[var(--text-primary)]">
-                    {hover.endpoint.flag} {hover.endpoint.label}
+                  <span className="inline-flex items-center gap-1 truncate font-semibold text-[var(--text-primary)]">
+                    <CountryFlag flag={hover.endpoint.flag} />
+                    <span className="truncate">{hover.endpoint.label}</span>
                   </span>
                   <span
                     className="shrink-0 font-mono text-[10.5px]"

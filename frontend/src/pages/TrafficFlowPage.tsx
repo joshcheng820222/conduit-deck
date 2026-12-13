@@ -899,7 +899,7 @@ export function TrafficFlowPage({
         if (kindUsed?.has(n.id)) return true;
         return (
           idx === 0 &&
-          n.role === 'egress' &&
+          (n.role === 'egress' || n.role === 'landing') &&
           !ixExitIds.has(n.id) &&
           !anyEgressUsedIds.has(n.id)
         );

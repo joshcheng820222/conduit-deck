@@ -9,6 +9,7 @@ FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
+COPY scripts/ss-rust.sh ./scripts/ss-rust.sh
 RUN cargo build --release -p conduit-deck-panel -p conduit-deck-node
 
 FROM debian:bookworm-slim
@@ -21,7 +22,8 @@ COPY --from=rust-builder /src/target/release/conduit-deck-panel /app/conduit-dec
 COPY --from=rust-builder /src/target/release/conduit-deck-node /app/downloads/conduit-deck-node-linux-amd64
 COPY --from=frontend-builder /src/frontend/dist /app/frontend/dist
 COPY scripts/install-node.sh /app/scripts/install-node.sh
-RUN chmod +x /app/conduit-deck-panel /app/downloads/conduit-deck-node-linux-amd64 /app/scripts/install-node.sh \
+COPY scripts/ss-rust.sh /app/scripts/ss-rust.sh
+RUN chmod +x /app/conduit-deck-panel /app/downloads/conduit-deck-node-linux-amd64 /app/scripts/install-node.sh /app/scripts/ss-rust.sh \
     && ln -sf conduit-deck-node-linux-amd64 /app/downloads/relay-desk-node-linux-amd64 \
     && mkdir -p /data
 
@@ -30,6 +32,7 @@ ENV LISTEN_ADDR=0.0.0.0:18900 \
     STATIC_DIR=/app/frontend/dist \
     DOWNLOADS_DIR=/app/downloads \
     INSTALL_SCRIPT_PATH=/app/scripts/install-node.sh \
+    SS_RUST_SCRIPT_PATH=/app/scripts/ss-rust.sh \
     RUST_LOG=info
 
 EXPOSE 18900

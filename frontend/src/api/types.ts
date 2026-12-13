@@ -1,5 +1,119 @@
-export type NodeRole = 'entry' | 'exit' | 'relay' | 'egress' | 'overseas_direct';
+export type NodeRole =
+  | 'entry'
+  | 'exit'
+  | 'relay'
+  | 'egress'
+  | 'overseas_direct'
+  | 'landing';
 export type BlockedProtocol = 'socks' | 'fet' | 'http' | 'tls';
+export type LandingProtocolKind = 'ss' | 'socks' | 'snell' | 'anytls' | 'wg';
+export type LandingServiceOp = 'start' | 'stop' | 'restart';
+
+export interface LandingProtocolDeploySpec {
+  protocol: LandingProtocolKind;
+  port?: number | null;
+  ss_cipher?: string | null;
+  password?: string | null;
+  username?: string | null;
+  psk?: string | null;
+  snell_version?: number | null;
+  sni?: string | null;
+  wg_peer_name?: string | null;
+  wg_mtu?: number | null;
+}
+
+export interface LandingProtocolSummary {
+  protocol: LandingProtocolKind;
+  installed: boolean;
+  running: boolean;
+  port: number;
+  transport: Protocol;
+  detail: string;
+}
+
+export interface LandingWgPeerInfo {
+  name: string;
+  ipv4: string;
+  ipv6: string;
+  public_key: string;
+  private_key: string;
+  preshared_key: string;
+  client_conf: string;
+}
+
+export interface LandingProtocolDetail {
+  protocol: LandingProtocolKind;
+  installed: boolean;
+  running: boolean;
+  port: number;
+  transport: Protocol;
+  detail: string;
+  ss_cipher?: string | null;
+  ss_tfo?: boolean | null;
+  password?: string | null;
+  username?: string | null;
+  psk?: string | null;
+  snell_version?: number | null;
+  sni?: string | null;
+  cert_mode?: string | null;
+  cert_sha256?: string | null;
+  wg_backend?: string | null;
+  wg_mtu?: number | null;
+  wg_server_pub?: string | null;
+  wg_peers?: LandingWgPeerInfo[];
+}
+
+export interface LandingDeployJobStatus {
+  running: boolean;
+  current_protocol?: LandingProtocolKind | null;
+  completed: LandingProtocolKind[];
+  failed: string[];
+  last_output: string;
+  updated_at?: string | null;
+}
+
+export interface LandingActionResult {
+  ok: boolean;
+  exit_code?: number | null;
+  message: string;
+  output: string;
+  protocols: LandingProtocolDetail[];
+  summaries: LandingProtocolSummary[];
+}
+
+export interface LandingNodeStateResponse {
+  node_id: number;
+  online: boolean;
+  ws_connected: boolean;
+  supports_landing: boolean;
+  terminal_disabled: boolean;
+  desired_protocols: LandingProtocolDeploySpec[];
+  deploy_job?: LandingDeployJobStatus | null;
+  protocols: LandingProtocolDetail[];
+  error?: string | null;
+}
+
+export type LandingDeployBatchRequest =
+  | { specs: LandingProtocolDeploySpec[] }
+  | LandingProtocolDeploySpec;
+
+export interface LandingServiceControlRequest {
+  protocol: LandingProtocolKind;
+  op: LandingServiceOp;
+}
+
+export interface LandingUninstallRequest {
+  protocol?: LandingProtocolKind | null;
+}
+
+export interface LandingUpdateRequest {
+  protocol?: LandingProtocolKind | null;
+  force?: boolean;
+}
+
+export interface LandingWgPeerRequest {
+  peer_name?: string | null;
+}
 export type IpStack = 'ipv4' | 'ipv6' | 'dual';
 export type ProxyProtocol = '' | 'socks5' | 'http';
 export type TrafficQuotaCycle = 'unlimited' | 'monthly' | 'yearly';
@@ -66,6 +180,7 @@ export interface NodeView {
   public_ip: string;
   private_ip: string;
   region: string;
+  country?: string;
   line_tag: string;
   port_range: string;
   remark: string;
@@ -82,6 +197,7 @@ export interface NodeView {
   traffic_reset_day: number;
   traffic_reset_month: number;
   blocked_protocols?: BlockedProtocol[];
+  landing_desired_protocols?: LandingProtocolDeploySpec[];
   created_at: string;
   online: boolean;
   ws_connected?: boolean;
@@ -96,6 +212,8 @@ export interface NodeView {
   security_health?: NodeSecurityHealth | null;
   terminal_disabled?: boolean;
   applied_revision?: number | null;
+  landing_protocols?: LandingProtocolSummary[];
+  landing_deploy_job?: LandingDeployJobStatus | null;
   rule_count: number;
   traffic_quota: NodeTrafficQuotaUsage;
 }
@@ -104,6 +222,8 @@ export interface RuleTarget {
   host: string;
   port: number;
   enabled: boolean;
+  landing_node_id?: number | null;
+  landing_protocol?: LandingProtocolKind | null;
 }
 
 export interface RuleHopEndpoint {
@@ -250,6 +370,7 @@ export interface CreateNodePayload {
   public_ip: string;
   private_ip: string;
   region: string;
+  country?: string;
   line_tag: string;
   port_range: string;
   remark: string;
@@ -268,6 +389,7 @@ export interface CreateNodePayload {
   initial_used_bytes?: number | null;
   set_used_bytes?: number | null;
   blocked_protocols?: BlockedProtocol[];
+  landing_desired_protocols?: LandingProtocolDeploySpec[];
 }
 
 export interface CreateRulePayload {
@@ -354,6 +476,7 @@ export interface LookingGlassResultItem {
   node_name: string;
   node_role: NodeRole;
   node_region: string;
+  node_country?: string;
   node_line_tag: string;
   outbound_bind_ipv4: string | null;
   interface_name: string | null;
@@ -382,6 +505,7 @@ export interface RulePrefill {
   egress_outbound_ip?: string;
   targets?: RuleTarget[];
   rule_group?: RuleGroup;
+  target_country?: string;
 }
 
 export type TelegramReportFrequency = 'daily' | 'weekly' | 'interval_hours';

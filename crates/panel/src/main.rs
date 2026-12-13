@@ -12,6 +12,7 @@ mod telemetry;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use tokio::sync::{Mutex, RwLock};
 use tracing_subscriber::EnvFilter;
 
 use crate::api::{build_router, AppState, LoginThrottle};
@@ -44,8 +45,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         revision: Arc::new(AtomicU64::new(1)),
         login_throttle: LoginThrottle::default(),
         install_script_path: cfg.install_script_path.clone(),
+        ss_rust_script_path: cfg.ss_rust_script_path.clone(),
         telemetry: TrafficTelemetry::new(),
         notifier,
+        landing_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        landing_auto_deploying: Arc::new(Mutex::new(std::collections::HashSet::new())),
     };
 
     let app = build_router(

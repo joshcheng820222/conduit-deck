@@ -64,7 +64,7 @@ fn configure_ws_tcp_socket(stream: &tokio::net::TcpStream) {
 
 pub struct ControlClient {
     http: Client,
-    cfg: NodeConfig,
+    pub(crate) cfg: NodeConfig,
 }
 
 impl ControlClient {
@@ -118,6 +118,23 @@ impl ControlClient {
         Ok(())
     }
 
+    pub async fn fetch_ss_rust_script(&self) -> Result<String, String> {
+        let url = format!("{}/api/v1/node/ss-rust.sh", self.cfg.panel_url);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.cfg.token)
+            .send()
+            .await
+            .map_err(|e| format!("GET {url}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("GET {url} returned HTTP {}", resp.status()));
+        }
+        resp.text()
+            .await
+            .map_err(|e| format!("read ss-rust.sh body: {e}"))
+    }
+
     fn ws_url(&self) -> String {
         let base = if let Some(rest) = self.cfg.panel_url.strip_prefix("https://") {
             format!("wss://{rest}")
@@ -146,6 +163,7 @@ async fn handle_ws_stream<S>(
     client: &Arc<ControlClient>,
     manager: &Arc<Mutex<ForwarderManager>>,
     cache_path: &Path,
+    landing_op_lock: &Arc<Mutex<()>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -154,6 +172,7 @@ async fn handle_ws_stream<S>(
         client,
         manager,
         cache_path,
+        landing_op_lock,
         WS_CLIENT_PING_INTERVAL,
         WS_READ_IDLE_TIMEOUT,
         WS_WRITE_TIMEOUT,
@@ -161,11 +180,13 @@ async fn handle_ws_stream<S>(
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_stream_with_timeouts<S>(
     ws_stream: WebSocketStream<S>,
     client: &Arc<ControlClient>,
     manager: &Arc<Mutex<ForwarderManager>>,
     cache_path: &Path,
+    landing_op_lock: &Arc<Mutex<()>>,
     ping_interval: Duration,
     read_idle_timeout: Duration,
     write_timeout: Duration,
@@ -260,6 +281,24 @@ async fn handle_ws_stream_with_timeouts<S>(
                                     });
                                     let results = join_all(futures).await;
                                     let _ = tx.send(WsNodeMessage::DiagResult { request_id, results });
+                                });
+                            }
+                            Ok(WsServerMessage::LandingRequest { request_id, action }) => {
+                                let tx = diag_tx.clone();
+                                let client_ref = Arc::clone(client);
+                                let cache_buf = cache_path.to_path_buf();
+                                let op_lock = Arc::clone(landing_op_lock);
+                                let disable_term = client.cfg.disable_terminal;
+                                tokio::spawn(async move {
+                                    let result = crate::landing::execute_landing_action(
+                                        &client_ref,
+                                        &cache_buf,
+                                        disable_term,
+                                        &op_lock,
+                                        action,
+                                    )
+                                    .await;
+                                    let _ = tx.send(WsNodeMessage::LandingResult { request_id, result });
                                 });
                             }
                             Err(e) => {
@@ -363,6 +402,7 @@ async fn connect_ws_tcp(
     Some((tcp_stream, is_tls))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_ws_handshake_outcome<S, R, E>(
     outcome: Result<Result<(WebSocketStream<S>, R), E>, tokio::time::error::Elapsed>,
     scheme: &str,
@@ -372,6 +412,7 @@ async fn handle_ws_handshake_outcome<S, R, E>(
     client: &Arc<ControlClient>,
     manager: &Arc<Mutex<ForwarderManager>>,
     cache_path: &Path,
+    landing_op_lock: &Arc<Mutex<()>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
     E: std::fmt::Display,
@@ -380,7 +421,7 @@ async fn handle_ws_handshake_outcome<S, R, E>(
         Ok(Ok((ws_stream, _))) => {
             tracing::info!("websocket connected to {}{}", ws_url, via_label);
             *backoff_secs = 1;
-            handle_ws_stream(ws_stream, client, manager, cache_path).await;
+            handle_ws_stream(ws_stream, client, manager, cache_path, landing_op_lock).await;
             tracing::warn!("websocket disconnected");
         }
         Ok(Err(e)) => {
@@ -403,6 +444,7 @@ pub async fn run_ws_loop(
     cache_path: std::path::PathBuf,
 ) {
     let mut backoff_secs = 1u64;
+    let landing_op_lock = Arc::new(Mutex::new(()));
     loop {
         let ws_url = client.ws_url();
         let req_res = ws_url.clone().into_client_request().and_then(|mut req| {
@@ -438,6 +480,7 @@ pub async fn run_ws_loop(
                             &client,
                             &manager,
                             &cache_path,
+                            &landing_op_lock,
                         )
                         .await;
                     } else {
@@ -455,6 +498,7 @@ pub async fn run_ws_loop(
                             &client,
                             &manager,
                             &cache_path,
+                            &landing_op_lock,
                         )
                         .await;
                     }
@@ -507,6 +551,10 @@ pub async fn run_poll_and_report_loop(
         let traffic = counter.drain_deltas();
         let nic_delta = nic_traffic.peek_delta();
         let (occupied_tcp_ports, occupied_udp_ports) = collect_occupied_ports();
+        let landing_protocols = crate::landing::collect_landing_protocol_summaries(
+            &occupied_tcp_ports,
+            &occupied_udp_ports,
+        );
         let rule_latencies = prober.snapshot().await;
         let report = NodeStatusReport {
             node_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -525,6 +573,7 @@ pub async fn run_poll_and_report_loop(
             applied_revision,
             nic_rx_delta: nic_delta.map(|(rx, _)| rx),
             nic_tx_delta: nic_delta.map(|(_, tx)| tx),
+            landing_protocols,
         };
 
         match client.report_status(&report).await {
@@ -590,6 +639,7 @@ mod tests {
             .await
             .unwrap();
         let (client, manager, cache_path) = make_test_ws_deps();
+        let op_lock = Arc::new(Mutex::new(()));
 
         let started = tokio::time::Instant::now();
         let res = tokio::time::timeout(
@@ -599,6 +649,7 @@ mod tests {
                 &client,
                 &manager,
                 &cache_path,
+                &op_lock,
                 Duration::from_millis(50),
                 Duration::from_millis(180),
                 Duration::from_secs(1),
@@ -643,6 +694,7 @@ mod tests {
             .await
             .unwrap();
         let (client, manager, cache_path) = make_test_ws_deps();
+        let op_lock = Arc::new(Mutex::new(()));
 
         let started = tokio::time::Instant::now();
         let res = tokio::time::timeout(
@@ -652,6 +704,7 @@ mod tests {
                 &client,
                 &manager,
                 &cache_path,
+                &op_lock,
                 Duration::from_millis(50),
                 Duration::from_millis(180),
                 Duration::from_secs(1),
@@ -695,6 +748,7 @@ mod tests {
             .await
             .unwrap();
         let (client, manager, cache_path) = make_test_ws_deps();
+        let op_lock = Arc::new(Mutex::new(()));
 
         let started = tokio::time::Instant::now();
         let res = tokio::time::timeout(
@@ -704,6 +758,7 @@ mod tests {
                 &client,
                 &manager,
                 &cache_path,
+                &op_lock,
                 Duration::from_secs(60),
                 Duration::from_millis(180),
                 Duration::from_secs(1),

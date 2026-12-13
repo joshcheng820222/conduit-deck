@@ -24,6 +24,7 @@ import type {
   RulePrefill,
   SiteSettingsView,
 } from './api/types';
+import { LandingProtocolsDrawer } from './components/LandingProtocolsDrawer';
 import { NodeDrawer } from './components/NodeDrawer';
 import { RuleDrawer } from './components/RuleDrawer';
 import { SettingsDrawer, type ThemeMode } from './components/SettingsDrawer';
@@ -105,6 +106,7 @@ export default function App() {
 
   const [nodeDrawerOpen, setNodeDrawerOpen] = useState(false);
   const [editingNode, setEditingNode] = useState<NodeView | null>(null);
+  const [landingNodeId, setLandingNodeId] = useState<number | null>(null);
 
   const [ruleDrawerOpen, setRuleDrawerOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<ForwardRule | null>(null);
@@ -272,9 +274,9 @@ export default function App() {
     setNodeDrawerOpen(true);
   };
 
-  const openCreateRule = () => {
+  const openCreateRule = (targetCountry?: string) => {
     setEditingRule(null);
-    setRulePrefill(null);
+    setRulePrefill(targetCountry ? { target_country: targetCountry } : null);
     setRuleDrawerOpen(true);
   };
 
@@ -585,7 +587,7 @@ export default function App() {
                 live={liveTraffic}
                 loading={loading}
                 onRefresh={() => fetchOverview()}
-                onCreateRule={openCreateRule}
+                onCreateRule={() => openCreateRule()}
                 onCreateNode={openCreateNode}
                 onNavigate={setTab}
               />
@@ -597,7 +599,7 @@ export default function App() {
                 ruleLatencies={overview?.rule_latencies ?? []}
                 currentRevision={overview?.current_revision}
                 loading={loading}
-                onCreate={openCreateRule}
+                onCreate={(targetCountry) => openCreateRule(targetCountry)}
                 onEdit={openEditRule}
                 onChanged={() => fetchOverview(true)}
                 onNotify={notify}
@@ -610,6 +612,7 @@ export default function App() {
                 loading={loading}
                 onCreate={openCreateNode}
                 onEdit={openEditNode}
+                onManageLanding={(node) => setLandingNodeId(node.id)}
                 onChanged={() => fetchOverview(true)}
                 onNotify={notify}
               />
@@ -630,7 +633,7 @@ export default function App() {
                 live={liveTraffic}
                 onEditRule={openEditRule}
                 onEditNode={openEditNode}
-                onCreateRule={openCreateRule}
+                onCreateRule={() => openCreateRule()}
               />
             )}
             {tab === 'flow' && (
@@ -643,7 +646,7 @@ export default function App() {
                 onToggleFullscreen={() => setFullscreenFlow((prev) => !prev)}
                 onEditNode={openEditNode}
                 onEditRule={openEditRule}
-                onCreateRule={openCreateRule}
+                onCreateRule={() => openCreateRule()}
               />
             )}
             {tab === 'telegram' && <TelegramPage onNotify={notify} />}
@@ -668,6 +671,18 @@ export default function App() {
         editing={editingNode}
         onClose={() => setNodeDrawerOpen(false)}
         onSaved={() => fetchOverview(true)}
+        onOpenLanding={(node) => {
+          setNodeDrawerOpen(false);
+          setLandingNodeId(node.id);
+        }}
+        onNotify={notify}
+      />
+
+      <LandingProtocolsDrawer
+        open={landingNodeId !== null}
+        node={landingNodeId !== null ? nodes.find((n) => n.id === landingNodeId) ?? null : null}
+        onClose={() => setLandingNodeId(null)}
+        onChanged={() => fetchOverview(true)}
         onNotify={notify}
       />
 

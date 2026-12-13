@@ -405,7 +405,7 @@ function isTargetNodeOffline(
   nodeById: Map<number, NodeView>,
 ): boolean {
   const cleanHost = target.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
-  const matchedNodeId = ipToNodeId.get(cleanHost);
+  const matchedNodeId = target.landing_node_id ?? ipToNodeId.get(cleanHost);
   return matchedNodeId !== undefined && nodeById.get(matchedNodeId)?.online === false;
 }
 
@@ -727,7 +727,7 @@ export function buildTrafficMapGraph({
         const cleanHost = target.host.trim().replace(/^\[|\]$/g, '');
         const hostLabel = `${target.host}:${target.port}`;
         const tRate = targetRates[targetIdx] ?? ZERO_RATE;
-        const matchedNodeId = ipToNodeId.get(cleanHost.toLowerCase());
+        const matchedNodeId = target.landing_node_id ?? ipToNodeId.get(cleanHost.toLowerCase());
 
         if (
           matchedNodeId !== undefined &&

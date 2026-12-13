@@ -44,7 +44,7 @@ export interface ResolvedNodeGeo {
   flag: string;
   lat: number;
   lon: number;
-  source: 'override' | 'region' | 'name';
+  source: 'override' | 'region' | 'country' | 'name';
 }
 
 export const NODE_GEO_STORAGE_KEY = 'conduit_deck_node_geo_v1';
@@ -2230,6 +2230,24 @@ export function resolveNodeGeo(
       lon: fromRegion.lon,
       source: 'region',
     };
+  }
+
+  const countryCode = (node.country ?? '').trim().toUpperCase();
+  if (countryCode) {
+    const normalizedIso = countryCode === 'UK' ? 'GB' : countryCode;
+    const fromCountry = PLACE_BY_COUNTRY_CODE.get(normalizedIso);
+    if (fromCountry) {
+      return {
+        placeId: fromCountry.id,
+        name: fromCountry.name,
+        enName: fromCountry.enName,
+        countryCode: fromCountry.countryCode,
+        flag: fromCountry.flag,
+        lat: fromCountry.lat,
+        lon: fromCountry.lon,
+        source: 'country',
+      };
+    }
   }
 
   const fromName = resolveGeoFromText(node.name || '');

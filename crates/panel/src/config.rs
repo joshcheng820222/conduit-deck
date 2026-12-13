@@ -8,6 +8,7 @@ pub struct PanelConfig {
     pub static_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub install_script_path: PathBuf,
+    pub ss_rust_script_path: PathBuf,
     pub cors_allow_origin: Option<String>,
 }
 
@@ -39,6 +40,11 @@ impl PanelConfig {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("./scripts/install-node.sh"));
+        let ss_rust_script_path = std::env::var("SS_RUST_SCRIPT_PATH")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("./scripts/ss-rust.sh"));
         let cors_allow_origin = std::env::var("CORS_ALLOW_ORIGIN")
             .ok()
             .map(|s| s.trim().to_string())
@@ -51,6 +57,7 @@ impl PanelConfig {
             static_dir,
             downloads_dir,
             install_script_path,
+            ss_rust_script_path,
             cors_allow_origin,
         }
     }

@@ -216,7 +216,12 @@ fn target_item_schema() -> Value {
         "properties": {
             "host": { "type": "string" },
             "port": { "type": "integer" },
-            "enabled": { "type": "boolean" }
+            "enabled": { "type": "boolean" },
+            "landing_node_id": { "type": "integer" },
+            "landing_protocol": {
+                "type": "string",
+                "enum": ["ss", "socks", "snell", "anytls", "wg"]
+            }
         },
         "required": ["host", "port"]
     })
@@ -235,11 +240,11 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "list_nodes",
-            "description": "列出所有纳管节点及其角色（entry/exit/relay/egress/overseas_direct）、监听协议栈（ipv4/ipv6/dual）、出站禁用协议（blocked_protocols）、在线状态、CPU/内存、连接数、安全健康度、上报网卡 IPv4 及端口异常（已脱敏 token 与代理密码）。",
+            "description": "列出所有纳管节点及其角色（entry/exit/relay/egress/overseas_direct/landing）、所属国家代码（country）、监听协议栈（ipv4/ipv6/dual）、出站禁用协议（blocked_protocols）、落地协议摘要（landing_protocols）、在线状态、CPU/内存、连接数、安全健康度、上报网卡 IPv4 及端口异常（已脱敏 token 与代理密码）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "role": { "type": "string", "enum": ["entry", "exit", "relay", "egress", "overseas_direct"] },
+                    "role": { "type": "string", "enum": ["entry", "exit", "relay", "egress", "overseas_direct", "landing"] },
                     "online_only": { "type": "boolean" }
                 },
                 "additionalProperties": false
@@ -410,11 +415,13 @@ fn redact_node_view(v: &conduit_deck_shared::protocol::NodeView) -> Value {
         "public_ip": v.node.public_ip,
         "private_ip": v.node.private_ip,
         "region": v.node.region,
+        "country": v.node.country,
         "line_tag": v.node.line_tag,
         "port_range": v.node.port_range,
         "remark": v.node.remark,
         "is_po_intranet": v.node.is_po_intranet,
         "blocked_protocols": v.node.blocked_protocols,
+        "landing_protocols": v.runtime.landing_protocols,
         "online": v.runtime.online,
         "ws_connected": v.runtime.ws_connected,
         "last_seen": v.runtime.last_seen,
@@ -642,8 +649,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("install.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier,
+            landing_jobs: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            landing_auto_deploying: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -712,6 +722,7 @@ mod tests {
                     public_ip: "1.2.3.4".into(),
                     private_ip: String::new(),
                     region: "HK".into(),
+                    country: Some("HK".into()),
                     line_tag: String::new(),
                     port_range: "20000-20010".into(),
                     remark: String::new(),
@@ -729,6 +740,7 @@ mod tests {
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
                     blocked_protocols: None,
+                    landing_desired_protocols: Vec::new(),
                 },
                 "node-secret-token",
             )
@@ -760,6 +772,8 @@ mod tests {
                     host: "1.1.1.1".into(),
                     port: 53,
                     enabled: true,
+                    landing_node_id: None,
+                    landing_protocol: None,
                 }],
                 load_balance_strategy: Default::default(),
                 proxy_protocol_send: Default::default(),
@@ -799,6 +813,7 @@ mod tests {
             public_ip: "2.2.2.2".into(),
             private_ip: "10.0.0.2".into(),
             region: "HK".into(),
+            country: Some("HK".into()),
             line_tag: "IX".into(),
             port_range: "20000-20010".into(),
             remark: String::new(),
@@ -816,6 +831,7 @@ mod tests {
             traffic_reset_month: 1,
             initial_used_bytes: None,
             blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
         };
         state.db.create_node(&exit_req, "tok-exit-mcp").await.unwrap();
         exit_req.name = "OD-GIA-MCP".into();

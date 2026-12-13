@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use conduit_deck_shared::protocol::{
-    DiagTargetResult, DiagTargetSpec, WsNodeMessage, WsServerMessage,
+    DiagTargetResult, DiagTargetSpec, LandingAction, LandingActionResult, WsNodeMessage,
+    WsServerMessage,
 };
 use tokio::sync::{mpsc, oneshot, RwLock};
 
@@ -13,6 +14,7 @@ pub struct WsHub {
     inner: Arc<RwLock<HashMap<i64, Vec<(u64, mpsc::UnboundedSender<WsServerMessage>)>>>>,
     term_sessions: Arc<RwLock<HashMap<String, (i64, mpsc::UnboundedSender<WsNodeMessage>)>>>,
     diag_waiters: Arc<RwLock<HashMap<String, (i64, oneshot::Sender<Vec<DiagTargetResult>>)>>>,
+    landing_waiters: Arc<RwLock<HashMap<String, (i64, oneshot::Sender<LandingActionResult>)>>>,
     next_conn_id: Arc<AtomicU64>,
 }
 
@@ -70,6 +72,15 @@ impl WsHub {
                 .collect();
             for k in keys {
                 waiters.remove(&k);
+            }
+
+            let mut l_waiters = self.landing_waiters.write().await;
+            let l_keys: Vec<String> = l_waiters
+                .iter()
+                .filter_map(|(rid, (nid, _))| (*nid == node_id).then_some(rid.clone()))
+                .collect();
+            for k in l_keys {
+                l_waiters.remove(&k);
             }
         }
     }
@@ -143,6 +154,11 @@ impl WsHub {
                     let _ = tx.send(results);
                 }
             }
+            WsNodeMessage::LandingResult { request_id, result } => {
+                if let Some((_, tx)) = self.landing_waiters.write().await.remove(&request_id) {
+                    let _ = tx.send(result);
+                }
+            }
             WsNodeMessage::TermOutput { ref session_id, .. }
             | WsNodeMessage::TermClosed { ref session_id, .. } => {
                 let tx = {
@@ -192,6 +208,46 @@ impl WsHub {
             Err(_) => {
                 self.diag_waiters.write().await.remove(&request_id);
                 Err("诊断探测超时（若节点尚未升级，请先到节点管理点击「一键远程升级」）".to_string())
+            }
+        }
+    }
+
+    pub async fn request_landing_action(
+        &self,
+        node_id: i64,
+        action: LandingAction,
+        timeout: Duration,
+    ) -> Result<LandingActionResult, String> {
+        if !self.is_node_connected(node_id).await {
+            return Err("节点未在线或控制通道未连接".to_string());
+        }
+        let request_id = format!("land-{}-{}", node_id, uuid::Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+        self.landing_waiters
+            .write()
+            .await
+            .insert(request_id.clone(), (node_id, tx));
+
+        let sent = self
+            .send_to_node(
+                node_id,
+                WsServerMessage::LandingRequest {
+                    request_id: request_id.clone(),
+                    action,
+                },
+            )
+            .await;
+        if !sent {
+            self.landing_waiters.write().await.remove(&request_id);
+            return Err("控制通道发送落地协议指令失败".to_string());
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(_)) => Err("节点执行落地操作过程中断开了连接".to_string()),
+            Err(_) => {
+                self.landing_waiters.write().await.remove(&request_id);
+                Err("节点响应落地操作超时（若节点版本低于 v1.5.0，请先到节点管理点击「一键远程升级」）".to_string())
             }
         }
     }

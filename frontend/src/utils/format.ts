@@ -54,6 +54,8 @@ export function roleLabel(role: NodeRole): string {
       return '通用节点';
     case 'egress':
       return '出口';
+    case 'landing':
+      return '落地';
     case 'overseas_direct':
       return '海外直连机';
   }
@@ -69,9 +71,15 @@ export function roleBadgeTone(role: NodeRole): 'neutral' | 'accent' | 'warn' | '
       return 'warn';
     case 'egress':
       return 'ok';
+    case 'landing':
+      return 'ok';
     case 'overseas_direct':
       return 'info';
   }
+}
+
+export function roleIsExitCategory(role: NodeRole): boolean {
+  return role === 'exit' || role === 'egress' || role === 'landing';
 }
 
 export const ALL_BLOCKED_PROTOCOLS: BlockedProtocol[] = ['socks', 'fet', 'http', 'tls'];
