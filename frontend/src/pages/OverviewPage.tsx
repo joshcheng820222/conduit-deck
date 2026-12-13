@@ -8,6 +8,8 @@ import type {
 } from '../api/types';
 import {
   formatBytes,
+  formatMbps,
+  formatRate,
   formatUptime,
   protocolLabel,
   roleBadgeTone,
@@ -47,9 +49,15 @@ export function OverviewPage({
   const nodes: NodeView[] = data?.nodes ?? [];
   const rules: ForwardRule[] = data?.rules ?? [];
   const nodeById = new Map(nodes.map((n) => [n.id, n]));
+  const nodeRateMap = new Map(
+    (live?.node_rates ?? []).map((r) => [r.node_id, r]),
+  );
   const offlineNodes = nodes.filter((n) => !n.online).length;
   const totalCumulativeBytes =
     (data?.total_upload_bytes ?? 0) + (data?.total_download_bytes ?? 0);
+  const landingUsedBytes = nodes
+    .filter((n) => n.role === 'landing')
+    .reduce((sum, n) => sum + (n.traffic_quota?.used_bytes ?? 0), 0);
 
   const isRuleNodeOffline = (r: ForwardRule) =>
     r.enabled &&
@@ -110,6 +118,11 @@ export function OverviewPage({
               ↑{formatBytes(data?.total_upload_bytes ?? 0)} / ↓
               {formatBytes(data?.total_download_bytes ?? 0)}
             </span>
+            {landingUsedBytes > 0 && (
+              <span className="text-[var(--text-secondary)]">
+                · 落地累计 {formatBytes(landingUsedBytes)}
+              </span>
+            )}
             {offlineNodes > 0 && (
               <span style={{ color: 'var(--err)' }} className="font-medium">
                 · {offlineNodes} 台离线
@@ -364,7 +377,7 @@ export function OverviewPage({
         </div>
 
         {loading && !data ? (
-          <TableSkeleton rows={3} cols={6} />
+          <TableSkeleton rows={3} cols={7} />
         ) : nodes.length === 0 ? (
           <EmptyState
             icon={<Server className="h-5 w-5" strokeWidth={1.75} />}
@@ -390,11 +403,18 @@ export function OverviewPage({
                   <th className="px-4 py-2.5 whitespace-nowrap">公网 / 专线内网 IP</th>
                   <th className="px-4 py-2.5 whitespace-nowrap">网卡 IPv4</th>
                   <th className="px-4 py-2.5 whitespace-nowrap">负载 (CPU / 内存)</th>
+                  <th className="px-4 py-2.5 whitespace-nowrap">实时速率 / 累计流量</th>
                   <th className="px-4 py-2.5 text-right whitespace-nowrap">连接 / 运行时长</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)] text-[13px]">
-                {nodes.map((n) => (
+                {nodes.map((n) => {
+                  const rate = nodeRateMap.get(n.id);
+                  const downBps = rate?.download_bps ?? 0;
+                  const upBps = rate?.upload_bps ?? 0;
+                  const quota = n.traffic_quota;
+                  const usedBytes = quota?.used_bytes ?? 0;
+                  return (
                   <tr key={n.id} className="hover:bg-[var(--bg-muted)]/60">
                     <td className="px-4 py-3">
                       <div className="flex items-center gap-2">
@@ -448,6 +468,28 @@ export function OverviewPage({
                         <span className="text-[var(--err)]">离线</span>
                       )}
                     </td>
+                    <td className="px-4 py-3 font-mono text-[12px] tabular whitespace-nowrap">
+                      {downBps > 0 || upBps > 0 ? (
+                        <div
+                          title={`↓ ${formatMbps(downBps)} / ↑ ${formatMbps(upBps)}`}
+                          className="space-x-1.5"
+                        >
+                          <span style={{ color: 'var(--ok)' }}>↓{formatRate(downBps)}</span>
+                          <span style={{ color: 'var(--accent-text)' }}>
+                            ↑{formatRate(upBps)}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[var(--text-muted)]">—</span>
+                      )}
+                      {usedBytes > 0 && (
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          {quota && quota.cycle !== 'unlimited' && quota.limit_bytes
+                            ? `${formatBytes(usedBytes)} / ${formatBytes(quota.limit_bytes)}`
+                            : `累计 ${formatBytes(usedBytes)}`}
+                        </div>
+                      )}
+                    </td>
                     <td className="px-4 py-3 text-right font-mono text-[12.5px] tabular">
                       <span>{n.active_connections}</span>
                       <span className="mx-1.5 text-[var(--text-muted)]">·</span>
@@ -456,7 +498,8 @@ export function OverviewPage({
                       </span>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

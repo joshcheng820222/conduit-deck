@@ -71,7 +71,7 @@ interface NodesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.5.0';
+const TARGET_NODE_VERSION = '1.5.1';
 const WS_DISCONNECTED_BADGE_TOOLTIP =
   'HTTP 心跳正常，但 WebSocket 控制通道未连接；远程终端、规则诊断与一键升级暂不可用，请重启节点服务或升级至 v1.3.1+';
 const WS_DISCONNECTED_ACTION_TOOLTIP =
@@ -652,11 +652,20 @@ export function NodesPage({
                       className="rounded-[3px] border px-2.5 py-2 font-mono text-[11px] tabular"
                     >
                       {n.traffic_quota.cycle === 'unlimited' ? (
-                        <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
-                          <span>流量额度 · 无限</span>
-                          <span className="text-[var(--text-primary)]">
-                            累计 {formatBytes(n.traffic_quota.used_bytes)}
-                          </span>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-[var(--text-secondary)]">
+                            <span>流量额度 · 无限</span>
+                            <span className="text-[var(--text-primary)]">
+                              累计 {formatBytes(n.traffic_quota.used_bytes)}
+                            </span>
+                          </div>
+                          {(n.traffic_quota.tx_bytes > 0 || n.traffic_quota.rx_bytes > 0) && (
+                            <div className="flex items-center justify-end gap-2 text-[10.5px] text-[var(--text-muted)]">
+                              <span>↑出 {formatBytes(n.traffic_quota.tx_bytes)}</span>
+                              <span>·</span>
+                              <span>↓入 {formatBytes(n.traffic_quota.rx_bytes)}</span>
+                            </div>
+                          )}
                         </div>
                       ) : (
                         <>
@@ -1035,7 +1044,7 @@ export function NodesPage({
                       ) : (
                         <span className="text-[var(--text-muted)]">节点离线</span>
                       )}
-                      {n.traffic_quota && n.traffic_quota.cycle !== 'unlimited' && (
+                      {n.traffic_quota && n.traffic_quota.cycle !== 'unlimited' ? (
                         <div className="mt-1 flex items-center gap-1.5 text-[11px]">
                           <span
                             className="font-semibold"
@@ -1051,7 +1060,14 @@ export function NodesPage({
                             {trafficCountModeShort(n.traffic_quota.count_mode)})
                           </span>
                         </div>
-                      )}
+                      ) : n.traffic_quota &&
+                        (n.traffic_quota.used_bytes > 0 || n.role === 'landing') ? (
+                        <div className="mt-1 text-[11px] text-[var(--text-muted)]">
+                          累计 {formatBytes(n.traffic_quota.used_bytes)} (↑
+                          {formatBytes(n.traffic_quota.tx_bytes)} / ↓
+                          {formatBytes(n.traffic_quota.rx_bytes)})
+                        </div>
+                      ) : null}
                       {n.listener_errors.length > 0 && (
                         <div className="mt-1 flex items-center gap-1 text-[11.5px] text-[var(--err)]">
                           <AlertTriangle className="h-3.5 w-3.5" strokeWidth={1.75} />

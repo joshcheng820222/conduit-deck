@@ -50,7 +50,7 @@ use crate::notifier::{
     mask_bot_token, normalize_report_times, parse_report_time, resolve_effective_report_times,
     TelegramNotifier,
 };
-use crate::telemetry::TrafficTelemetry;
+use crate::telemetry::{NicTrafficContext, TrafficTelemetry};
 
 const MAX_LOGIN_FAILURES: u32 = 5;
 const LOGIN_LOCKOUT_SECS: u64 = 60;
@@ -3862,6 +3862,48 @@ async fn node_config(
     Ok(Json(state.build_node_config(node.id).await?))
 }
 
+fn normalize_match_host(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if clean.is_empty() || matches!(clean.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return None;
+    }
+    Some(clean)
+}
+
+fn collect_rules_targeting_node(node: &Node, rules: &[ForwardRule]) -> HashSet<i64> {
+    let pub_host = normalize_match_host(&node.public_ip);
+    let priv_host = normalize_match_host(&node.private_ip);
+    let mut ids = HashSet::new();
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        let matched = rule.targets.iter().any(|t| {
+            if !t.enabled {
+                return false;
+            }
+            if t.landing_node_id == Some(node.id) {
+                return true;
+            }
+            if t.landing_node_id.is_none() {
+                if let Some(target_host) = normalize_match_host(&t.host) {
+                    return pub_host.as_deref() == Some(target_host.as_str())
+                        || priv_host.as_deref() == Some(target_host.as_str());
+                }
+            }
+            false
+        });
+        if matched {
+            ids.insert(rule.id);
+        }
+    }
+    ids
+}
+
 async fn node_report(
     NodeAuth(node): NodeAuth,
     State(state): State<AppState>,
@@ -3897,10 +3939,41 @@ async fn node_report(
         .db
         .record_node_traffic_delta(&node, rx_delta, tx_delta, source)
         .await?;
-    state
-        .telemetry
-        .record_node_report(node.id, &report.traffic, &applied)
-        .await;
+
+    let mut cached_rules: Option<Vec<ForwardRule>> = None;
+    let use_nic_live_rate =
+        node.role == NodeRole::Landing || report.landing_protocols.iter().any(|p| p.running);
+    if use_nic_live_rate {
+        if let (Some(nic_rx), Some(nic_tx)) = (report.nic_rx_delta, report.nic_tx_delta) {
+            let rules = state.db.list_rules().await?;
+            let targeting_rule_ids = collect_rules_targeting_node(&node, &rules);
+            cached_rules = Some(rules);
+            state
+                .telemetry
+                .record_node_report_with_nic(
+                    node.id,
+                    &report.traffic,
+                    &applied,
+                    Some(NicTrafficContext {
+                        rx_bytes: nic_rx,
+                        tx_bytes: nic_tx,
+                        targeting_rule_ids: &targeting_rule_ids,
+                    }),
+                )
+                .await;
+        } else {
+            state
+                .telemetry
+                .record_node_report_with_nic(node.id, &report.traffic, &applied, None)
+                .await;
+        }
+    } else {
+        state
+            .telemetry
+            .record_node_report_with_nic(node.id, &report.traffic, &applied, None)
+            .await;
+    }
+
     if let Some(health) = report.security_health.clone() {
         state
             .telemetry
@@ -3908,7 +3981,10 @@ async fn node_report(
             .await;
     }
     if !report.rule_latencies.is_empty() {
-        let rules = state.db.list_rules().await?;
+        let rules = match cached_rules {
+            Some(r) => r,
+            None => state.db.list_rules().await?,
+        };
         let mut entry_rule_ids = HashSet::new();
         let mut participating_rule_ids = HashSet::new();
         for r in rules {
@@ -6661,5 +6737,210 @@ mod tests {
         let synced_rule = state.db.get_rule(rule.id).await.unwrap().unwrap();
         assert_eq!(synced_rule.targets[0].port, 19443);
         assert_eq!(drain_config_changed(&mut rx_entry), 1);
+    }
+
+    #[tokio::test]
+    async fn landing_node_report_populates_live_rates_quota_and_avoids_relay_double_count() {
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("missing/ss-rust.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        let mk_req = |name: &str, role: NodeRole, pub_ip: &str| CreateNodeRequest {
+            name: name.into(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: pub_ip.into(),
+            private_ip: String::new(),
+            region: String::new(),
+            country: Some("JP".into()),
+            line_tag: String::new(),
+            port_range: "10000-20000".into(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+            blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
+        };
+
+        let (_, Json(entry_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("Entry-CN", NodeRole::Entry, "203.0.113.10")),
+        )
+        .await
+        .unwrap();
+        let (_, Json(landing_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("SoftBank-Landing", NodeRole::Landing, "45.67.89.10")),
+        )
+        .await
+        .unwrap();
+
+        let mk_report = |traffic: Vec<conduit_deck_shared::protocol::TrafficDelta>,
+                         nic_rx: u64,
+                         nic_tx: u64,
+                         conns: u32| {
+            NodeStatusReport {
+                node_version: "1.5.1".into(),
+                cpu_usage: 5.0,
+                mem_usage: 20.0,
+                active_connections: conns,
+                uptime_secs: 100,
+                interfaces: vec![],
+                listener_errors: vec![],
+                traffic,
+                occupied_tcp_ports: vec![],
+                occupied_udp_ports: vec![],
+                rule_latencies: vec![],
+                security_health: None,
+                terminal_disabled: false,
+                applied_revision: Some(1),
+                nic_rx_delta: Some(nic_rx),
+                nic_tx_delta: Some(nic_tx),
+                landing_protocols: vec![LandingProtocolSummary {
+                    protocol: LandingProtocolKind::Ss,
+                    installed: true,
+                    running: true,
+                    port: 8388,
+                    transport: Protocol::TcpUdp,
+                    detail: "ss".into(),
+                }],
+            }
+        };
+
+        // 1. Direct landing node traffic (no rules pointing to it yet)
+        let _ = node_report(
+            NodeAuth(landing_view.node.clone()),
+            State(state.clone()),
+            Json(mk_report(vec![], 50_000, 150_000, 4)),
+        )
+        .await
+        .unwrap();
+
+        let snap1 = live_traffic(AdminAuth, State(state.clone())).await.0;
+        assert_eq!(snap1.total_upload_bps, 30_000);
+        assert_eq!(snap1.total_download_bps, 10_000);
+        assert_eq!(
+            snap1.node_rates,
+            vec![conduit_deck_shared::protocol::NodeLiveRate {
+                node_id: landing_view.node.id,
+                upload_bps: 30_000,
+                download_bps: 10_000,
+            }]
+        );
+        let nodes_after_direct = list_nodes(AdminAuth, State(state.clone())).await.unwrap().0;
+        let sb = nodes_after_direct
+            .iter()
+            .find(|n| n.node.id == landing_view.node.id)
+            .unwrap();
+        assert_eq!(sb.traffic_quota.used_bytes, 200_000);
+        assert_eq!(sb.runtime.active_connections, 4);
+
+        // 2. Relayed rule (Entry -> Landing via landing_node_id): Entry and Landing both appear in node_rates,
+        // while total_upload_bps/total_download_bps match Entry's rule rate (no double-counting).
+        let (_, Json(landing_relayed)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("IIJ-Landing-Relayed", NodeRole::Landing, "45.67.89.11")),
+        )
+        .await
+        .unwrap();
+
+        let rule = create_rule_internal(
+            &state,
+            CreateRuleRequest {
+                name: "JP-SoftBank".into(),
+                enabled: true,
+                mode: RuleMode::Direct,
+                protocol: Protocol::Tcp,
+                entry_node_id: entry_view.node.id,
+                listen_port: Some(12000),
+                entry_outbound_ip: None,
+                exit_node_id: None,
+                ix_port: None,
+                exit_outbound_ip: None,
+                egress_node_id: None,
+                egress_port: None,
+                egress_outbound_ip: None,
+                egress_proxy_protocol: false,
+                entry_hops: vec![],
+                exit_hops: vec![],
+                ix_load_balance_strategy: LoadBalanceStrategy::First,
+                egress_stages: vec![],
+                targets: vec![RuleTarget {
+                    host: "45.67.89.11".into(),
+                    port: 8388,
+                    enabled: true,
+                    landing_node_id: Some(landing_relayed.node.id),
+                    landing_protocol: Some(LandingProtocolKind::Ss),
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol_send: conduit_deck_shared::models::ProxyProtocolVersion::Off,
+                ix_proxy_protocol: false,
+                rule_group: conduit_deck_shared::models::RuleGroup::WithLanding,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let _ = node_report(
+            NodeAuth(entry_view.node.clone()),
+            State(state.clone()),
+            Json(mk_report(
+                vec![conduit_deck_shared::protocol::TrafficDelta {
+                    rule_id: rule.id,
+                    upload: 10_000,
+                    download: 40_000,
+                }],
+                50_000,
+                50_000,
+                2,
+            )),
+        )
+        .await
+        .unwrap();
+        let _ = node_report(
+            NodeAuth(landing_relayed.node.clone()),
+            State(state.clone()),
+            Json(mk_report(vec![], 50_000, 50_000, 3)),
+        )
+        .await
+        .unwrap();
+
+        let snap2 = live_traffic(AdminAuth, State(state.clone())).await.0;
+        assert_eq!(snap2.total_upload_bps, 32_000);
+        assert_eq!(snap2.total_download_bps, 18_000);
+        assert_eq!(snap2.node_rates.len(), 3);
+        let relayed_rate = snap2
+            .node_rates
+            .iter()
+            .find(|r| r.node_id == landing_relayed.node.id)
+            .unwrap();
+        assert_eq!(relayed_rate.upload_bps, 10_000);
+        assert_eq!(relayed_rate.download_bps, 10_000);
     }
 }

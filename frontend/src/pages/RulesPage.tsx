@@ -50,7 +50,7 @@ import {
   getEgressStages,
   getEnabledStageNodes,
   getEntryHops,
-  getRuleNodeIds,
+  getRuleReferencedNodeIds,
   getRuleStages,
   isEgressStageKind,
   lbStrategyLabel,
@@ -705,7 +705,7 @@ export function RulesPage({
       if (countryFilter !== 'all' && ruleCountryMap.get(r.id) !== countryFilter) {
         return false;
       }
-      if (filterNid !== null && !getRuleNodeIds(r).includes(filterNid)) {
+      if (filterNid !== null && !getRuleReferencedNodeIds(r).includes(filterNid)) {
         return false;
       }
 

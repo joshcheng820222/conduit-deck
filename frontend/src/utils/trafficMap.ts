@@ -362,6 +362,7 @@ export function resolveSelectedNodeRuleBps({
   ruleRate,
   nodeRuleRateMap,
   hasNodeRuleTelemetry,
+  ipToNodeId,
 }: {
   rule: ForwardRule;
   nodeId: number;
@@ -369,6 +370,7 @@ export function resolveSelectedNodeRuleBps({
   ruleRate: RuleLiveRate | undefined;
   nodeRuleRateMap: Map<string, NodeRuleLiveRate>;
   hasNodeRuleTelemetry: boolean;
+  ipToNodeId?: Map<string, number>;
 }): number {
   const activeByStage: ActiveRuleStage[] = getRuleStages(rule)
     .map((st) => ({ st, eps: getEnabledStageNodes(st) }))
@@ -385,7 +387,34 @@ export function resolveSelectedNodeRuleBps({
       break;
     }
   }
-  if (stageIdx < 0 || epIdx < 0) return 0;
+
+  if (stageIdx >= 0 && epIdx >= 0) {
+    const stageRates = resolveRuleStageRates({
+      rule,
+      activeByStage,
+      nodeById,
+      ruleRate,
+      nodeRuleRateMap,
+      hasNodeRuleTelemetry,
+    });
+    const matched = stageRates[stageIdx]?.[epIdx];
+    return matched ? matched.upload_bps + matched.download_bps : 0;
+  }
+
+  if (!rule.enabled) return 0;
+  const enabledTargets = rule.targets.filter((t) => t.enabled);
+  if (enabledTargets.length === 0) return 0;
+
+  const resolvedIpMap = ipToNodeId ?? buildUniqueNodeIpIndex(Array.from(nodeById.values()));
+  const targetMatchesNode = (target: RuleTarget): boolean => {
+    if (target.landing_node_id === nodeId) return true;
+    if (target.landing_node_id !== undefined && target.landing_node_id !== null) {
+      return false;
+    }
+    const cleanHost = target.host.trim().replace(/^\[|\]$/g, '').toLowerCase();
+    return resolvedIpMap.get(cleanHost) === nodeId;
+  };
+  if (!enabledTargets.some(targetMatchesNode)) return 0;
 
   const stageRates = resolveRuleStageRates({
     rule,
@@ -395,8 +424,31 @@ export function resolveSelectedNodeRuleBps({
     nodeRuleRateMap,
     hasNodeRuleTelemetry,
   });
-  const matched = stageRates[stageIdx]?.[epIdx];
-  return matched ? matched.upload_bps + matched.download_bps : 0;
+  const lastStageIdx = activeByStage.length - 1;
+  const lastEps = activeByStage[lastStageIdx].eps;
+  const lastRates = stageRates[lastStageIdx];
+
+  let totalBps = 0;
+  lastEps.forEach((leafEp, leafIdx) => {
+    if (leafEp.node_id === nodeId) return;
+    const leafRate = lastRates[leafIdx] ?? ZERO_RATE;
+    const targetRates = allocateOutboundTargetRates({
+      targets: enabledTargets,
+      strategy: rule.load_balance_strategy,
+      leafRate,
+      ipToNodeId: resolvedIpMap,
+      nodeById,
+    });
+    enabledTargets.forEach((target, targetIdx) => {
+      if (targetMatchesNode(target)) {
+        const tr = targetRates[targetIdx];
+        if (tr) {
+          totalBps += tr.upload_bps + tr.download_bps;
+        }
+      }
+    });
+  });
+  return totalBps;
 }
 
 function isTargetNodeOffline(
@@ -847,6 +899,24 @@ export function buildTrafficMapGraph({
       lossPct: acc.worstLossPct,
       bowSign,
     });
+  }
+
+  for (const ep of endpointMap.values()) {
+    if (ep.kind === 'node' && ep.node?.role === 'landing' && ep.totalBps === 0) {
+      let inUp = 0;
+      let inDown = 0;
+      for (const arc of arcList) {
+        if (arc.toKey === ep.key && arc.totalBps > 0) {
+          inUp += arc.uploadBps;
+          inDown += arc.downloadBps;
+        }
+      }
+      if (inUp + inDown > 0) {
+        ep.uploadBps = inUp;
+        ep.downloadBps = inDown;
+        ep.totalBps = inUp + inDown;
+      }
+    }
   }
 
   return {

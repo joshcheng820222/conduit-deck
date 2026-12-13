@@ -13,6 +13,7 @@ const BUCKET_SECS: u64 = 5;
 const HISTORY_BUCKETS: usize = 120; // 10 minutes at 5s resolution
 const STALE_CUTOFF_SECS: i64 = 15;
 const LATENCY_STALE_SECS: i64 = 60;
+const NIC_IDLE_NOISE_FLOOR_BPS: u64 = 2_048;
 const HOP_HISTORY_INTERVAL_SECS: i64 = 10;
 const HOP_HISTORY_MAX_POINTS: usize = 720; // ~2 hours at 10s intervals
 const HOP_HISTORY_RETENTION_SECS: i64 = 7_200;
@@ -57,12 +58,27 @@ struct SecurityHealthEntry {
     updated_at: i64,
 }
 
+pub struct NicTrafficContext<'a> {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub targeting_rule_ids: &'a HashSet<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct LandingNicEntry {
+    rx_bps: u64,
+    tx_bps: u64,
+    targeting_rule_ids: Vec<i64>,
+    updated_at: i64,
+}
+
 #[derive(Default)]
 struct TelemetryInner {
     node_last_report_ts: HashMap<i64, i64>,
     node_rates: HashMap<i64, RateEntry>,
     node_rule_rates: HashMap<(i64, i64), RateEntry>,
     rule_entry_rates: HashMap<(i64, i64), RateEntry>,
+    landing_nic_rates: HashMap<i64, LandingNicEntry>,
     rule_latencies: HashMap<i64, LatencyEntry>,
     hop_latencies: HashMap<(i64, i64), HopLatencyEntry>,
     hop_latency_history: HashMap<(i64, i64), HopLatencyHistoryState>,
@@ -85,23 +101,54 @@ impl TrafficTelemetry {
     /// `all_deltas` reflects wire traffic traversing `node_id` (both Entry and Exit hops), while
     /// `applied_entry_deltas` only contains deltas accepted for the rule's entry node so rule
     /// rates and aggregate history do not double-count `ix_chain` paths.
+    #[allow(dead_code)]
     pub async fn record_node_report(
         &self,
         node_id: i64,
         all_deltas: &[TrafficDelta],
         applied_entry_deltas: &[TrafficDelta],
     ) {
-        let now_ts = Utc::now().timestamp();
-        self.record_node_report_at(now_ts, node_id, all_deltas, applied_entry_deltas)
+        self.record_node_report_with_nic(node_id, all_deltas, applied_entry_deltas, None)
             .await;
     }
 
+    pub async fn record_node_report_with_nic(
+        &self,
+        node_id: i64,
+        all_deltas: &[TrafficDelta],
+        applied_entry_deltas: &[TrafficDelta],
+        nic_ctx: Option<NicTrafficContext<'_>>,
+    ) {
+        let now_ts = Utc::now().timestamp();
+        self.record_node_report_with_nic_at(
+            now_ts,
+            node_id,
+            all_deltas,
+            applied_entry_deltas,
+            nic_ctx,
+        )
+        .await;
+    }
+
+    #[cfg(test)]
     async fn record_node_report_at(
         &self,
         now_ts: i64,
         node_id: i64,
         all_deltas: &[TrafficDelta],
         applied_entry_deltas: &[TrafficDelta],
+    ) {
+        self.record_node_report_with_nic_at(now_ts, node_id, all_deltas, applied_entry_deltas, None)
+            .await;
+    }
+
+    async fn record_node_report_with_nic_at(
+        &self,
+        now_ts: i64,
+        node_id: i64,
+        all_deltas: &[TrafficDelta],
+        applied_entry_deltas: &[TrafficDelta],
+        nic_ctx: Option<NicTrafficContext<'_>>,
     ) {
         let mut inner = self.inner.lock().await;
         let elapsed_secs = match inner.node_last_report_ts.get(&node_id) {
@@ -110,15 +157,65 @@ impl TrafficTelemetry {
         };
         inner.node_last_report_ts.insert(node_id, now_ts);
 
-        let (node_up_bytes, node_down_bytes) =
+        let (fwd_up_bytes, fwd_down_bytes) =
             all_deltas.iter().fold((0u64, 0u64), |(u, d), delta| {
                 (u.saturating_add(delta.upload), d.saturating_add(delta.download))
             });
+        let mut node_up_bps = fwd_up_bytes / elapsed_secs;
+        let mut node_down_bps = fwd_down_bytes / elapsed_secs;
+        let mut direct_up_bytes = 0u64;
+        let mut direct_down_bytes = 0u64;
+
+        if let Some(nic) = nic_ctx {
+            let fwd_total_bytes = fwd_up_bytes.saturating_add(fwd_down_bytes);
+            let extra_rx_bytes = nic.rx_bytes.saturating_sub(fwd_total_bytes);
+            let extra_tx_bytes = nic.tx_bytes.saturating_sub(fwd_total_bytes);
+            let extra_rx_bps = extra_rx_bytes / elapsed_secs;
+            let extra_tx_bps = extra_tx_bytes / elapsed_secs;
+            if extra_rx_bps.saturating_add(extra_tx_bps) >= NIC_IDLE_NOISE_FLOOR_BPS {
+                node_up_bps = node_up_bps.saturating_add(extra_tx_bps);
+                node_down_bps = node_down_bps.saturating_add(extra_rx_bps);
+                let targeting_rule_ids: Vec<i64> = nic.targeting_rule_ids.iter().copied().collect();
+                inner.landing_nic_rates.insert(
+                    node_id,
+                    LandingNicEntry {
+                        rx_bps: extra_rx_bps,
+                        tx_bps: extra_tx_bps,
+                        targeting_rule_ids,
+                        updated_at: now_ts,
+                    },
+                );
+                let relayed_bps: u64 = inner
+                    .rule_entry_rates
+                    .iter()
+                    .filter(|(&(rid, _), entry)| {
+                        now_ts - entry.updated_at <= STALE_CUTOFF_SECS
+                            && nic.targeting_rule_ids.contains(&rid)
+                    })
+                    .fold(0u64, |acc, (_, entry)| {
+                        acc.saturating_add(entry.upload_bps)
+                            .saturating_add(entry.download_bps)
+                    });
+                let covered_bps = relayed_bps.saturating_add(relayed_bps / 6);
+                let direct_tx_bps = extra_tx_bps.saturating_sub(covered_bps);
+                let direct_rx_bps = extra_rx_bps.saturating_sub(covered_bps);
+                if direct_tx_bps.saturating_add(direct_rx_bps) >= NIC_IDLE_NOISE_FLOOR_BPS {
+                    let covered_bytes = covered_bps.saturating_mul(elapsed_secs);
+                    direct_up_bytes = extra_tx_bytes.saturating_sub(covered_bytes);
+                    direct_down_bytes = extra_rx_bytes.saturating_sub(covered_bytes);
+                }
+            } else {
+                inner.landing_nic_rates.remove(&node_id);
+            }
+        } else {
+            inner.landing_nic_rates.remove(&node_id);
+        }
+
         inner.node_rates.insert(
             node_id,
             RateEntry {
-                upload_bps: node_up_bytes / elapsed_secs,
-                download_bps: node_down_bytes / elapsed_secs,
+                upload_bps: node_up_bps,
+                download_bps: node_down_bps,
                 updated_at: now_ts,
             },
         );
@@ -144,8 +241,8 @@ impl TrafficTelemetry {
         inner.rule_entry_rates.retain(|&(_, nid), _| nid != node_id);
 
         let mut rule_sums: HashMap<i64, (u64, u64)> = HashMap::new();
-        let mut bucket_up_bytes = 0u64;
-        let mut bucket_down_bytes = 0u64;
+        let mut bucket_up_bytes = direct_up_bytes;
+        let mut bucket_down_bytes = direct_down_bytes;
         for d in applied_entry_deltas {
             let entry = rule_sums.entry(d.rule_id).or_insert((0, 0));
             entry.0 = entry.0.saturating_add(d.upload);
@@ -192,12 +289,34 @@ impl TrafficTelemetry {
         inner
             .node_rule_rates
             .retain(|_, entry| now_ts - entry.updated_at <= STALE_CUTOFF_SECS);
+        inner
+            .landing_nic_rates
+            .retain(|_, entry| now_ts - entry.updated_at <= STALE_CUTOFF_SECS);
 
         let mut aggregated_rule_rates: HashMap<i64, (u64, u64)> = HashMap::new();
         for (&(rule_id, _), entry) in &inner.rule_entry_rates {
             let sums = aggregated_rule_rates.entry(rule_id).or_insert((0, 0));
             sums.0 = sums.0.saturating_add(entry.upload_bps);
             sums.1 = sums.1.saturating_add(entry.download_bps);
+        }
+
+        let mut direct_up_bps = 0u64;
+        let mut direct_down_bps = 0u64;
+        for entry in inner.landing_nic_rates.values() {
+            let relayed_bps: u64 = entry
+                .targeting_rule_ids
+                .iter()
+                .filter_map(|rid| aggregated_rule_rates.get(rid))
+                .fold(0u64, |acc, &(up, down)| {
+                    acc.saturating_add(up).saturating_add(down)
+                });
+            let covered_bps = relayed_bps.saturating_add(relayed_bps / 6);
+            let direct_tx = entry.tx_bps.saturating_sub(covered_bps);
+            let direct_rx = entry.rx_bps.saturating_sub(covered_bps);
+            if direct_tx.saturating_add(direct_rx) >= NIC_IDLE_NOISE_FLOOR_BPS {
+                direct_up_bps = direct_up_bps.saturating_add(direct_tx);
+                direct_down_bps = direct_down_bps.saturating_add(direct_rx);
+            }
         }
 
         let mut rule_rates: Vec<RuleLiveRate> = aggregated_rule_rates
@@ -236,10 +355,14 @@ impl TrafficTelemetry {
             .collect();
         node_rule_rates.sort_by_key(|r| (r.node_id, r.rule_id));
 
-        let total_upload_bps = rule_rates.iter().fold(0u64, |acc, r| acc.saturating_add(r.upload_bps));
+        let total_upload_bps = rule_rates
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.upload_bps))
+            .saturating_add(direct_up_bps);
         let total_download_bps = rule_rates
             .iter()
-            .fold(0u64, |acc, r| acc.saturating_add(r.download_bps));
+            .fold(0u64, |acc, r| acc.saturating_add(r.download_bps))
+            .saturating_add(direct_down_bps);
 
         // End at the most recent completed 5s bucket so the trailing edge never dips mid-bucket.
         let end_bucket = ((now_ts.div_euclid(BUCKET_SECS as i64)) - 1) * BUCKET_SECS as i64;
@@ -1019,5 +1142,212 @@ mod tests {
         // Stale entries expire after >15s (2001 + 16 = 2017)
         let expired = telemetry.snapshot_at(2_017).await;
         assert!(expired.node_rule_rates.is_empty());
+    }
+
+    #[tokio::test]
+    async fn landing_nic_traffic_populates_direct_rates_history_and_filters_idle_noise() {
+        let telemetry = TrafficTelemetry::new();
+        let no_rules = HashSet::new();
+
+        // 1. Sub-threshold idle chatter (< 2048 B/s combined over 5s = < 10_240 bytes) is filtered to 0.
+        telemetry
+            .record_node_report_with_nic_at(
+                1_000,
+                99,
+                &[],
+                &[],
+                Some(NicTrafficContext {
+                    rx_bytes: 3_000,
+                    tx_bytes: 3_000,
+                    targeting_rule_ids: &no_rules,
+                }),
+            )
+            .await;
+        let idle_snap = telemetry.snapshot_at(1_005).await;
+        assert!(idle_snap.node_rates.is_empty());
+        assert_eq!(idle_snap.total_upload_bps, 0);
+        assert_eq!(idle_snap.total_download_bps, 0);
+
+        // 2. Direct proxy traffic on landing node: 5s later, RX=25_000 (5_000 B/s), TX=75_000 (15_000 B/s).
+        telemetry
+            .record_node_report_with_nic_at(
+                1_005,
+                99,
+                &[],
+                &[],
+                Some(NicTrafficContext {
+                    rx_bytes: 25_000,
+                    tx_bytes: 75_000,
+                    targeting_rule_ids: &no_rules,
+                }),
+            )
+            .await;
+        let active_snap = telemetry.snapshot_at(1_010).await;
+        assert_eq!(
+            active_snap.node_rates,
+            vec![NodeLiveRate {
+                node_id: 99,
+                upload_bps: 15_000,
+                download_bps: 5_000,
+            }]
+        );
+        assert_eq!(active_snap.total_upload_bps, 15_000);
+        assert_eq!(active_snap.total_download_bps, 5_000);
+        let last_bucket = active_snap.history.last().unwrap();
+        assert_eq!(last_bucket.ts, 1_005);
+        assert_eq!(last_bucket.upload_bps, 15_000);
+        assert_eq!(last_bucket.download_bps, 5_000);
+
+        // 3. Returning to idle chatter clears node_rates and totals immediately.
+        telemetry
+            .record_node_report_with_nic_at(
+                1_010,
+                99,
+                &[],
+                &[],
+                Some(NicTrafficContext {
+                    rx_bytes: 1_000,
+                    tx_bytes: 1_000,
+                    targeting_rule_ids: &no_rules,
+                }),
+            )
+            .await;
+        let cleared = telemetry.snapshot_at(1_012).await;
+        assert!(cleared.node_rates.is_empty());
+        assert_eq!(cleared.total_upload_bps, 0);
+        assert_eq!(cleared.total_download_bps, 0);
+
+        // 4. Stale landing entry expires after >15s.
+        telemetry
+            .record_node_report_with_nic_at(
+                2_000,
+                99,
+                &[],
+                &[],
+                Some(NicTrafficContext {
+                    rx_bytes: 50_000,
+                    tx_bytes: 50_000,
+                    targeting_rule_ids: &no_rules,
+                }),
+            )
+            .await;
+        assert_eq!(telemetry.snapshot_at(2_015).await.node_rates.len(), 1);
+        let expired = telemetry.snapshot_at(2_016).await;
+        assert!(expired.node_rates.is_empty());
+        assert_eq!(expired.total_upload_bps, 0);
+        assert_eq!(expired.total_download_bps, 0);
+    }
+
+    #[tokio::test]
+    async fn landing_nic_dedups_relayed_traffic_and_counts_only_direct_excess() {
+        let telemetry = TrafficTelemetry::new();
+        let targeting: HashSet<i64> = [10].into_iter().collect();
+
+        // Scenario A: Landing reports BEFORE Entry on first tick -> snapshot still avoids double-counting totals.
+        telemetry
+            .record_node_report_with_nic_at(
+                1_000,
+                20,
+                &[],
+                &[],
+                Some(NicTrafficContext {
+                    rx_bytes: 100_000,
+                    tx_bytes: 100_000,
+                    targeting_rule_ids: &targeting,
+                }),
+            )
+            .await;
+        telemetry
+            .record_node_report_at(
+                1_001,
+                1,
+                &[delta(10, 20_000, 80_000)],
+                &[delta(10, 20_000, 80_000)],
+            )
+            .await;
+        let out_of_order = telemetry.snapshot_at(1_004).await;
+        assert_eq!(out_of_order.total_upload_bps, 4_000);
+        assert_eq!(out_of_order.total_download_bps, 16_000);
+        assert_eq!(
+            out_of_order.node_rates,
+            vec![
+                NodeLiveRate {
+                    node_id: 1,
+                    upload_bps: 4_000,
+                    download_bps: 16_000,
+                },
+                NodeLiveRate {
+                    node_id: 20,
+                    upload_bps: 20_000,
+                    download_bps: 20_000,
+                },
+            ]
+        );
+
+        // Scenario B: Next tick (t=1_005 Landing, t=1_006 Entry) -> rule_entry_rates is fresh, so neither totals nor history double-count.
+        telemetry
+            .record_node_report_with_nic_at(
+                1_005,
+                20,
+                &[],
+                &[],
+                Some(NicTrafficContext {
+                    rx_bytes: 105_000,
+                    tx_bytes: 105_000,
+                    targeting_rule_ids: &targeting,
+                }),
+            )
+            .await;
+        telemetry
+            .record_node_report_at(
+                1_006,
+                1,
+                &[delta(10, 20_000, 80_000)],
+                &[delta(10, 20_000, 80_000)],
+            )
+            .await;
+        let steady = telemetry.snapshot_at(1_010).await;
+        assert_eq!(steady.total_upload_bps, 4_000);
+        assert_eq!(steady.total_download_bps, 16_000);
+        let steady_bucket = steady.history.last().unwrap();
+        assert_eq!(steady_bucket.ts, 1_005);
+        assert_eq!(steady_bucket.upload_bps, 4_000);
+        assert_eq!(steady_bucket.download_bps, 16_000);
+
+        // Scenario C: Mixed traffic (relayed 20_000 B/s -> covered_bps 23_333 B/s, plus direct traffic pushing NIC to 40_000 B/s).
+        // Entry at t=2_000 reports 20_000 up + 80_000 down (4_000 + 16_000 = 20_000 B/s).
+        // Landing at t=2_001 reports 200_000 RX & 200_000 TX over 5s = 40_000 B/s each.
+        // Excess = 40_000 - 23_333 = 16_667 B/s -> added on top of Entry's 4_000 / 16_000.
+        let telemetry_mixed = TrafficTelemetry::new();
+        telemetry_mixed
+            .record_node_report_at(
+                2_000,
+                1,
+                &[delta(10, 20_000, 80_000)],
+                &[delta(10, 20_000, 80_000)],
+            )
+            .await;
+        telemetry_mixed
+            .record_node_report_with_nic_at(
+                2_001,
+                20,
+                &[],
+                &[],
+                Some(NicTrafficContext {
+                    rx_bytes: 200_000,
+                    tx_bytes: 200_000,
+                    targeting_rule_ids: &targeting,
+                }),
+            )
+            .await;
+        let mixed = telemetry_mixed.snapshot_at(2_005).await;
+        // covered_bps = 20_000 + 20_000 / 6 = 23_333; excess = 40_000 - 23_333 = 16_667.
+        assert_eq!(mixed.total_upload_bps, 4_000 + 16_667);
+        assert_eq!(mixed.total_download_bps, 16_000 + 16_667);
+        let mixed_bucket = mixed.history.last().unwrap();
+        assert_eq!(mixed_bucket.ts, 2_000);
+        // Entry (20_000, 80_000) + Landing excess (200_000 - 23_333*5 = 83_335) -> /5
+        assert_eq!(mixed_bucket.upload_bps, (20_000 + 83_335) / 5);
+        assert_eq!(mixed_bucket.download_bps, (80_000 + 83_335) / 5);
     }
 }

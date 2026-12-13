@@ -179,6 +179,19 @@ export function getRuleNodeIds(rule: ForwardRule): number[] {
   return out;
 }
 
+export function getRuleReferencedNodeIds(rule: ForwardRule): number[] {
+  const out = getRuleNodeIds(rule);
+  const seen = new Set<number>(out);
+  for (const target of rule.targets) {
+    const nid = target.landing_node_id;
+    if (typeof nid === 'number' && nid > 0 && !seen.has(nid)) {
+      seen.add(nid);
+      out.push(nid);
+    }
+  }
+  return out;
+}
+
 export function lbStrategyLabel(strategy: LoadBalanceStrategy | undefined): string {
   switch (strategy) {
     case 'smart':
