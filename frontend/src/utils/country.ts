@@ -144,10 +144,24 @@ export function getCountryMeta(code?: string | null): CountryPreset | null {
   );
 }
 
+/**
+ * Plain-text flag for OS-rendered strings (like native <select><option> and title tooltips),
+ * where Mainland China Apple/Windows/Android devices strip or mask TW. Falls back to WS cleanly.
+ */
+export function countryTextFlag(codeOrFlag?: string | null): string {
+  const raw = (codeOrFlag ?? '').trim();
+  if (!raw) return '';
+  if (raw === '🇹🇼' || normalizeCountryCode(raw) === 'TW') {
+    return '🇼🇸';
+  }
+  const meta = getCountryMeta(raw);
+  return meta?.flag ?? countryCodeToFlag(raw);
+}
+
 export function formatCountryBadge(code?: string | null, fallback = ''): string {
   const meta = getCountryMeta(code);
   if (!meta) return fallback;
-  return `${meta.flag} ${meta.name}`;
+  return `${countryTextFlag(meta.code)} ${meta.name}`;
 }
 
 export function defaultCountryForRole(role: NodeRole): string {

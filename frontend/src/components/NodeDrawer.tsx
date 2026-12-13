@@ -17,9 +17,11 @@ import { Badge, ConfirmDialog, CopyButton, Drawer } from './ui';
 import {
   ALL_COUNTRY_PRESETS,
   PRIMARY_COUNTRY_PRESETS,
+  countryTextFlag,
   defaultCountryForRole,
   normalizeCountryCode,
 } from '../utils/country';
+import { CountryFlag } from './CountryFlag';
 import {
   LANDING_PROTOCOL_META,
   LANDING_PROTOCOL_ORDER,
@@ -950,24 +952,27 @@ export function NodeDrawer({
                 <Globe className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
                 所属国家 / 地区{role === 'entry' ? '（前置入口默认中国，用于国家专线匹配）' : '（用于在专线规则中按国家快捷筛建）'}
               </label>
-              <select
-                className="rd-input !w-auto !py-1 !px-2 !text-[12px]"
-                value={country}
-                onChange={(e) => {
-                  setCountryTouched(true);
-                  setCountry(e.target.value);
-                }}
-              >
-                <option value="">未设置</option>
-                {ALL_COUNTRY_PRESETS.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.flag} {c.name} ({c.code})
-                  </option>
-                ))}
-                {country && !ALL_COUNTRY_PRESETS.some((c) => c.code === country) && (
-                  <option value={country}>{country}</option>
-                )}
-              </select>
+              <div className="flex items-center gap-2">
+                {country && <CountryFlag code={country} className="text-[14px]" />}
+                <select
+                  className="rd-input !w-auto !py-1 !px-2 !text-[12px]"
+                  value={country}
+                  onChange={(e) => {
+                    setCountryTouched(true);
+                    setCountry(e.target.value);
+                  }}
+                >
+                  <option value="">未设置</option>
+                  {ALL_COUNTRY_PRESETS.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {countryTextFlag(c.code)} {c.name} ({c.code})
+                    </option>
+                  ))}
+                  {country && !ALL_COUNTRY_PRESETS.some((c) => c.code === country) && (
+                    <option value={country}>{country}</option>
+                  )}
+                </select>
+              </div>
             </div>
             <div className="flex flex-wrap gap-1.5">
               {PRIMARY_COUNTRY_PRESETS.map((preset) => {
@@ -987,7 +992,7 @@ export function NodeDrawer({
                     }}
                     className="inline-flex items-center gap-1.5 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
                   >
-                    <span>{preset.flag}</span>
+                    <CountryFlag code={preset.code} flag={preset.flag} />
                     <span>{preset.name}</span>
                   </button>
                 );

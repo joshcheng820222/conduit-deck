@@ -21,6 +21,7 @@ import type {
   NodeView,
 } from '../api/types';
 import { formatCountryBadge, resolveNodeCountry } from '../utils/country';
+import { CountryLabel } from './CountryFlag';
 import {
   LANDING_PROTOCOL_META,
   LANDING_PROTOCOL_ORDER,
@@ -134,7 +135,8 @@ export function LandingProtocolsDrawer({
 
   if (!node) return null;
 
-  const countryBadge = formatCountryBadge(resolveNodeCountry(node));
+  const nodeCountry = resolveNodeCountry(node);
+  const countryBadge = formatCountryBadge(nodeCountry);
   const detailMap = new Map<LandingProtocolKind, LandingProtocolDetail>();
   for (const item of state?.protocols ?? []) {
     detailMap.set(item.protocol, item);
@@ -344,7 +346,11 @@ export function LandingProtocolsDrawer({
             className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] border px-3 py-2.5 text-[12px]"
           >
             <div className="flex flex-wrap items-center gap-2">
-              {countryBadge && <Badge tone="neutral">{countryBadge}</Badge>}
+              {nodeCountry && (
+                <Badge tone="neutral">
+                  <CountryLabel code={nodeCountry} />
+                </Badge>
+              )}
               <span className="font-mono text-[var(--text-primary)]">
                 {node.public_ip || node.private_ip || '未填 IP'}
               </span>

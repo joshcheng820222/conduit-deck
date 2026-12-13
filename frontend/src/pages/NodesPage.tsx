@@ -48,7 +48,8 @@ import {
   nodeServiceName,
 } from '../utils/deploy';
 import { parseSemverSupportsBlockedProtocols } from '../utils/ruleHops';
-import { formatCountryBadge, resolveNodeCountry } from '../utils/country';
+import { resolveNodeCountry } from '../utils/country';
+import { CountryLabel } from '../components/CountryFlag';
 import { LANDING_PROTOCOL_META } from '../utils/landingShare';
 import { TerminalModal } from '../components/TerminalModal';
 import {
@@ -438,7 +439,7 @@ export function NodesPage({
               n.online &&
               blockedList.length > 0 &&
               !parseSemverSupportsBlockedProtocols(n.node_version);
-            const countryLabel = formatCountryBadge(resolveNodeCountry(n));
+            const nodeCountry = resolveNodeCountry(n);
             const landingInstalled = (n.landing_protocols ?? []).filter((p) => p.installed);
             const showLandingAction = n.role === 'landing' || landingInstalled.length > 0;
 
@@ -468,7 +469,11 @@ export function NodesPage({
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1">
                         <Badge tone={roleBadgeTone(n.role)}>{roleLabel(n.role)}</Badge>
-                        {countryLabel && <Badge tone="neutral">{countryLabel}</Badge>}
+                        {nodeCountry && (
+                          <Badge tone="neutral">
+                            <CountryLabel code={nodeCountry} />
+                          </Badge>
+                        )}
                         {n.ip_stack === 'ipv6' ? (
                           <Badge tone="neutral">IPv6</Badge>
                         ) : n.ip_stack === 'dual' ? (
@@ -873,7 +878,7 @@ export function NodesPage({
                   n.online &&
                   blockedList.length > 0 &&
                   !parseSemverSupportsBlockedProtocols(n.node_version);
-                const countryLabel = formatCountryBadge(resolveNodeCountry(n));
+                const nodeCountry = resolveNodeCountry(n);
                 const landingInstalled = (n.landing_protocols ?? []).filter((p) => p.installed);
                 const showLandingAction = n.role === 'landing' || landingInstalled.length > 0;
 
@@ -894,7 +899,15 @@ export function NodesPage({
                         </span>
                       </div>
                       <div className="mt-0.5 pl-4 text-[12px] text-[var(--text-muted)] whitespace-nowrap">
-                        {countryLabel ? `${countryLabel}${n.region ? ` · ${n.region}` : ''}` : n.region || '未填地区'} · 端口 {n.port_range}
+                        {nodeCountry ? (
+                          <span className="inline-flex items-center gap-1">
+                            <CountryLabel code={nodeCountry} />
+                            {n.region ? ` · ${n.region}` : ''}
+                          </span>
+                        ) : (
+                          n.region || '未填地区'
+                        )}{' '}
+                        · 端口 {n.port_range}
                       </div>
                     </td>
 

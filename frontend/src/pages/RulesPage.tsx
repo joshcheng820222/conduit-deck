@@ -58,10 +58,10 @@ import {
   ruleTopologyBadgeLabel,
 } from '../utils/ruleHops';
 import {
-  formatCountryBadge,
   getDedicatedLineCountryPresets,
   resolveRuleDestinationCountry,
 } from '../utils/country';
+import { CountryFlag, CountryLabel } from '../components/CountryFlag';
 import {
   LANDING_PROTOCOL_META,
   buildLandingClientConfigs,
@@ -1153,7 +1153,7 @@ export function RulesPage({
               }}
               className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
             >
-              <span>{preset.flag}</span>
+              <CountryFlag code={preset.code} flag={preset.flag} />
               <span>{preset.name}专线</span>
               <span className="font-mono text-[11px] opacity-80">({cnt})</span>
             </button>
@@ -1388,7 +1388,7 @@ export function RulesPage({
                       const enabledTargets = rule.targets.filter((t) => t.enabled);
 
                       const checked = validSelectedIds.has(rule.id);
-                      const destCountryBadge = formatCountryBadge(ruleCountryMap.get(rule.id));
+                      const destCountry = ruleCountryMap.get(rule.id);
                       const hasManagedLanding = rule.targets.some(
                         (t) => t.landing_node_id && t.landing_protocol,
                       );
@@ -1436,7 +1436,11 @@ export function RulesPage({
                                 {ruleTopologyBadgeLabel(rule)}
                               </Badge>
                               <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
-                              {destCountryBadge && <Badge tone="neutral">{destCountryBadge}</Badge>}
+                              {destCountry && (
+                                <Badge tone="neutral">
+                                  <CountryLabel code={destCountry} />
+                                </Badge>
+                              )}
                               {rule.remark && (
                                 <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[160px]">
                                   {rule.remark}

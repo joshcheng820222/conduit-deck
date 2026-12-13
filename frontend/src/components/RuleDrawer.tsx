@@ -19,12 +19,13 @@ import type {
 } from '../api/types';
 import { RULE_GROUP_OPTIONS, roleLabel } from '../utils/format';
 import {
-  formatCountryBadge,
+  countryTextFlag,
   getCountryMeta,
   getDedicatedLineCountryPresets,
   normalizeCountryCode,
   resolveNodeCountry,
 } from '../utils/country';
+import { CountryFlag, CountryLabel } from './CountryFlag';
 import {
   LANDING_PROTOCOL_META,
   recommendedRuleProtocolForLanding,
@@ -259,7 +260,7 @@ function HopEndpointList({
                         const cMeta = getCountryMeta(resolveNodeCountry(n));
                         return (
                           <option key={n.id} value={n.id}>
-                            {cMeta ? `${cMeta.flag} ` : ''}
+                            {cMeta ? `${countryTextFlag(cMeta.code)} ` : ''}
                             {showRoleLabel ? `[${roleLabel(n.role)}] ` : ''}
                             {n.name} (
                             {(preferPrivateAddr
@@ -1190,7 +1191,7 @@ export function RuleDrawer({
                   }}
                   className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
                 >
-                  <span>{preset.flag}</span>
+                  <CountryFlag code={preset.code} flag={preset.flag} />
                   <span>{preset.name}专线</span>
                 </button>
               );
@@ -1731,7 +1732,7 @@ export function RuleDrawer({
               </div>
               <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
                 {landingCandidates.map((ln) => {
-                  const flagBadge = formatCountryBadge(resolveNodeCountry(ln));
+                  const lnCountry = resolveNodeCountry(ln);
                   const installed = (ln.landing_protocols ?? []).filter((p) => p.installed);
                   return (
                     <div
@@ -1740,9 +1741,14 @@ export function RuleDrawer({
                       className="flex flex-wrap items-center justify-between gap-2 rounded-[2px] border bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px]"
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="font-medium text-[var(--text-primary)] truncate">
-                          {flagBadge ? `${flagBadge} · ` : ''}
-                          {ln.name}
+                        <span className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)] truncate">
+                          {lnCountry && (
+                            <>
+                              <CountryLabel code={lnCountry} />
+                              <span>·</span>
+                            </>
+                          )}
+                          <span>{ln.name}</span>
                         </span>
                         <span className="font-mono text-[11px] text-[var(--text-muted)]">
                           {ln.public_ip || ln.private_ip || '未填 IP'}
@@ -1807,9 +1813,7 @@ export function RuleDrawer({
               const linkedNode = target.landing_node_id
                 ? nodeMap.get(target.landing_node_id)
                 : undefined;
-              const linkedCountry = linkedNode
-                ? formatCountryBadge(resolveNodeCountry(linkedNode))
-                : '';
+              const linkedCountry = linkedNode ? resolveNodeCountry(linkedNode) : '';
               return (
                 <div key={idx} className="space-y-1">
                   <div className="flex items-center gap-2">
@@ -1874,11 +1878,14 @@ export function RuleDrawer({
                   {target.landing_node_id && (
                     <div className="flex items-center gap-2 pl-6 text-[11px]">
                       <Badge tone="accent" className="font-mono">
-                        已关联落地：{linkedCountry ? `${linkedCountry} ` : ''}
-                        {linkedNode?.name ?? `节点 #${target.landing_node_id}`}
-                        {target.landing_protocol
-                          ? ` · ${LANDING_PROTOCOL_META[target.landing_protocol].shortLabel}`
-                          : ''}
+                        <span>已关联落地：</span>
+                        {linkedCountry && <CountryLabel code={linkedCountry} />}
+                        <span>
+                          {linkedNode?.name ?? `节点 #${target.landing_node_id}`}
+                          {target.landing_protocol
+                            ? ` · ${LANDING_PROTOCOL_META[target.landing_protocol].shortLabel}`
+                            : ''}
+                        </span>
                       </Badge>
                       <button
                         type="button"

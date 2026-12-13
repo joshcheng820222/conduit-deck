@@ -954,4 +954,9 @@ test('country defaults apply CN only to entry and landingShare rewrites endpoint
     { serverHost: '203.0.113.88', serverPort: 21820, tag: 'JP-WG' },
   );
   assert.ok(wgConfigs.wgPeers?.[0]?.conf.includes('Endpoint = 203.0.113.88:21820'));
+  assert.equal(country.countryTextFlag('TW'), '🇼🇸');
+  assert.equal(country.countryTextFlag('🇹🇼'), '🇼🇸');
+  assert.equal(country.countryTextFlag('JP'), '🇯🇵');
+  assert.equal(country.formatCountryBadge('TW'), '🇼🇸 台湾');
+  assert.equal(country.normalizeCountryCode('🇹🇼'), 'TW');
 });

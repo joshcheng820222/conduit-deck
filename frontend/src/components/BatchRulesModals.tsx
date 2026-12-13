@@ -15,7 +15,7 @@ import type {
   RuleTarget,
 } from '../api/types';
 import { RULE_GROUP_OPTIONS, roleLabel } from '../utils/format';
-import { getCountryMeta, resolveNodeCountry } from '../utils/country';
+import { countryTextFlag, resolveNodeCountry } from '../utils/country';
 import { MAX_EXTRA_EGRESS_STAGES } from '../utils/ruleHops';
 import { Badge, Drawer } from './ui';
 
@@ -634,10 +634,10 @@ export function BatchImportDrawer({
                 >
                   <option value={0}>请选择入口节点</option>
                   {entryOptions.map((n) => {
-                    const cMeta = getCountryMeta(resolveNodeCountry(n));
+                    const cFlag = countryTextFlag(resolveNodeCountry(n));
                     return (
                       <option key={n.id} value={n.id}>
-                        {cMeta ? `${cMeta.flag} ` : ''}
+                        {cFlag ? `${cFlag} ` : ''}
                         {mode === 'direct' ? `[${roleLabel(n.role)}] ` : ''}
                         {n.name} ({n.online ? '在线' : '离线'})
                       </option>
@@ -1016,10 +1016,10 @@ export function BatchSwitchNodesModal({
             >
               <option value="keep">— 保持原入口节点不变 —</option>
               {entryCandidates.map((n) => {
-                const cMeta = getCountryMeta(resolveNodeCountry(n));
+                const cFlag = countryTextFlag(resolveNodeCountry(n));
                 return (
                   <option key={n.id} value={String(n.id)}>
-                    {cMeta ? `${cMeta.flag} ` : ''}[{roleLabel(n.role)}] {n.name} (
+                    {cFlag ? `${cFlag} ` : ''}[{roleLabel(n.role)}] {n.name} (
                     {n.public_ip || n.private_ip || '无地址'})
                   </option>
                 );
@@ -1065,10 +1065,10 @@ export function BatchSwitchNodesModal({
             >
               <option value="keep">— 保持原 IX 出口不变 —</option>
               {exitCandidates.map((n) => {
-                const cMeta = getCountryMeta(resolveNodeCountry(n));
+                const cFlag = countryTextFlag(resolveNodeCountry(n));
                 return (
                   <option key={n.id} value={String(n.id)}>
-                    {cMeta ? `${cMeta.flag} ` : ''}[IX 出口] {n.name} (
+                    {cFlag ? `${cFlag} ` : ''}[IX 出口] {n.name} (
                     {n.private_ip || n.public_ip || '无地址'})
                   </option>
                 );
@@ -1115,10 +1115,10 @@ export function BatchSwitchNodesModal({
               <option value="keep">— 保持原出口跳设置不变 —</option>
               <option value="clear">✕ 移除独立出口跳（改由上一跳直连最终目标）</option>
               {egressCandidates.map((n) => {
-                const cMeta = getCountryMeta(resolveNodeCountry(n));
+                const cFlag = countryTextFlag(resolveNodeCountry(n));
                 return (
                   <option key={n.id} value={String(n.id)}>
-                    {cMeta ? `${cMeta.flag} ` : ''}[{roleLabel(n.role)}] {n.name} (
+                    {cFlag ? `${cFlag} ` : ''}[{roleLabel(n.role)}] {n.name} (
                     {n.public_ip || n.private_ip || '无地址'})
                   </option>
                 );

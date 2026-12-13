@@ -19,7 +19,8 @@ import type {
   RulePrefill,
 } from '../api/types';
 import { protocolLabel, roleBadgeTone, roleLabel } from '../utils/format';
-import { formatCountryBadge, normalizeCountryCode, resolveNodeCountry } from '../utils/country';
+import { normalizeCountryCode, resolveNodeCountry } from '../utils/country';
+import { CountryLabel } from '../components/CountryFlag';
 import { Badge, EmptyState } from '../components/ui';
 
 interface LookingGlassPageProps {
@@ -468,9 +469,9 @@ export function LookingGlassPage({
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-1 pl-5">
                             <Badge tone={roleBadgeTone(n.role)}>{roleLabel(n.role)}</Badge>
-                            {formatCountryBadge(resolveNodeCountry(n)) && (
+                            {resolveNodeCountry(n) && (
                               <Badge tone="neutral">
-                                {formatCountryBadge(resolveNodeCountry(n))}
+                                <CountryLabel code={resolveNodeCountry(n)} />
                               </Badge>
                             )}
                             {n.region && <Badge tone="neutral">{n.region}</Badge>}
@@ -571,8 +572,10 @@ export function LookingGlassPage({
                             <Badge tone={roleBadgeTone(item.node_role)}>
                               {roleLabel(item.node_role)}
                             </Badge>
-                            {formatCountryBadge(item.node_country) && (
-                              <Badge tone="neutral">{formatCountryBadge(item.node_country)}</Badge>
+                            {item.node_country && (
+                              <Badge tone="neutral">
+                                <CountryLabel code={item.node_country} />
+                              </Badge>
                             )}
                             {item.node_region && (
                               <span className="text-[11.5px] text-[var(--text-muted)]">
