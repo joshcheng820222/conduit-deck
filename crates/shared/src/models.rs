@@ -9,6 +9,7 @@ pub enum NodeRole {
     Relay,
     Egress,
     OverseasDirect,
+    Landing,
 }
 
 impl NodeRole {
@@ -19,6 +20,7 @@ impl NodeRole {
             Self::Relay => "relay",
             Self::Egress => "egress",
             Self::OverseasDirect => "overseas_direct",
+            Self::Landing => "landing",
         }
     }
 
@@ -28,6 +30,7 @@ impl NodeRole {
             "relay" => Self::Relay,
             "egress" => Self::Egress,
             "overseas_direct" => Self::OverseasDirect,
+            "landing" => Self::Landing,
             _ => Self::Entry,
         }
     }
@@ -35,6 +38,642 @@ impl NodeRole {
     pub fn supports_blocked_protocols(self) -> bool {
         matches!(self, Self::Exit | Self::Egress)
     }
+
+    pub fn is_exit_category(self) -> bool {
+        matches!(self, Self::Exit | Self::Egress | Self::Landing)
+    }
+}
+
+pub fn normalize_country_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(code) = match_flag_emoji_country(trimmed) {
+        return code.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "cn" | "chn" | "prc" | "china" => Some("CN"),
+        "hk" | "hkg" | "hong kong" | "hongkong" => Some("HK"),
+        "jp" | "jpn" | "japan" => Some("JP"),
+        "sg" | "sgp" | "singapore" => Some("SG"),
+        "us" | "usa" | "united states" | "america" => Some("US"),
+        "de" | "deu" | "germany" => Some("DE"),
+        "tw" | "twn" | "taiwan" => Some("TW"),
+        "kr" | "kor" | "korea" | "south korea" => Some("KR"),
+        "gb" | "uk" | "gbr" | "united kingdom" => Some("GB"),
+        "nl" | "nld" | "netherlands" => Some("NL"),
+        "fr" | "fra" | "france" => Some("FR"),
+        "it" | "ita" | "italy" => Some("IT"),
+        "au" | "aus" | "australia" => Some("AU"),
+        "ca" | "can" | "canada" => Some("CA"),
+        "mo" | "mac" | "macau" | "macao" => Some("MO"),
+        "my" | "mys" | "malaysia" => Some("MY"),
+        "th" | "tha" | "thailand" => Some("TH"),
+        "vn" | "vnm" | "vietnam" => Some("VN"),
+        "ph" | "phl" | "philippines" => Some("PH"),
+        "id" | "idn" | "indonesia" => Some("ID"),
+        "in" | "ind" | "india" => Some("IN"),
+        "tr" | "tur" | "turkey" => Some("TR"),
+        "ch" | "che" | "switzerland" => Some("CH"),
+        "se" | "swe" | "sweden" => Some("SE"),
+        "pl" | "pol" | "poland" => Some("PL"),
+        "at" | "aut" | "austria" => Some("AT"),
+        "ae" | "are" | "uae" => Some("AE"),
+        "br" | "bra" | "brazil" => Some("BR"),
+        "nz" | "nzl" | "new zealand" => Some("NZ"),
+        "ru" | "rus" | "russia" => Some("RU"),
+        _ => match trimmed {
+            "中国" | "中国大陆" | "内地" => Some("CN"),
+            "香港" | "中国香港" => Some("HK"),
+            "日本" => Some("JP"),
+            "新加坡" | "狮城" => Some("SG"),
+            "美国" => Some("US"),
+            "德国" => Some("DE"),
+            "台湾" | "台灣" | "中国台湾" => Some("TW"),
+            "韩国" | "南韩" => Some("KR"),
+            "英国" => Some("GB"),
+            "荷兰" => Some("NL"),
+            "法国" => Some("FR"),
+            "意大利" => Some("IT"),
+            "澳大利亚" | "澳洲" => Some("AU"),
+            "加拿大" => Some("CA"),
+            "澳门" | "中国澳门" => Some("MO"),
+            "马来西亚" => Some("MY"),
+            "泰国" => Some("TH"),
+            "越南" => Some("VN"),
+            "菲律宾" => Some("PH"),
+            "印度尼西亚" | "印尼" => Some("ID"),
+            "印度" => Some("IN"),
+            "土耳其" => Some("TR"),
+            "瑞士" => Some("CH"),
+            "瑞典" => Some("SE"),
+            "波兰" => Some("PL"),
+            "奥地利" => Some("AT"),
+            "阿联酋" => Some("AE"),
+            "巴西" => Some("BR"),
+            "新西兰" => Some("NZ"),
+            "俄罗斯" => Some("RU"),
+            _ => None,
+        },
+    };
+    if let Some(code) = mapped {
+        return code.to_string();
+    }
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return trimmed.to_ascii_uppercase();
+    }
+    String::new()
+}
+
+pub fn normalize_node_country(role: NodeRole, raw: Option<&str>) -> String {
+    match raw {
+        None => {
+            if role == NodeRole::Entry {
+                "CN".to_string()
+            } else {
+                String::new()
+            }
+        }
+        Some(s) => normalize_country_code(s),
+    }
+}
+
+fn match_flag_emoji_country(text: &str) -> Option<&'static str> {
+    let mut chars = text.chars();
+    while let Some(c0) = chars.next() {
+        if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c0) {
+            if let Some(c1) = chars.clone().next() {
+                if ('\u{1F1E6}'..='\u{1F1FF}').contains(&c1) {
+                    let b0 = ((c0 as u32 - 0x1F1E6) as u8) + b'A';
+                    let b1 = ((c1 as u32 - 0x1F1E6) as u8) + b'A';
+                    let pair = [b0, b1];
+                    return match &pair {
+                        b"CN" => Some("CN"),
+                        b"HK" => Some("HK"),
+                        b"JP" => Some("JP"),
+                        b"SG" => Some("SG"),
+                        b"US" => Some("US"),
+                        b"DE" => Some("DE"),
+                        b"TW" => Some("TW"),
+                        b"KR" => Some("KR"),
+                        b"GB" => Some("GB"),
+                        b"NL" => Some("NL"),
+                        b"FR" => Some("FR"),
+                        b"IT" => Some("IT"),
+                        b"AU" => Some("AU"),
+                        b"CA" => Some("CA"),
+                        b"MO" => Some("MO"),
+                        b"MY" => Some("MY"),
+                        b"TH" => Some("TH"),
+                        b"VN" => Some("VN"),
+                        b"PH" => Some("PH"),
+                        b"ID" => Some("ID"),
+                        b"IN" => Some("IN"),
+                        b"TR" => Some("TR"),
+                        b"CH" => Some("CH"),
+                        b"SE" => Some("SE"),
+                        b"PL" => Some("PL"),
+                        b"AT" => Some("AT"),
+                        b"AE" => Some("AE"),
+                        b"BR" => Some("BR"),
+                        b"NZ" => Some("NZ"),
+                        b"RU" => Some("RU"),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn infer_country_from_text(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(code) = match_flag_emoji_country(trimmed) {
+        return Some(code);
+    }
+    let exact = normalize_country_code(trimmed);
+    if !exact.is_empty() {
+        return match exact.as_str() {
+            "CN" => Some("CN"),
+            "HK" => Some("HK"),
+            "JP" => Some("JP"),
+            "SG" => Some("SG"),
+            "US" => Some("US"),
+            "DE" => Some("DE"),
+            "TW" => Some("TW"),
+            "KR" => Some("KR"),
+            "GB" => Some("GB"),
+            "NL" => Some("NL"),
+            "FR" => Some("FR"),
+            "IT" => Some("IT"),
+            "AU" => Some("AU"),
+            "CA" => Some("CA"),
+            "MO" => Some("MO"),
+            "MY" => Some("MY"),
+            "TH" => Some("TH"),
+            "VN" => Some("VN"),
+            "PH" => Some("PH"),
+            "ID" => Some("ID"),
+            "IN" => Some("IN"),
+            "TR" => Some("TR"),
+            "CH" => Some("CH"),
+            "SE" => Some("SE"),
+            "PL" => Some("PL"),
+            "AT" => Some("AT"),
+            "AE" => Some("AE"),
+            "BR" => Some("BR"),
+            "NZ" => Some("NZ"),
+            "RU" => Some("RU"),
+            _ => None,
+        };
+    }
+
+    const CJK_HINTS: &[(&str, &str)] = &[
+        ("香港", "HK"),
+        ("日本", "JP"),
+        ("东京", "JP"),
+        ("大阪", "JP"),
+        ("新加坡", "SG"),
+        ("狮城", "SG"),
+        ("美国", "US"),
+        ("洛杉矶", "US"),
+        ("圣何塞", "US"),
+        ("西雅图", "US"),
+        ("纽约", "US"),
+        ("芝加哥", "US"),
+        ("达拉斯", "US"),
+        ("德国", "DE"),
+        ("法兰克福", "DE"),
+        ("柏林", "DE"),
+        ("慕尼黑", "DE"),
+        ("中国", "CN"),
+        ("深圳", "CN"),
+        ("广州", "CN"),
+        ("东莞", "CN"),
+        ("佛山", "CN"),
+        ("上海", "CN"),
+        ("北京", "CN"),
+        ("杭州", "CN"),
+        ("南京", "CN"),
+        ("成都", "CN"),
+        ("厦门", "CN"),
+        ("武汉", "CN"),
+        ("天津", "CN"),
+        ("青岛", "CN"),
+        ("江苏", "CN"),
+        ("浙江", "CN"),
+        ("台湾", "TW"),
+        ("台北", "TW"),
+        ("韩国", "KR"),
+        ("首尔", "KR"),
+        ("英国", "GB"),
+        ("伦敦", "GB"),
+        ("荷兰", "NL"),
+        ("阿姆斯特丹", "NL"),
+        ("法国", "FR"),
+        ("巴黎", "FR"),
+        ("意大利", "IT"),
+        ("都灵", "IT"),
+        ("米兰", "IT"),
+        ("澳大利亚", "AU"),
+        ("悉尼", "AU"),
+        ("墨尔本", "AU"),
+        ("加拿大", "CA"),
+        ("多伦多", "CA"),
+        ("温哥华", "CA"),
+        ("澳门", "MO"),
+        ("马来西亚", "MY"),
+        ("吉隆坡", "MY"),
+        ("泰国", "TH"),
+        ("曼谷", "TH"),
+        ("越南", "VN"),
+        ("菲律宾", "PH"),
+        ("雅加达", "ID"),
+        ("印度", "IN"),
+        ("土耳其", "TR"),
+        ("瑞士", "CH"),
+        ("瑞典", "SE"),
+        ("波兰", "PL"),
+        ("奥地利", "AT"),
+        ("迪拜", "AE"),
+        ("阿联酋", "AE"),
+        ("巴西", "BR"),
+        ("新西兰", "NZ"),
+        ("俄罗斯", "RU"),
+    ];
+    for (kw, code) in CJK_HINTS {
+        if trimmed.contains(kw) {
+            return Some(code);
+        }
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for token in lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        let matched = match token {
+            "hk" | "hkg" | "hongkong" | "hkix" => Some("HK"),
+            "jp" | "jpn" | "japan" | "tokyo" | "tyo" | "nrt" | "hnd" | "osaka" | "kix" => {
+                Some("JP")
+            }
+            "sg" | "sgp" | "singapore" | "sin" => Some("SG"),
+            "us" | "usa" | "america" | "lax" | "sjc" | "sea" | "nyc" | "jfk" | "ewr" | "ord"
+            | "dfw" | "mia" => Some("US"),
+            "de" | "deu" | "germany" | "fra" | "frankfurt" | "berlin" | "ber" | "muc" => {
+                Some("DE")
+            }
+            "cn" | "chn" | "china" | "sz" | "szx" | "gz" | "can" | "sh" | "sha" | "pvg" | "bj"
+            | "pek" | "pkx" | "cnix" => Some("CN"),
+            "tw" | "twn" | "taiwan" | "taipei" | "tpe" => Some("TW"),
+            "kr" | "kor" | "korea" | "seoul" | "icn" => Some("KR"),
+            "gb" | "uk" | "london" | "lhr" | "lon" => Some("GB"),
+            "nl" | "netherlands" | "amsterdam" | "ams" => Some("NL"),
+            "fr" | "france" | "paris" | "cdg" => Some("FR"),
+            "it" | "italy" | "turin" | "trn" | "torino" | "milan" | "mxp" | "rome" | "fco" => {
+                Some("IT")
+            }
+            "au" | "australia" | "sydney" | "syd" | "melbourne" | "mel" => Some("AU"),
+            "ca" | "canada" | "toronto" | "yyz" | "vancouver" | "yvr" => Some("CA"),
+            "mo" | "macau" | "macao" | "mfm" => Some("MO"),
+            "my" | "malaysia" | "kul" => Some("MY"),
+            "th" | "thailand" | "bangkok" | "bkk" => Some("TH"),
+            "vn" | "vietnam" | "sgn" | "han" => Some("VN"),
+            "ph" | "manila" | "mnl" => Some("PH"),
+            "id" | "indonesia" | "jakarta" | "cgk" => Some("ID"),
+            "in" | "india" | "mumbai" | "bom" => Some("IN"),
+            "tr" | "turkey" | "istanbul" | "ist" => Some("TR"),
+            "ch" | "zurich" | "zrh" => Some("CH"),
+            "se" | "stockholm" | "arn" => Some("SE"),
+            "pl" | "warsaw" | "waw" => Some("PL"),
+            "at" | "vienna" | "vie" => Some("AT"),
+            "ae" | "dubai" | "dxb" | "uae" => Some("AE"),
+            "br" | "brazil" | "gru" => Some("BR"),
+            "nz" | "auckland" | "akl" => Some("NZ"),
+            "ru" | "russia" | "moscow" | "svo" => Some("RU"),
+            _ => None,
+        };
+        if matched.is_some() {
+            return matched;
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandingProtocolKind {
+    Ss,
+    Socks,
+    Snell,
+    Anytls,
+    Wg,
+}
+
+impl LandingProtocolKind {
+    pub const ALL: [Self; 5] = [
+        Self::Ss,
+        Self::Socks,
+        Self::Snell,
+        Self::Anytls,
+        Self::Wg,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ss => "ss",
+            Self::Socks => "socks",
+            Self::Snell => "snell",
+            Self::Anytls => "anytls",
+            Self::Wg => "wg",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ss" | "shadowsocks" => Some(Self::Ss),
+            "socks" | "socks5" => Some(Self::Socks),
+            "snell" => Some(Self::Snell),
+            "anytls" => Some(Self::Anytls),
+            "wg" | "wireguard" => Some(Self::Wg),
+            _ => None,
+        }
+    }
+
+    pub fn default_transport(self) -> Protocol {
+        match self {
+            Self::Ss | Self::Socks | Self::Snell => Protocol::TcpUdp,
+            Self::Anytls => Protocol::Tcp,
+            Self::Wg => Protocol::Udp,
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Ss => 2525,
+            Self::Socks => 10808,
+            Self::Snell => 6160,
+            Self::Anytls => 8443,
+            Self::Wg => 51820,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ss => "Shadowsocks / SS2022",
+            Self::Socks => "SOCKS5",
+            Self::Snell => "Snell",
+            Self::Anytls => "AnyTLS",
+            Self::Wg => "WireGuard",
+        }
+    }
+}
+
+pub const SS_CIPHERS: [&str; 6] = [
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingProtocolDeploySpec {
+    pub protocol: LandingProtocolKind,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub ss_cipher: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub psk: Option<String>,
+    #[serde(default)]
+    pub snell_version: Option<u8>,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub wg_peer_name: Option<String>,
+    #[serde(default)]
+    pub wg_mtu: Option<u16>,
+}
+
+pub fn validate_safe_credential(val: &str, label: &str) -> Result<(), String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}不能为空或仅包含空白字符"));
+    }
+    if trimmed.len() != val.len() {
+        return Err(format!("{label}首尾不能包含空白字符"));
+    }
+    if val.contains('"') || val.contains('\\') {
+        return Err(format!("{label}不能包含双引号 (\") 或反斜杠 (\\)"));
+    }
+    if val.chars().any(|c| c.is_control()) {
+        return Err(format!("{label}不能包含控制字符"));
+    }
+    Ok(())
+}
+
+pub fn validate_sni(sni: &str) -> Result<(), String> {
+    if sni.is_empty() || sni.len() > 253 {
+        return Err("AnyTLS SNI 域名长度必须为 1–253 字符".to_string());
+    }
+    let bytes = sni.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return Err(format!("无效的 AnyTLS SNI 域名: '{sni}'"));
+    }
+    if !sni
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(format!("无效的 AnyTLS SNI 域名: '{sni}'"));
+    }
+    Ok(())
+}
+
+pub fn validate_wg_peer_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "无效的 WireGuard Peer 名称: '{name}'（仅允许 1–32 位字母、数字、下划线或短横线）"
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_landing_deploy_spec(spec: &LandingProtocolDeploySpec) -> Result<(), String> {
+    if let Some(port) = spec.port {
+        if port == 0 {
+            return Err("端口必须在 1–65535 之间".to_string());
+        }
+    }
+    match spec.protocol {
+        LandingProtocolKind::Ss => {
+            let cipher = spec
+                .ss_cipher
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("aes-256-gcm");
+            if !SS_CIPHERS.contains(&cipher) {
+                return Err(format!("不支持的 Shadowsocks 加密方式: '{cipher}'"));
+            }
+            if let Some(pass) = spec.password.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(req_bytes) = match cipher {
+                    "2022-blake3-aes-128-gcm" => Some(16usize),
+                    "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => Some(32usize),
+                    _ => None,
+                } {
+                    if pass.chars().any(char::is_whitespace) {
+                        return Err("SS2022 密钥不能包含空白字符".to_string());
+                    }
+                    let decoded = crate::base64::decode(pass).map_err(|_| {
+                        format!(
+                            "SS2022 密钥必须为标准 Base64 编码（保留 '=' 填充，{cipher} 需要 {req_bytes} 字节）"
+                        )
+                    })?;
+                    if decoded.len() != req_bytes {
+                        return Err(format!(
+                            "SS2022 密钥长度不匹配：{cipher} 需要 {req_bytes} 字节密钥，当前解码为 {} 字节",
+                            decoded.len()
+                        ));
+                    }
+                } else {
+                    validate_safe_credential(pass, "Shadowsocks 密码")?;
+                }
+            }
+        }
+        LandingProtocolKind::Socks => {
+            if let Some(user) = spec.username.as_deref().filter(|s| !s.is_empty()) {
+                validate_safe_credential(user, "SOCKS5 用户名")?;
+                if user.len() > 255 {
+                    return Err("SOCKS5 用户名长度不能超过 255 字节".to_string());
+                }
+            }
+            if let Some(pass) = spec.password.as_deref().filter(|s| !s.is_empty()) {
+                validate_safe_credential(pass, "SOCKS5 密码")?;
+                if pass.len() > 255 {
+                    return Err("SOCKS5 密码长度不能超过 255 字节".to_string());
+                }
+            }
+        }
+        LandingProtocolKind::Snell => {
+            if let Some(ver) = spec.snell_version {
+                if ver != 5 && ver != 6 {
+                    return Err(format!("Snell 版本仅支持 v5 或 v6（当前: {ver}）"));
+                }
+            }
+            if let Some(psk) = spec.psk.as_deref().filter(|s| !s.is_empty()) {
+                validate_safe_credential(psk, "Snell PSK")?;
+                if psk.contains(char::is_whitespace) || psk.contains(',') {
+                    return Err("Snell PSK 不能包含空白字符或逗号".to_string());
+                }
+                if !(12..=255).contains(&psk.len()) {
+                    return Err("Snell PSK 长度必须为 12–255 字符".to_string());
+                }
+            }
+        }
+        LandingProtocolKind::Anytls => {
+            if let Some(pass) = spec.password.as_deref().filter(|s| !s.is_empty()) {
+                validate_safe_credential(pass, "AnyTLS 密码")?;
+            }
+            if let Some(sni) = spec.sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                validate_sni(sni)?;
+            }
+        }
+        LandingProtocolKind::Wg => {
+            if let Some(peer) = spec
+                .wg_peer_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                validate_wg_peer_name(peer)?;
+            }
+            if let Some(mtu) = spec.wg_mtu {
+                if !(1280..=1500).contains(&mtu) {
+                    return Err(format!(
+                        "WireGuard MTU 必须在 1280–1500 之间（当前: {mtu}）"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingProtocolSummary {
+    pub protocol: LandingProtocolKind,
+    pub installed: bool,
+    pub running: bool,
+    pub port: u16,
+    pub transport: Protocol,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingWgPeerInfo {
+    pub name: String,
+    pub ipv4: String,
+    #[serde(default)]
+    pub ipv6: String,
+    pub public_key: String,
+    pub private_key: String,
+    pub preshared_key: String,
+    pub client_conf: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandingProtocolDetail {
+    pub protocol: LandingProtocolKind,
+    pub installed: bool,
+    pub running: bool,
+    pub port: u16,
+    pub transport: Protocol,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_cipher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_tfo: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snell_version: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_server_pub: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wg_peers: Vec<LandingWgPeerInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -178,6 +817,8 @@ pub struct Node {
     /// Private / dedicated-line / IX LAN IP used for Entry -> Exit hops.
     pub private_ip: String,
     pub region: String,
+    #[serde(default)]
+    pub country: String,
     pub line_tag: String,
     pub port_range: String,
     pub remark: String,
@@ -207,6 +848,8 @@ pub struct Node {
     pub traffic_reset_month: u8,
     #[serde(default)]
     pub blocked_protocols: Vec<BlockedProtocol>,
+    #[serde(default)]
+    pub landing_desired_protocols: Vec<LandingProtocolDeploySpec>,
     pub created_at: String,
 }
 
@@ -490,6 +1133,10 @@ pub struct RuleTarget {
     pub port: u16,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_node_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_protocol: Option<LandingProtocolKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,6 +1288,18 @@ impl ForwardRule {
         ids
     }
 
+    pub fn referenced_node_ids(&self) -> Vec<i64> {
+        let mut ids = self.all_node_ids();
+        for t in &self.targets {
+            if let Some(nid) = t.landing_node_id {
+                if nid > 0 && !ids.contains(&nid) {
+                    ids.push(nid);
+                }
+            }
+        }
+        ids
+    }
+
     pub fn port_bindings(&self) -> Vec<(i64, u16)> {
         let mut out = Vec::new();
         for ep in self.effective_entry_hops() {
@@ -737,6 +1396,8 @@ mod tests {
                 host: "9.9.9.9".into(),
                 port: 443,
                 enabled: true,
+                landing_node_id: None,
+                landing_protocol: None,
             }],
             load_balance_strategy: LoadBalanceStrategy::Failover,
             proxy_protocol_send: ProxyProtocolVersion::Off,
@@ -1096,5 +1757,72 @@ mod tests {
                 nic("eth1", "10.0.0.2"),
             ]
         );
+    }
+
+    #[test]
+    fn landing_role_country_normalization_and_validation() {
+        assert_eq!(NodeRole::Landing.as_str(), "landing");
+        assert_eq!(NodeRole::from_db_str("landing"), NodeRole::Landing);
+        assert!(NodeRole::Landing.is_exit_category());
+        assert!(NodeRole::Exit.is_exit_category());
+        assert!(NodeRole::Egress.is_exit_category());
+        assert!(!NodeRole::Entry.is_exit_category());
+        assert!(!NodeRole::Landing.supports_blocked_protocols());
+
+        assert_eq!(normalize_node_country(NodeRole::Entry, None), "CN");
+        assert_eq!(normalize_node_country(NodeRole::Exit, None), "");
+        assert_eq!(normalize_node_country(NodeRole::Landing, None), "");
+        assert_eq!(normalize_node_country(NodeRole::Landing, Some("香港")), "HK");
+        assert_eq!(normalize_node_country(NodeRole::Landing, Some("🇯🇵")), "JP");
+        assert_eq!(normalize_node_country(NodeRole::Landing, Some("us")), "US");
+        assert_eq!(normalize_node_country(NodeRole::Entry, Some("hk")), "HK");
+        assert_eq!(infer_country_from_text("Tokyo-JP-01"), Some("JP"));
+        assert_eq!(infer_country_from_text("新加坡CNIX"), Some("SG"));
+        assert_eq!(infer_country_from_text("🇭🇰 HK-Landing"), Some("HK"));
+
+        let mut rule = legacy_rule(RuleMode::IxChain);
+        rule.targets.push(RuleTarget {
+            host: "203.0.113.10".into(),
+            port: 2525,
+            enabled: true,
+            landing_node_id: Some(99),
+            landing_protocol: Some(LandingProtocolKind::Ss),
+        });
+        assert_eq!(rule.all_node_ids(), vec![10, 20, 30]);
+        assert_eq!(rule.referenced_node_ids(), vec![10, 20, 30, 99]);
+
+        let valid_ss = LandingProtocolDeploySpec {
+            protocol: LandingProtocolKind::Ss,
+            port: Some(2525),
+            ss_cipher: Some("2022-blake3-aes-256-gcm".into()),
+            password: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
+            username: None,
+            psk: None,
+            snell_version: None,
+            sni: None,
+            wg_peer_name: None,
+            wg_mtu: None,
+        };
+        assert!(validate_landing_deploy_spec(&valid_ss).is_ok());
+
+        let bad_ss = LandingProtocolDeploySpec {
+            password: Some("not-base64".into()),
+            ..valid_ss
+        };
+        assert!(validate_landing_deploy_spec(&bad_ss).is_err());
+
+        let bad_wg = LandingProtocolDeploySpec {
+            protocol: LandingProtocolKind::Wg,
+            port: Some(51820),
+            ss_cipher: None,
+            password: None,
+            username: None,
+            psk: None,
+            snell_version: None,
+            sni: None,
+            wg_peer_name: Some("bad peer!".into()),
+            wg_mtu: Some(1280),
+        };
+        assert!(validate_landing_deploy_spec(&bad_wg).is_err());
     }
 }

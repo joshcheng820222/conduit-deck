@@ -5,6 +5,13 @@ import type {
   CreateNodePayload,
   CreateRulePayload,
   ForwardRule,
+  LandingActionResult,
+  LandingDeployBatchRequest,
+  LandingNodeStateResponse,
+  LandingServiceControlRequest,
+  LandingUninstallRequest,
+  LandingUpdateRequest,
+  LandingWgPeerRequest,
   LatencyHistoryResponse,
   LiveTrafficResponse,
   LookingGlassRequest,
@@ -139,6 +146,45 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ panel_url: panelUrl }),
     });
+  },
+  getNodeLanding(id: number) {
+    return request<LandingNodeStateResponse>(`/nodes/${id}/landing`);
+  },
+  deployNodeLanding(id: number, payload: LandingDeployBatchRequest) {
+    return request<LandingActionResult>(`/nodes/${id}/landing/deploy`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  controlNodeLandingService(id: number, payload: LandingServiceControlRequest) {
+    return request<LandingActionResult>(`/nodes/${id}/landing/service`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  uninstallNodeLanding(id: number, payload: LandingUninstallRequest) {
+    return request<LandingActionResult>(`/nodes/${id}/landing/uninstall`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateNodeLanding(id: number, payload: LandingUpdateRequest) {
+    return request<LandingActionResult>(`/nodes/${id}/landing/update`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  addNodeLandingWgPeer(id: number, payload: LandingWgPeerRequest) {
+    return request<LandingActionResult>(`/nodes/${id}/landing/wg/peers`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  delNodeLandingWgPeer(id: number, peerName: string) {
+    return request<LandingActionResult>(
+      `/nodes/${id}/landing/wg/peers/${encodeURIComponent(peerName)}`,
+      { method: 'DELETE' },
+    );
   },
   listRules() {
     return request<ForwardRule[]>('/rules');

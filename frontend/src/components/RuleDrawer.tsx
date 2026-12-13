@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowRight, Plus, Trash2 } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Globe, Layers, Plus, Trash2, Unlink } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   CreateRulePayload,
   ForwardRule,
+  LandingProtocolKind,
   LoadBalanceStrategy,
   NodeRole,
   NodeView,
@@ -18,6 +19,17 @@ import type {
 } from '../api/types';
 import { RULE_GROUP_OPTIONS, roleLabel } from '../utils/format';
 import {
+  formatCountryBadge,
+  getCountryMeta,
+  getDedicatedLineCountryPresets,
+  normalizeCountryCode,
+  resolveNodeCountry,
+} from '../utils/country';
+import {
+  LANDING_PROTOCOL_META,
+  recommendedRuleProtocolForLanding,
+} from '../utils/landingShare';
+import {
   getEgressStages,
   getEntryHops,
   getExitHops,
@@ -25,7 +37,7 @@ import {
   MAX_EXTRA_EGRESS_STAGES,
   parseSemverSupportsSmart,
 } from '../utils/ruleHops';
-import { Drawer } from './ui';
+import { Badge, Drawer } from './ui';
 
 interface RuleDrawerProps {
   open: boolean;
@@ -243,16 +255,20 @@ function HopEndpointList({
                   ) : (
                     <>
                       {!hop.node_id && <option value={0}>{selectPromptText}</option>}
-                      {options.map((n) => (
-                        <option key={n.id} value={n.id}>
-                          {showRoleLabel ? `[${roleLabel(n.role)}] ` : ''}
-                          {n.name} (
-                          {(preferPrivateAddr
-                            ? n.private_ip || n.public_ip
-                            : n.public_ip || n.private_ip) || '无地址'}{' '}
-                          · {n.online ? '在线' : '离线'})
-                        </option>
-                      ))}
+                      {options.map((n) => {
+                        const cMeta = getCountryMeta(resolveNodeCountry(n));
+                        return (
+                          <option key={n.id} value={n.id}>
+                            {cMeta ? `${cMeta.flag} ` : ''}
+                            {showRoleLabel ? `[${roleLabel(n.role)}] ` : ''}
+                            {n.name} (
+                            {(preferPrivateAddr
+                              ? n.private_ip || n.public_ip
+                              : n.public_ip || n.private_ip) || '无地址'}{' '}
+                            · {n.online ? '在线' : '离线'})
+                          </option>
+                        );
+                      })}
                     </>
                   )}
                 </select>
@@ -342,21 +358,48 @@ export function RuleDrawer({
   const [lbStrategy, setLbStrategy] = useState<LoadBalanceStrategy>('failover');
   const [ppSend, setPpSend] = useState<ProxyProtocolVersion>('off');
   const [ruleGroup, setRuleGroup] = useState<RuleGroup>('other');
+  const [targetCountry, setTargetCountry] = useState<string>('');
   const [remark, setRemark] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const countryPresets = useMemo(() => getDedicatedLineCountryPresets(nodes), [nodes]);
+
+  const sortNodesWithPreferredCountry = (
+    list: NodeView[],
+    preferredCountry: string,
+  ): NodeView[] => {
+    if (!preferredCountry) return list;
+    return [...list].sort((a, b) => {
+      const aMatch = resolveNodeCountry(a) === preferredCountry ? 0 : 1;
+      const bMatch = resolveNodeCountry(b) === preferredCountry ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+      return Number(b.online) - Number(a.online);
+    });
+  };
 
   useEffect(() => {
     if (!open) return;
     const latestNodes = nodesRef.current;
-    const entryNodes = latestNodes.filter((n) => n.role === 'entry');
-    const exitNodes = latestNodes.filter((n) => n.role === 'exit');
+    const initCountry = editing ? '' : normalizeCountryCode(prefill?.target_country ?? '');
+    setTargetCountry(initCountry);
+
+    const entryNodes = sortNodesWithPreferredCountry(
+      latestNodes.filter((n) => n.role === 'entry'),
+      'CN',
+    );
+    const exitNodes = sortNodesWithPreferredCountry(
+      latestNodes.filter((n) => n.role === 'exit'),
+      initCountry,
+    );
     const relayNodes = latestNodes.filter(
       (n) => n.role === 'relay' || n.role === 'overseas_direct',
     );
-    const egressNodes = latestNodes.filter((n) => n.role === 'egress');
+    const egressNodes = sortNodesWithPreferredCountry(
+      latestNodes.filter((n) => n.role === 'egress' || n.role === 'landing'),
+      initCountry,
+    );
     setError(null);
     if (editing) {
       setName(editing.name);
@@ -472,6 +515,39 @@ export function RuleDrawer({
           (prefill?.use_egress_hop ? 'with_landing' : 'dedicated_only'),
       );
       setRemark('');
+      if (initCountry && !prefill?.name) {
+        const cMeta = getCountryMeta(initCountry);
+        if (cMeta) setName(`${cMeta.name}专线`);
+      }
+      if (initCountry && (!prefill?.targets || prefill.targets.length === 0)) {
+        const matchedLanding = sortNodesWithPreferredCountry(
+          latestNodes.filter(
+            (n) =>
+              (n.role === 'landing' || (n.landing_protocols ?? []).some((p) => p.installed)) &&
+              resolveNodeCountry(n) === initCountry,
+          ),
+          initCountry,
+        )[0];
+        const firstLp =
+          matchedLanding?.landing_protocols?.find((p) => p.installed && p.running) ??
+          matchedLanding?.landing_protocols?.find((p) => p.installed);
+        const lHost = matchedLanding
+          ? matchedLanding.public_ip.trim() || matchedLanding.private_ip.trim()
+          : '';
+        if (matchedLanding && firstLp && lHost) {
+          setTargets([
+            {
+              host: lHost,
+              port: firstLp.port,
+              enabled: true,
+              landing_node_id: matchedLanding.id,
+              landing_protocol: firstLp.protocol,
+            },
+          ]);
+          setRuleGroup('with_landing');
+          setProtocol(prefill?.protocol ?? recommendedRuleProtocolForLanding(firstLp.protocol));
+        }
+      }
     }
   }, [open, editing, prefill]);
 
@@ -523,22 +599,24 @@ export function RuleDrawer({
 
   const getEntryOptions = (slotIndex: number, currentNodeId: number): NodeView[] => {
     const used = getOtherSelectedNodeIds('entry', slotIndex);
-    return nodes.filter(
+    const filtered = nodes.filter(
       (n) =>
         (!used.has(n.id) || n.id === currentNodeId) &&
         (isEntryRoleForMode(n.role, mode) ||
           (editing !== null && editing.mode === mode && editingEntryIds.has(n.id))),
     );
+    return mode === 'ix_chain' ? sortNodesWithPreferredCountry(filtered, 'CN') : filtered;
   };
 
   const getExitOptions = (slotIndex: number, currentNodeId: number): NodeView[] => {
     const used = getOtherSelectedNodeIds('exit', slotIndex);
-    return nodes.filter(
+    const filtered = nodes.filter(
       (n) =>
         (!used.has(n.id) || n.id === currentNodeId) &&
         (n.role === 'exit' ||
           (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
     );
+    return sortNodesWithPreferredCountry(filtered, targetCountry);
   };
 
   const getEgressOptions = (
@@ -547,47 +625,161 @@ export function RuleDrawer({
     currentNodeId: number,
   ): NodeView[] => {
     const used = getOtherSelectedNodeIds(`egress-${stageIdx}`, slotIndex);
-    return nodes.filter(
+    const filtered = nodes.filter(
       (n) =>
         (!used.has(n.id) || n.id === currentNodeId) &&
-        (n.role === 'egress' || (editing !== null && editingEgressIds.has(n.id))),
+        (n.role === 'egress' ||
+          n.role === 'landing' ||
+          (editing !== null && editingEgressIds.has(n.id))),
     );
+    return sortNodesWithPreferredCountry(filtered, targetCountry);
+  };
+
+  const landingCandidates = useMemo(() => {
+    const list = nodes.filter(
+      (n) => n.role === 'landing' || (n.landing_protocols ?? []).some((p) => p.installed),
+    );
+    return sortNodesWithPreferredCountry(list, targetCountry);
+  }, [nodes, targetCountry]);
+
+  const handleSelectCountryPreset = (nextCode: string) => {
+    setTargetCountry(nextCode);
+    if (editing) return;
+
+    const prevMeta = getCountryMeta(targetCountry);
+    const nextMeta = getCountryMeta(nextCode);
+    if (
+      nextMeta &&
+      (!name.trim() || (prevMeta && name.trim() === `${prevMeta.name}专线`))
+    ) {
+      setName(`${nextMeta.name}专线`);
+    }
+
+    if (nextCode) {
+      const entryPool = sortNodesWithPreferredCountry(
+        nodes.filter((n) => n.role === 'entry'),
+        'CN',
+      );
+      const exitPool = sortNodesWithPreferredCountry(
+        nodes.filter((n) => n.role === 'exit'),
+        nextCode,
+      );
+      const currentEntryId = entryHops[0]?.node_id ?? 0;
+      if (mode === 'ix_chain' && entryPool.length > 0 && currentEntryId === 0) {
+        setEntryHops([
+          { node_id: entryPool[0].id, port: '', outbound_ip: '', enabled: true },
+        ]);
+      }
+      const matchedExit = exitPool.find((n) => resolveNodeCountry(n) === nextCode);
+      if (mode === 'ix_chain' && matchedExit) {
+        setExitHops([
+          { node_id: matchedExit.id, port: '', outbound_ip: '', enabled: true },
+        ]);
+      }
+
+      const canAutoFillTarget =
+        targets.length === 1 && !targets[0].host.trim() && !targets[0].landing_node_id;
+      if (canAutoFillTarget) {
+        const matchedLanding = nodes.find(
+          (n) =>
+            (n.role === 'landing' || (n.landing_protocols ?? []).some((p) => p.installed)) &&
+            resolveNodeCountry(n) === nextCode &&
+            (n.landing_protocols ?? []).some((p) => p.installed),
+        );
+        const firstLp =
+          matchedLanding?.landing_protocols?.find((p) => p.installed && p.running) ??
+          matchedLanding?.landing_protocols?.find((p) => p.installed);
+        const host = matchedLanding
+          ? matchedLanding.public_ip.trim() || matchedLanding.private_ip.trim()
+          : '';
+        if (matchedLanding && firstLp && host) {
+          setTargets([
+            {
+              host,
+              port: firstLp.port,
+              enabled: true,
+              landing_node_id: matchedLanding.id,
+              landing_protocol: firstLp.protocol,
+            },
+          ]);
+          setRuleGroup('with_landing');
+          setProtocol(recommendedRuleProtocolForLanding(firstLp.protocol));
+        }
+      }
+    }
+  };
+
+  const handlePickLandingProtocol = (
+    landingNode: NodeView,
+    proto: LandingProtocolKind,
+    port: number,
+  ) => {
+    const host = landingNode.public_ip.trim() || landingNode.private_ip.trim();
+    if (!host) {
+      setError(`落地节点「${landingNode.name}」未填写公网 IP 或内网 IP`);
+      return;
+    }
+    const nextTarget: RuleTarget = {
+      host,
+      port,
+      enabled: true,
+      landing_node_id: landingNode.id,
+      landing_protocol: proto,
+    };
+    setTargets((prev) => {
+      const existingIdx = prev.findIndex(
+        (t) => t.landing_node_id === landingNode.id && t.landing_protocol === proto,
+      );
+      if (existingIdx >= 0) {
+        return prev.map((t, i) => (i === existingIdx ? nextTarget : t));
+      }
+      const blankIdx = prev.findIndex((t) => !t.host.trim());
+      if (blankIdx >= 0) {
+        return prev.map((t, i) => (i === blankIdx ? nextTarget : t));
+      }
+      return [...prev, nextTarget];
+    });
+    setRuleGroup('with_landing');
+    setProtocol(recommendedRuleProtocolForLanding(proto));
   };
 
   const nextAvailableEntryNodeId = useMemo(() => {
     const used = getOtherSelectedNodeIds('entry', -1);
-    return (
-      nodes.find(
-        (n) =>
-          !used.has(n.id) &&
-          (isEntryRoleForMode(n.role, mode) ||
-            (editing !== null && editing.mode === mode && editingEntryIds.has(n.id))),
-      )?.id ?? 0
+    const filtered = nodes.filter(
+      (n) =>
+        !used.has(n.id) &&
+        (isEntryRoleForMode(n.role, mode) ||
+          (editing !== null && editing.mode === mode && editingEntryIds.has(n.id))),
     );
+    const pool = mode === 'ix_chain' ? sortNodesWithPreferredCountry(filtered, 'CN') : filtered;
+    return pool[0]?.id ?? 0;
   }, [nodes, editing, mode, editingEntryIds, entryHops, exitHops, egressStages]);
 
   const nextAvailableExitNodeId = useMemo(() => {
     const used = getOtherSelectedNodeIds('exit', -1);
-    return (
-      nodes.find(
-        (n) =>
-          !used.has(n.id) &&
-          (n.role === 'exit' ||
-            (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
-      )?.id ?? 0
+    const filtered = nodes.filter(
+      (n) =>
+        !used.has(n.id) &&
+        (n.role === 'exit' ||
+          (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
     );
-  }, [nodes, editing, editingExitIds, entryHops, exitHops, egressStages]);
+    const pool = sortNodesWithPreferredCountry(filtered, targetCountry);
+    return pool[0]?.id ?? 0;
+  }, [nodes, editing, editingExitIds, entryHops, exitHops, egressStages, targetCountry]);
 
   const nextAvailableEgressNodeId = useMemo(() => {
     const used = getOtherSelectedNodeIds('egress-new', -1);
+    const pool = sortNodesWithPreferredCountry(nodes, targetCountry);
     return (
-      nodes.find(
+      pool.find(
         (n) =>
           !used.has(n.id) &&
-          (n.role === 'egress' || (editing !== null && editingEgressIds.has(n.id))),
+          (n.role === 'egress' ||
+            n.role === 'landing' ||
+            (editing !== null && editingEgressIds.has(n.id))),
       )?.id ?? 0
     );
-  }, [nodes, editing, editingEgressIds, entryHops, exitHops, egressStages]);
+  }, [nodes, editing, editingEgressIds, entryHops, exitHops, egressStages, targetCountry]);
 
   const handleModeChange = (nextMode: RuleMode) => {
     setMode(nextMode);
@@ -772,10 +964,12 @@ export function RuleDrawer({
       seenNodeIds.add(h.node_id);
     }
 
-    const cleanTargets = targets.map((t) => ({
+    const cleanTargets: RuleTarget[] = targets.map((t) => ({
       host: t.host.trim(),
       port: Number(t.port),
       enabled: t.enabled,
+      landing_node_id: t.landing_node_id ?? null,
+      landing_protocol: t.landing_protocol ?? null,
     }));
     if (cleanTargets.some((t) => !t.host || !Number.isInteger(t.port) || t.port < 1 || t.port > 65535)) {
       setError('请检查目标主机与端口是否填写完整（端口 1–65535）');
@@ -963,6 +1157,46 @@ export function RuleDrawer({
             {error}
           </div>
         )}
+
+        <div>
+          <label className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)] mb-1.5">
+            <Globe className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
+            专线目标国家 / 地区（按国家优先匹配 IX 出口与落地节点，仍支持跨区中转）
+          </label>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => handleSelectCountryPreset('')}
+              style={{
+                backgroundColor: targetCountry === '' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                borderColor: targetCountry === '' ? 'var(--accent)' : 'var(--border)',
+                color: targetCountry === '' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
+              }}
+              className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+            >
+              全部国家
+            </button>
+            {countryPresets.map((preset) => {
+              const active = targetCountry === preset.code;
+              return (
+                <button
+                  key={preset.code}
+                  type="button"
+                  onClick={() => handleSelectCountryPreset(preset.code)}
+                  style={{
+                    backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                    borderColor: active ? 'var(--accent)' : 'var(--border)',
+                    color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
+                  }}
+                  className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                >
+                  <span>{preset.flag}</span>
+                  <span>{preset.name}专线</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
         <div>
           <label className="block text-[12.5px] font-medium text-[var(--text-primary)] mb-1.5">
@@ -1480,61 +1714,197 @@ export function RuleDrawer({
             </button>
           </div>
 
-          <div className="space-y-2">
-            {targets.map((target, idx) => (
-              <div key={idx} className="flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={target.enabled}
-                  onChange={(e) =>
-                    setTargets((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, enabled: e.target.checked } : item,
-                      ),
-                    )
-                  }
-                  title="启用此目标"
-                  className="h-4 w-4 accent-[var(--accent)]"
-                />
-                <input
-                  className="rd-input font-mono min-w-0 flex-1"
-                  placeholder="目标 IP 或域名"
-                  value={target.host}
-                  onChange={(e) =>
-                    setTargets((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, host: e.target.value } : item,
-                      ),
-                    )
-                  }
-                />
-                <input
-                  type="number"
-                  className="rd-input font-mono w-24 shrink-0"
-                  placeholder="端口"
-                  value={target.port || ''}
-                  onChange={(e) =>
-                    setTargets((prev) =>
-                      prev.map((item, i) =>
-                        i === idx ? { ...item, port: Number(e.target.value) } : item,
-                      ),
-                    )
-                  }
-                />
-                {targets.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setTargets((prev) => prev.filter((_, i) => i !== idx))
-                    }
-                    aria-label="移除目标"
-                    className="rounded-[3px] p-2 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--err)] cursor-pointer"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  </button>
-                )}
+          {landingCandidates.length > 0 && (
+            <div
+              style={{
+                backgroundColor: 'var(--bg-surface)',
+                borderColor: 'var(--border)',
+              }}
+              className="rounded-[3px] border p-2.5 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                  <Layers className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
+                  从已配置「落地」节点一键选用协议（同步 IP 与端口）
+                </span>
+                <span className="text-[var(--text-muted)]">点击协议即填入并切换为带落地规则</span>
               </div>
-            ))}
+              <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                {landingCandidates.map((ln) => {
+                  const flagBadge = formatCountryBadge(resolveNodeCountry(ln));
+                  const installed = (ln.landing_protocols ?? []).filter((p) => p.installed);
+                  return (
+                    <div
+                      key={ln.id}
+                      style={{ borderColor: 'var(--border)' }}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[2px] border bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px]"
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="font-medium text-[var(--text-primary)] truncate">
+                          {flagBadge ? `${flagBadge} · ` : ''}
+                          {ln.name}
+                        </span>
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                          {ln.public_ip || ln.private_ip || '未填 IP'}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {installed.length > 0 ? (
+                          installed.map((lp) => {
+                            const selected = targets.some(
+                              (t) =>
+                                t.landing_node_id === ln.id && t.landing_protocol === lp.protocol,
+                            );
+                            return (
+                              <button
+                                key={lp.protocol}
+                                type="button"
+                                onClick={() =>
+                                  handlePickLandingProtocol(ln, lp.protocol, lp.port)
+                                }
+                                style={{
+                                  backgroundColor: selected
+                                    ? 'var(--accent-soft)'
+                                    : 'var(--bg-surface)',
+                                  borderColor: selected
+                                    ? 'var(--accent)'
+                                    : lp.running
+                                      ? 'var(--ok)'
+                                      : 'var(--border)',
+                                  color: selected
+                                    ? 'var(--accent-soft-fg)'
+                                    : 'var(--text-primary)',
+                                }}
+                                className="inline-flex items-center gap-1 rounded-[2px] border px-2 py-0.5 font-mono text-[11px] cursor-pointer hover:opacity-90"
+                              >
+                                <span
+                                  className="h-1.5 w-1.5 rounded-full"
+                                  style={{
+                                    backgroundColor: lp.running
+                                      ? 'var(--ok)'
+                                      : 'var(--warn)',
+                                  }}
+                                />
+                                {LANDING_PROTOCOL_META[lp.protocol].shortLabel}:{lp.port}
+                              </button>
+                            );
+                          })
+                        ) : (
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            尚未部署协议（请先在节点页配置落地协议）
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {targets.map((target, idx) => {
+              const linkedNode = target.landing_node_id
+                ? nodeMap.get(target.landing_node_id)
+                : undefined;
+              const linkedCountry = linkedNode
+                ? formatCountryBadge(resolveNodeCountry(linkedNode))
+                : '';
+              return (
+                <div key={idx} className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={target.enabled}
+                      onChange={(e) =>
+                        setTargets((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, enabled: e.target.checked } : item,
+                          ),
+                        )
+                      }
+                      title="启用此目标"
+                      className="h-4 w-4 accent-[var(--accent)]"
+                    />
+                    <input
+                      className="rd-input font-mono min-w-0 flex-1"
+                      placeholder="目标 IP 或域名"
+                      value={target.host}
+                      onChange={(e) =>
+                        setTargets((prev) =>
+                          prev.map((item, i) =>
+                            i === idx
+                              ? {
+                                  ...item,
+                                  host: e.target.value,
+                                  landing_node_id: null,
+                                  landing_protocol: null,
+                                }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                    <input
+                      type="number"
+                      className="rd-input font-mono w-24 shrink-0"
+                      placeholder="端口"
+                      value={target.port || ''}
+                      onChange={(e) =>
+                        setTargets((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, port: Number(e.target.value) } : item,
+                          ),
+                        )
+                      }
+                    />
+                    {targets.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTargets((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label="移除目标"
+                        className="rounded-[3px] p-2 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--err)] cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      </button>
+                    )}
+                  </div>
+                  {target.landing_node_id && (
+                    <div className="flex items-center gap-2 pl-6 text-[11px]">
+                      <Badge tone="accent" className="font-mono">
+                        已关联落地：{linkedCountry ? `${linkedCountry} ` : ''}
+                        {linkedNode?.name ?? `节点 #${target.landing_node_id}`}
+                        {target.landing_protocol
+                          ? ` · ${LANDING_PROTOCOL_META[target.landing_protocol].shortLabel}`
+                          : ''}
+                      </Badge>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTargets((prev) =>
+                            prev.map((item, i) =>
+                              i === idx
+                                ? {
+                                    ...item,
+                                    landing_node_id: null,
+                                    landing_protocol: null,
+                                  }
+                                : item,
+                            ),
+                          )
+                        }
+                        className="inline-flex items-center gap-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        <Unlink className="h-3 w-3" />
+                        解除关联
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
           <div className="grid grid-cols-2 gap-3 pt-1">

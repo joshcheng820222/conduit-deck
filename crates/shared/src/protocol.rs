@@ -1,5 +1,6 @@
 use crate::models::{
-    BlockedProtocol, ForwardRule, IpStack, ListenerError, LoadBalanceStrategy, Node,
+    BlockedProtocol, ForwardRule, IpStack, LandingProtocolDeploySpec, LandingProtocolDetail,
+    LandingProtocolKind, LandingProtocolSummary, ListenerError, LoadBalanceStrategy, Node,
     NodeInterfaceInfo, NodeRole, Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint,
     RuleHopStage, RuleMode, RuleTarget, TrafficCountMode, TrafficQuotaCycle,
 };
@@ -71,6 +72,90 @@ pub struct DiagTargetResult {
     pub detail: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandingServiceOp {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl LandingServiceOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum LandingAction {
+    Inspect,
+    Deploy {
+        spec: LandingProtocolDeploySpec,
+        #[serde(default)]
+        public_ipv4: Option<String>,
+        #[serde(default)]
+        public_ipv6: Option<String>,
+    },
+    Uninstall {
+        #[serde(default)]
+        protocol: Option<LandingProtocolKind>,
+    },
+    ServiceControl {
+        protocol: LandingProtocolKind,
+        op: LandingServiceOp,
+    },
+    Update {
+        #[serde(default)]
+        protocol: Option<LandingProtocolKind>,
+        #[serde(default)]
+        force: bool,
+    },
+    WgAddPeer {
+        #[serde(default)]
+        peer_name: Option<String>,
+        #[serde(default)]
+        public_ipv4: Option<String>,
+    },
+    WgDelPeer {
+        peer_name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LandingActionResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub protocols: Vec<LandingProtocolDetail>,
+    #[serde(default)]
+    pub summaries: Vec<LandingProtocolSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LandingDeployJobStatus {
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_protocol: Option<LandingProtocolKind>,
+    #[serde(default)]
+    pub completed: Vec<LandingProtocolKind>,
+    #[serde(default)]
+    pub failed: Vec<String>,
+    #[serde(default)]
+    pub last_output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum WsServerMessage {
@@ -98,6 +183,10 @@ pub enum WsServerMessage {
         request_id: String,
         targets: Vec<DiagTargetSpec>,
     },
+    LandingRequest {
+        request_id: String,
+        action: LandingAction,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +203,10 @@ pub enum WsNodeMessage {
     DiagResult {
         request_id: String,
         results: Vec<DiagTargetResult>,
+    },
+    LandingResult {
+        request_id: String,
+        result: LandingActionResult,
     },
 }
 
@@ -220,6 +313,8 @@ pub struct NodeStatusReport {
     pub nic_rx_delta: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nic_tx_delta: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub landing_protocols: Vec<LandingProtocolSummary>,
 }
 
 // === Admin Auth API ===
@@ -263,6 +358,8 @@ pub struct CreateNodeRequest {
     #[serde(default)]
     pub region: String,
     #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
     pub line_tag: String,
     #[serde(default = "default_port_range")]
     pub port_range: String,
@@ -296,6 +393,8 @@ pub struct CreateNodeRequest {
     pub initial_used_bytes: Option<i64>,
     #[serde(default)]
     pub blocked_protocols: Option<Vec<BlockedProtocol>>,
+    #[serde(default)]
+    pub landing_desired_protocols: Vec<LandingProtocolDeploySpec>,
 }
 
 fn default_port_range() -> String {
@@ -310,6 +409,7 @@ pub struct UpdateNodeRequest {
     pub public_ip: Option<String>,
     pub private_ip: Option<String>,
     pub region: Option<String>,
+    pub country: Option<String>,
     pub line_tag: Option<String>,
     pub port_range: Option<String>,
     pub remark: Option<String>,
@@ -331,6 +431,8 @@ pub struct UpdateNodeRequest {
     pub set_used_bytes: Option<i64>,
     #[serde(default)]
     pub blocked_protocols: Option<Vec<BlockedProtocol>>,
+    #[serde(default)]
+    pub landing_desired_protocols: Option<Vec<LandingProtocolDeploySpec>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -391,6 +493,10 @@ pub struct NodeRuntimeView {
     pub terminal_disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_revision: Option<u64>,
+    #[serde(default)]
+    pub landing_protocols: Vec<LandingProtocolSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing_deploy_job: Option<LandingDeployJobStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -595,11 +701,74 @@ pub struct LookingGlassRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandingNodeStateResponse {
+    pub node_id: i64,
+    pub online: bool,
+    pub ws_connected: bool,
+    pub supports_landing: bool,
+    pub terminal_disabled: bool,
+    #[serde(default)]
+    pub desired_protocols: Vec<LandingProtocolDeploySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_job: Option<LandingDeployJobStatus>,
+    #[serde(default)]
+    pub protocols: Vec<LandingProtocolDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum LandingDeployBatchRequest {
+    Batch {
+        specs: Vec<LandingProtocolDeploySpec>,
+    },
+    Single(LandingProtocolDeploySpec),
+}
+
+impl LandingDeployBatchRequest {
+    pub fn into_specs(self) -> Vec<LandingProtocolDeploySpec> {
+        match self {
+            Self::Batch { specs } => specs,
+            Self::Single(spec) => vec![spec],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandingServiceControlRequest {
+    pub protocol: LandingProtocolKind,
+    pub op: LandingServiceOp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandingUninstallRequest {
+    #[serde(default)]
+    pub protocol: Option<LandingProtocolKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandingUpdateRequest {
+    #[serde(default)]
+    pub protocol: Option<LandingProtocolKind>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandingWgPeerRequest {
+    #[serde(default)]
+    pub peer_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LookingGlassResultItem {
     pub node_id: i64,
     pub node_name: String,
     pub node_role: NodeRole,
     pub node_region: String,
+    #[serde(default)]
+    pub node_country: String,
     pub node_line_tag: String,
     pub outbound_bind_ipv4: Option<String>,
     pub interface_name: Option<String>,
@@ -1016,5 +1185,46 @@ mod tests {
         )
         .expect("legacy LiveTrafficResponse JSON without node_rule_rates");
         assert!(legacy_live.node_rule_rates.is_empty());
+
+        let landing_req: CreateNodeRequest = serde_json::from_str(
+            r#"{
+                "name": "jp-landing",
+                "role": "landing",
+                "country": "JP",
+                "landing_desired_protocols": [
+                    {"protocol": "ss", "port": 2525, "ss_cipher": "2022-blake3-aes-256-gcm"},
+                    {"protocol": "snell", "snell_version": 6}
+                ]
+            }"#,
+        )
+        .expect("CreateNodeRequest landing");
+        assert_eq!(landing_req.role, NodeRole::Landing);
+        assert_eq!(landing_req.country.as_deref(), Some("JP"));
+        assert_eq!(landing_req.landing_desired_protocols.len(), 2);
+
+        let rpc_msg = WsServerMessage::LandingRequest {
+            request_id: "req-1".into(),
+            action: LandingAction::Inspect,
+        };
+        let encoded = serde_json::to_string(&rpc_msg).unwrap();
+        let decoded: WsServerMessage = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            WsServerMessage::LandingRequest { request_id, action } => {
+                assert_eq!(request_id, "req-1");
+                assert_eq!(action, LandingAction::Inspect);
+            }
+            other => panic!("unexpected WsServerMessage: {other:?}"),
+        }
+
+        let batch: LandingDeployBatchRequest = serde_json::from_str(
+            r#"{"specs":[{"protocol":"ss","port":2525},{"protocol":"anytls"}]}"#,
+        )
+        .expect("batch LandingDeployBatchRequest");
+        assert_eq!(batch.into_specs().len(), 2);
+
+        let single: LandingDeployBatchRequest =
+            serde_json::from_str(r#"{"protocol":"snell","port":6160,"snell_version":6}"#)
+                .expect("single LandingDeployBatchRequest");
+        assert_eq!(single.into_specs().len(), 1);
     }
 }

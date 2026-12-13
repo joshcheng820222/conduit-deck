@@ -20,9 +20,11 @@ async function loadTsModule(relPath) {
   return import(`data:text/javascript;base64,${encoded}`);
 }
 
-const [geo, trafficMap] = await Promise.all([
+const [geo, trafficMap, country, landingShare] = await Promise.all([
   loadTsModule('utils/geo.ts'),
   loadTsModule('utils/trafficMap.ts'),
+  loadTsModule('utils/country.ts'),
+  loadTsModule('utils/landingShare.ts'),
 ]);
 
 function makeNode(overrides = {}) {
@@ -813,4 +815,143 @@ test('asynchronous entry omission or zero rule_rate does not suppress valid exit
     }),
     0,
   );
+});
+
+test('resolveNodeGeo falls back to explicit node.country when region is empty', () => {
+  const deLanding = makeNode({
+    id: 91,
+    name: 'Server-Alpha',
+    role: 'landing',
+    region: '',
+    country: 'DE',
+  });
+  const resolved = geo.resolveNodeGeo(deLanding, {});
+  assert.ok(resolved);
+  assert.equal(resolved.countryCode, 'DE');
+  assert.equal(resolved.source, 'country');
+});
+
+test('traffic map attributes domain target arcs to managed landing_node_id', () => {
+  const entry = makeNode({
+    id: 1,
+    name: 'SZ-Entry',
+    role: 'entry',
+    country: 'CN',
+    region: 'CN-GD',
+    public_ip: '203.0.113.10',
+  });
+  const landing = makeNode({
+    id: 2,
+    name: 'JP-Landing',
+    role: 'landing',
+    country: 'JP',
+    region: 'JP',
+    public_ip: '198.51.100.20',
+  });
+  const rule = makeRule({
+    id: 99,
+    name: 'JP-With-Landing',
+    entry_node_id: 1,
+    rule_group: 'with_landing',
+    targets: [
+      {
+        host: 'jp-landing.example.net',
+        port: 18443,
+        enabled: true,
+        landing_node_id: 2,
+        landing_protocol: 'snell',
+      },
+    ],
+  });
+
+  const graph = trafficMap.buildTrafficMapGraph(
+    buildGraphInputs({
+      nodes: [entry, landing],
+      rules: [rule],
+      ruleRates: [{ rule_id: 99, upload_bps: 4000, download_bps: 6000 }],
+      nodeRuleRates: [{ node_id: 1, rule_id: 99, upload_bps: 4000, download_bps: 6000 }],
+      hasNodeRuleTelemetry: true,
+    }),
+  );
+
+  const arc = graph.arcs.find((a) => a.key === 'node:1->node:2');
+  assert.ok(arc, 'expected node:1->node:2 arc via landing_node_id');
+  assert.equal(arc.totalBps, 10000);
+});
+
+test('country defaults apply CN only to entry and landingShare rewrites endpoint for Entry rule', () => {
+  assert.equal(country.defaultCountryForRole('entry'), 'CN');
+  for (const role of ['exit', 'relay', 'egress', 'landing', 'overseas_direct']) {
+    assert.equal(country.defaultCountryForRole(role), '');
+  }
+  assert.deepEqual(
+    country.PRIMARY_COUNTRY_PRESETS.map((c) => c.code),
+    ['CN', 'HK', 'JP', 'SG', 'US', 'DE'],
+  );
+
+  const entryNode = makeNode({ id: 1, role: 'entry', country: 'CN', name: 'SZ-Entry' });
+  const exitNode = makeNode({ id: 2, role: 'exit', country: 'HK', name: 'HK-IX' });
+  const landingNode = makeNode({ id: 3, role: 'landing', country: 'JP', name: 'JP-Landing' });
+  const nodeMap = new Map([
+    [1, entryNode],
+    [2, exitNode],
+    [3, landingNode],
+  ]);
+  const rule = makeRule({
+    id: 77,
+    mode: 'ix_chain',
+    entry_node_id: 1,
+    exit_node_id: 2,
+    targets: [
+      {
+        host: '198.51.100.3',
+        port: 8388,
+        enabled: true,
+        landing_node_id: 3,
+        landing_protocol: 'ss',
+      },
+    ],
+  });
+  assert.equal(country.resolveRuleDestinationCountry(rule, nodeMap), 'JP');
+
+  const ssConfigs = landingShare.buildLandingClientConfigs(
+    {
+      protocol: 'ss',
+      installed: true,
+      running: true,
+      port: 8388,
+      transport: 'tcp_udp',
+      detail: '',
+      ss_cipher: '2022-blake3-aes-128-gcm',
+      ss_tfo: true,
+      password: 'secret-password',
+    },
+    { serverHost: '203.0.113.88', serverPort: 20443, tag: 'JP-SS' },
+  );
+  assert.ok(ssConfigs.uri?.includes('@203.0.113.88:20443#JP-SS'));
+  assert.ok(ssConfigs.surge?.includes('ss, 203.0.113.88, 20443'));
+
+  const wgConfigs = landingShare.buildLandingClientConfigs(
+    {
+      protocol: 'wg',
+      installed: true,
+      running: true,
+      port: 51820,
+      transport: 'udp',
+      detail: '',
+      wg_peers: [
+        {
+          name: 'client1',
+          ipv4: '10.66.66.2/32',
+          ipv6: 'fd66:66::2/128',
+          public_key: 'pub',
+          private_key: 'priv',
+          preshared_key: 'psk',
+          client_conf: '[Interface]\nPrivateKey = priv\n[Peer]\nPublicKey = spub\nEndpoint = 198.51.100.3:51820\n',
+        },
+      ],
+    },
+    { serverHost: '203.0.113.88', serverPort: 21820, tag: 'JP-WG' },
+  );
+  assert.ok(wgConfigs.wgPeers?.[0]?.conf.includes('Endpoint = 203.0.113.88:21820'));
 });

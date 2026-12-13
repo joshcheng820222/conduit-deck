@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, RefreshCw, Shield, Terminal } from 'lucide-react';
+import { AlertTriangle, Globe, Layers, RefreshCw, Shield, Terminal } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   BlockedProtocol,
   CreateNodePayload,
   IpStack,
+  LandingProtocolDeploySpec,
+  LandingProtocolKind,
   NodeRole,
   NodeView,
   ProxyProtocol,
@@ -12,6 +14,17 @@ import type {
   TrafficQuotaCycle,
 } from '../api/types';
 import { Badge, ConfirmDialog, CopyButton, Drawer } from './ui';
+import {
+  ALL_COUNTRY_PRESETS,
+  PRIMARY_COUNTRY_PRESETS,
+  defaultCountryForRole,
+  normalizeCountryCode,
+} from '../utils/country';
+import {
+  LANDING_PROTOCOL_META,
+  LANDING_PROTOCOL_ORDER,
+  SS_CIPHERS,
+} from '../utils/landingShare';
 import {
   buildNodeDeploySnippet,
   buildNodeUninstallSnippet,
@@ -34,14 +47,16 @@ interface NodeDrawerProps {
   editing: NodeView | null;
   onClose: () => void;
   onSaved: (node: NodeView) => void;
+  onOpenLanding?: (node: NodeView) => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
 const ROLE_OPTIONS: { value: NodeRole; label: string; hint: string }[] = [
-  { value: 'entry', label: '前置入口', hint: '面向公网接收客户端连接' },
+  { value: 'entry', label: '前置入口', hint: '面向公网接收客户端连接（默认中国）' },
   { value: 'exit', label: 'IX 出口', hint: '通过专线接收前置流量并出站' },
   { value: 'relay', label: '通用节点', hint: '单机直连或接出口节点' },
-  { value: 'egress', label: '出口', hint: '独立落地机，可接在通用或 IX 之后' },
+  { value: 'egress', label: '出口', hint: '独立出站机，可接在通用或 IX 之后' },
+  { value: 'landing', label: '落地', hint: '部署多协议落地机并供专线直接选择' },
   { value: 'overseas_direct', label: '海外直连机', hint: '海外回国优化线路 VPS / 独服' },
 ];
 
@@ -94,10 +109,15 @@ export function NodeDrawer({
   editing,
   onClose,
   onSaved,
+  onOpenLanding,
   onNotify,
 }: NodeDrawerProps) {
   const [name, setName] = useState('');
   const [role, setRole] = useState<NodeRole>('entry');
+  const [country, setCountry] = useState('CN');
+  const [countryTouched, setCountryTouched] = useState(false);
+  const [landingDesired, setLandingDesired] = useState<LandingProtocolDeploySpec[]>([]);
+  const [expandedDesired, setExpandedDesired] = useState<Record<string, boolean>>({});
   const [ipStack, setIpStack] = useState<IpStack>('ipv4');
   const [publicIp, setPublicIp] = useState('');
   const [privateIp, setPrivateIp] = useState('');
@@ -142,6 +162,10 @@ export function NodeDrawer({
     if (editing) {
       setName(editing.name);
       setRole(editing.role);
+      setCountry(normalizeCountryCode(editing.country ?? '') || (editing.country ?? ''));
+      setCountryTouched(true);
+      setLandingDesired(editing.landing_desired_protocols ?? []);
+      setExpandedDesired({});
       setIpStack(editing.ip_stack || 'ipv4');
       setPublicIp(editing.public_ip);
       setPrivateIp(editing.private_ip);
@@ -186,6 +210,10 @@ export function NodeDrawer({
     } else {
       setName('');
       setRole('entry');
+      setCountry(defaultCountryForRole('entry'));
+      setCountryTouched(false);
+      setLandingDesired([]);
+      setExpandedDesired({});
       setIpStack('ipv4');
       setPublicIp('');
       setPrivateIp('');
@@ -225,7 +253,30 @@ export function NodeDrawer({
     ) {
       setBlockedProtocols([...DEFAULT_BLOCKED_PROTOCOLS]);
     }
+    if (!editing && !countryTouched) {
+      setCountry(defaultCountryForRole(nextRole));
+    } else if (nextRole === 'entry' && !country.trim()) {
+      setCountry('CN');
+    }
     setRole(nextRole);
+  };
+
+  const toggleDesiredProtocol = (proto: LandingProtocolKind) => {
+    setLandingDesired((prev) => {
+      if (prev.some((s) => s.protocol === proto)) {
+        return prev.filter((s) => s.protocol !== proto);
+      }
+      return [...prev, { protocol: proto }];
+    });
+  };
+
+  const updateDesiredSpec = (
+    proto: LandingProtocolKind,
+    patch: Partial<LandingProtocolDeploySpec>,
+  ) => {
+    setLandingDesired((prev) =>
+      prev.map((item) => (item.protocol === proto ? { ...item, ...patch } : item)),
+    );
   };
 
   const activeProxyUrl = isPoIntranet
@@ -314,6 +365,7 @@ export function NodeDrawer({
       public_ip: publicIp.trim(),
       private_ip: privateIp.trim(),
       region: region.trim(),
+      country: normalizeCountryCode(country),
       line_tag: lineTag.trim(),
       port_range: portRange.trim() || '10000-60000',
       remark: remark.trim(),
@@ -332,6 +384,7 @@ export function NodeDrawer({
       blocked_protocols: roleSupportsBlockedProtocols(role)
         ? normalizeBlockedProtocols(blockedProtocols)
         : [],
+      landing_desired_protocols: role === 'landing' ? landingDesired : [],
       ...(initialUsedBytes !== undefined ? { initial_used_bytes: initialUsedBytes } : {}),
       ...(setUsedBytes !== undefined ? { set_used_bytes: setUsedBytes } : {}),
     };
@@ -573,6 +626,228 @@ export function NodeDrawer({
             </div>
           )}
 
+          {role === 'landing' && (
+            <div
+              style={{
+                borderColor:
+                  landingDesired.length > 0 ? 'var(--accent)' : 'var(--border)',
+                backgroundColor: 'var(--bg-canvas)',
+              }}
+              className="rounded-[3px] border p-3.5 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Layers
+                    className="h-4 w-4 shrink-0 text-[var(--accent)]"
+                    strokeWidth={1.75}
+                  />
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      落地协议配置（集成 ss-rust v2.2.1）
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      {activeNode
+                        ? '节点上线后可随时远程部署、启停、导出配置或管理 WireGuard 多 Peer'
+                        : '勾选需要预装的协议；节点部署面板 Agent 首次连线后将按顺序自动静默安装'}
+                    </div>
+                  </div>
+                </div>
+                {activeNode && onOpenLanding && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenLanding(activeNode)}
+                    className="rd-btn-secondary !py-1 !px-2.5 !text-[12px]"
+                  >
+                    <Layers className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    打开协议管理面板
+                  </button>
+                )}
+              </div>
+
+              {activeNode?.landing_protocols &&
+                activeNode.landing_protocols.filter((p) => p.installed).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {activeNode.landing_protocols
+                      .filter((p) => p.installed)
+                      .map((p) => (
+                        <Badge key={p.protocol} tone={p.running ? 'ok' : 'warn'}>
+                          {LANDING_PROTOCOL_META[p.protocol].shortLabel} :{p.port}
+                          {p.running ? ' 运行中' : ' 已停止'}
+                        </Badge>
+                      ))}
+                  </div>
+                )}
+
+              {(!activeNode || !editing) && (
+                <div className="space-y-2">
+                  {LANDING_PROTOCOL_ORDER.map((kind) => {
+                    const meta = LANDING_PROTOCOL_META[kind];
+                    const spec = landingDesired.find((s) => s.protocol === kind);
+                    const checked = Boolean(spec);
+                    const expanded = Boolean(expandedDesired[kind]);
+                    return (
+                      <div
+                        key={kind}
+                        style={{
+                          backgroundColor: checked
+                            ? 'var(--accent-soft)'
+                            : 'var(--bg-surface)',
+                          borderColor: checked ? 'var(--accent)' : 'var(--border)',
+                        }}
+                        className="rounded-[3px] border px-3 py-2 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-start gap-2.5 cursor-pointer flex-1">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleDesiredProtocol(kind)}
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                            />
+                            <span className="min-w-0">
+                              <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
+                                {meta.label}
+                              </span>
+                              <span className="block text-[11px] text-[var(--text-muted)]">
+                                {meta.summary}
+                              </span>
+                            </span>
+                          </label>
+                          {checked && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedDesired((prev) => ({
+                                  ...prev,
+                                  [kind]: !prev[kind],
+                                }))
+                              }
+                              className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                            >
+                              {expanded ? '收起参数' : '自定义参数'}
+                            </button>
+                          )}
+                        </div>
+
+                        {checked && expanded && spec && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-[var(--border)]">
+                            <div>
+                              <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                端口（留空随机）
+                              </label>
+                              <input
+                                className="rd-input font-mono !py-1 !text-[12px]"
+                                placeholder={`建议 ${meta.defaultPort}`}
+                                value={spec.port ?? ''}
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  const num = raw ? Number(raw) : null;
+                                  updateDesiredSpec(kind, {
+                                    port: num && Number.isInteger(num) ? num : null,
+                                  });
+                                }}
+                              />
+                            </div>
+                            {kind === 'ss' && (
+                              <div>
+                                <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                  加密算法
+                                </label>
+                                <select
+                                  className="rd-input font-mono !py-1 !text-[12px]"
+                                  value={spec.ss_cipher || '2022-blake3-aes-128-gcm'}
+                                  onChange={(e) =>
+                                    updateDesiredSpec(kind, { ss_cipher: e.target.value })
+                                  }
+                                >
+                                  {SS_CIPHERS.map((c) => (
+                                    <option key={c} value={c}>
+                                      {c}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+                            {kind === 'snell' && (
+                              <div>
+                                <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                  Snell 版本
+                                </label>
+                                <select
+                                  className="rd-input !py-1 !text-[12px]"
+                                  value={spec.snell_version ?? 6}
+                                  onChange={(e) =>
+                                    updateDesiredSpec(kind, {
+                                      snell_version: Number(e.target.value) === 5 ? 5 : 6,
+                                    })
+                                  }
+                                >
+                                  <option value={6}>v6</option>
+                                  <option value={5}>v5</option>
+                                </select>
+                              </div>
+                            )}
+                            {kind === 'anytls' && (
+                              <div>
+                                <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                  伪装 SNI（可选）
+                                </label>
+                                <input
+                                  className="rd-input font-mono !py-1 !text-[12px]"
+                                  placeholder="www.bing.com"
+                                  value={spec.sni ?? ''}
+                                  onChange={(e) =>
+                                    updateDesiredSpec(kind, {
+                                      sni: e.target.value.trim() || null,
+                                    })
+                                  }
+                                />
+                              </div>
+                            )}
+                            {kind === 'socks' && (
+                              <div>
+                                <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                  用户名（可选）
+                                </label>
+                                <input
+                                  className="rd-input font-mono !py-1 !text-[12px]"
+                                  placeholder="默认 ssrust"
+                                  value={spec.username ?? ''}
+                                  onChange={(e) =>
+                                    updateDesiredSpec(kind, {
+                                      username: e.target.value.trim() || null,
+                                    })
+                                  }
+                                />
+                              </div>
+                            )}
+                            {kind === 'wg' && (
+                              <div>
+                                <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                  首个 Peer 名称（可选）
+                                </label>
+                                <input
+                                  className="rd-input font-mono !py-1 !text-[12px]"
+                                  placeholder="client1"
+                                  value={spec.wg_peer_name ?? ''}
+                                  onChange={(e) =>
+                                    updateDesiredSpec(kind, {
+                                      wg_peer_name: e.target.value.trim() || null,
+                                    })
+                                  }
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           <div>
             <label className="block text-[12.5px] font-medium text-[var(--text-primary)] mb-1.5">
               监听协议栈（联动生成安装脚本监听参数）
@@ -669,14 +944,80 @@ export function NodeDrawer({
             </div>
           </div>
 
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+              <label className="inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--text-primary)]">
+                <Globe className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
+                所属国家 / 地区{role === 'entry' ? '（前置入口默认中国，用于国家专线匹配）' : '（用于在专线规则中按国家快捷筛建）'}
+              </label>
+              <select
+                className="rd-input !w-auto !py-1 !px-2 !text-[12px]"
+                value={country}
+                onChange={(e) => {
+                  setCountryTouched(true);
+                  setCountry(e.target.value);
+                }}
+              >
+                <option value="">未设置</option>
+                {ALL_COUNTRY_PRESETS.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.flag} {c.name} ({c.code})
+                  </option>
+                ))}
+                {country && !ALL_COUNTRY_PRESETS.some((c) => c.code === country) && (
+                  <option value={country}>{country}</option>
+                )}
+              </select>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {PRIMARY_COUNTRY_PRESETS.map((preset) => {
+                const active = country === preset.code;
+                return (
+                  <button
+                    key={preset.code}
+                    type="button"
+                    onClick={() => {
+                      setCountryTouched(true);
+                      setCountry(preset.code);
+                    }}
+                    style={{
+                      backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                      borderColor: active ? 'var(--accent)' : 'var(--border)',
+                      color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                  >
+                    <span>{preset.flag}</span>
+                    <span>{preset.name}</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                onClick={() => {
+                  setCountryTouched(true);
+                  setCountry('');
+                }}
+                style={{
+                  backgroundColor: country === '' ? 'var(--bg-muted)' : 'var(--bg-surface)',
+                  borderColor: country === '' ? 'var(--border-strong)' : 'var(--border)',
+                  color: 'var(--text-secondary)',
+                }}
+                className="rounded-[3px] border px-2.5 py-1 text-[12px] transition-colors cursor-pointer"
+              >
+                未设置
+              </button>
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-3.5">
             <div>
               <label className="block text-[12.5px] font-medium text-[var(--text-primary)] mb-1">
-                地区
+                城市 / 机房标识（可选）
               </label>
               <input
                 className="rd-input"
-                placeholder="例如 HK / SZ / JP"
+                placeholder="例如 HKG / Tokyo / Frankfurt"
                 value={region}
                 onChange={(e) => setRegion(e.target.value)}
               />

@@ -3,10 +3,11 @@ use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
-    filter_displayable_interfaces, BlockedProtocol, ForwardRule, IpStack, ListenerError,
-    LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole, Protocol, ProxyProtocolVersion,
-    RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, TrafficCountMode,
-    TrafficQuotaCycle,
+    filter_displayable_interfaces, infer_country_from_text, normalize_node_country,
+    BlockedProtocol, ForwardRule, IpStack, LandingProtocolDeploySpec, LandingProtocolSummary,
+    ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole, Protocol,
+    ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
+    TrafficCountMode, TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
     CreateNodeRequest, CreateRuleRequest, McpSettingsView, NodeRuntimeView, NodeStatusReport,
@@ -73,10 +74,11 @@ impl Default for TelegramSettingsRecord {
         }
     }
 }
-const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, private_ip, region, line_tag, \
+const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, private_ip, region, country, line_tag, \
     port_range, remark, is_po_intranet, proxy_protocol, proxy_host, proxy_port, \
     proxy_username, proxy_password, disable_terminal, traffic_quota_cycle, traffic_limit_bytes, \
-    traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, created_at";
+    traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, \
+    landing_desired_protocols_json, created_at";
 
 const RULE_SELECT_COLS: &str = "id, name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
     exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
@@ -174,6 +176,7 @@ impl Db {
                 public_ip TEXT NOT NULL DEFAULT '',
                 private_ip TEXT NOT NULL DEFAULT '',
                 region TEXT NOT NULL DEFAULT '',
+                country TEXT NOT NULL DEFAULT '',
                 line_tag TEXT NOT NULL DEFAULT '',
                 port_range TEXT NOT NULL DEFAULT '10000-60000',
                 remark TEXT NOT NULL DEFAULT '',
@@ -190,6 +193,7 @@ impl Db {
                 traffic_reset_day INTEGER NOT NULL DEFAULT 1,
                 traffic_reset_month INTEGER NOT NULL DEFAULT 1,
                 blocked_protocols_json TEXT NOT NULL DEFAULT '[]',
+                landing_desired_protocols_json TEXT NOT NULL DEFAULT '[]',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             "#,
@@ -249,7 +253,8 @@ impl Db {
                 occupied_tcp_ports_json TEXT NOT NULL DEFAULT '[]',
                 occupied_udp_ports_json TEXT NOT NULL DEFAULT '[]',
                 terminal_disabled INTEGER NOT NULL DEFAULT 0,
-                applied_revision INTEGER
+                applied_revision INTEGER,
+                landing_protocols_json TEXT NOT NULL DEFAULT '[]'
             );
             "#,
         )
@@ -285,6 +290,13 @@ impl Db {
         if !col_names.contains("applied_revision") {
             sqlx::query(
                 "ALTER TABLE node_runtime_status ADD COLUMN applied_revision INTEGER",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+        if !col_names.contains("landing_protocols_json") {
+            sqlx::query(
+                "ALTER TABLE node_runtime_status ADD COLUMN landing_protocols_json TEXT NOT NULL DEFAULT '[]'",
             )
             .execute(&self.pool)
             .await?;
@@ -349,6 +361,14 @@ impl Db {
             (
                 "blocked_protocols_json",
                 "ALTER TABLE nodes ADD COLUMN blocked_protocols_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "country",
+                "ALTER TABLE nodes ADD COLUMN country TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "landing_desired_protocols_json",
+                "ALTER TABLE nodes ADD COLUMN landing_desired_protocols_json TEXT NOT NULL DEFAULT '[]'",
             ),
         ] {
             if !node_col_names.contains(col) {
@@ -415,6 +435,44 @@ impl Db {
                 .await?;
                 sqlx::query("INSERT INTO schema_migrations (name) VALUES (?)")
                     .bind(RELAX_DEFAULT_BLOCKED_PROTOCOLS_MIGRATION)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        }
+
+        {
+            const BACKFILL_COUNTRY_MIGRATION: &str = "20261213_backfill_node_country";
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let applied: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM schema_migrations WHERE name = ?")
+                    .bind(BACKFILL_COUNTRY_MIGRATION)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if applied.is_none() {
+                let rows = sqlx::query(
+                    "SELECT id, role, name, region, country FROM nodes WHERE TRIM(country) = ''",
+                )
+                .fetch_all(&mut *tx)
+                .await?;
+                for row in rows {
+                    let id: i64 = row.get("id");
+                    let role_str: String = row.get("role");
+                    let name: String = row.get("name");
+                    let region: String = row.get("region");
+                    let inferred = infer_country_from_text(&region)
+                        .or_else(|| infer_country_from_text(&name))
+                        .or_else(|| (role_str == "entry").then_some("CN"));
+                    if let Some(code) = inferred {
+                        sqlx::query("UPDATE nodes SET country = ? WHERE id = ?")
+                            .bind(code)
+                            .bind(id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                }
+                sqlx::query("INSERT INTO schema_migrations (name) VALUES (?)")
+                    .bind(BACKFILL_COUNTRY_MIGRATION)
                     .execute(&mut *tx)
                     .await?;
             }
@@ -630,11 +688,18 @@ impl Db {
             BlockedProtocol::normalize_for_role(req.role, req.blocked_protocols.as_deref());
         let blocked_json =
             serde_json::to_string(&normalized_blocked).unwrap_or_else(|_| "[]".to_string());
+        let normalized_country = normalize_node_country(req.role, req.country.as_deref());
+        let desired_json = if req.role == NodeRole::Landing {
+            serde_json::to_string(&req.landing_desired_protocols)
+                .unwrap_or_else(|_| "[]".to_string())
+        } else {
+            "[]".to_string()
+        };
         let res = sqlx::query(
-            "INSERT INTO nodes (name, role, ip_stack, token, public_ip, private_ip, region, line_tag, port_range, remark, \
+            "INSERT INTO nodes (name, role, ip_stack, token, public_ip, private_ip, region, country, line_tag, port_range, remark, \
              is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password, disable_terminal, \
-             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, landing_desired_protocols_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.name.trim())
         .bind(req.role.as_str())
@@ -643,6 +708,7 @@ impl Db {
         .bind(req.public_ip.trim())
         .bind(req.private_ip.trim())
         .bind(req.region.trim())
+        .bind(&normalized_country)
         .bind(req.line_tag.trim())
         .bind(req.port_range.trim())
         .bind(req.remark.trim())
@@ -659,6 +725,7 @@ impl Db {
         .bind(req.traffic_reset_day.clamp(1, 31) as i64)
         .bind(req.traffic_reset_month.clamp(1, 12) as i64)
         .bind(&blocked_json)
+        .bind(&desired_json)
         .execute(&self.pool)
         .await?;
         let id = res.last_insert_rowid();
@@ -670,12 +737,18 @@ impl Db {
             BlockedProtocol::normalize_for_role(node.role, Some(&node.blocked_protocols));
         let blocked_json =
             serde_json::to_string(&normalized_blocked).unwrap_or_else(|_| "[]".to_string());
+        let desired_json = if node.role == NodeRole::Landing {
+            serde_json::to_string(&node.landing_desired_protocols)
+                .unwrap_or_else(|_| "[]".to_string())
+        } else {
+            "[]".to_string()
+        };
         let res = sqlx::query(
-            "UPDATE nodes SET name = ?, role = ?, ip_stack = ?, public_ip = ?, private_ip = ?, region = ?, line_tag = ?, \
+            "UPDATE nodes SET name = ?, role = ?, ip_stack = ?, public_ip = ?, private_ip = ?, region = ?, country = ?, line_tag = ?, \
              port_range = ?, remark = ?, is_po_intranet = ?, proxy_protocol = ?, proxy_host = ?, proxy_port = ?, \
              proxy_username = ?, proxy_password = ?, disable_terminal = ?, \
              traffic_quota_cycle = ?, traffic_limit_bytes = ?, traffic_count_mode = ?, \
-             traffic_reset_day = ?, traffic_reset_month = ?, blocked_protocols_json = ? WHERE id = ?",
+             traffic_reset_day = ?, traffic_reset_month = ?, blocked_protocols_json = ?, landing_desired_protocols_json = ? WHERE id = ?",
         )
         .bind(&node.name)
         .bind(node.role.as_str())
@@ -683,6 +756,7 @@ impl Db {
         .bind(&node.public_ip)
         .bind(&node.private_ip)
         .bind(&node.region)
+        .bind(&node.country)
         .bind(&node.line_tag)
         .bind(&node.port_range)
         .bind(&node.remark)
@@ -699,11 +773,20 @@ impl Db {
         .bind(node.traffic_reset_day.clamp(1, 31) as i64)
         .bind(node.traffic_reset_month.clamp(1, 12) as i64)
         .bind(&blocked_json)
+        .bind(&desired_json)
         .bind(node.id)
         .execute(&self.pool)
         .await?;
 
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn clear_node_landing_desired_protocols(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query("UPDATE nodes SET landing_desired_protocols_json = '[]' WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn rotate_node_token(&self, id: i64, new_token: &str) -> Result<bool, sqlx::Error> {
@@ -719,7 +802,7 @@ impl Db {
         let rules = self.list_rules().await?;
         let cnt = rules
             .iter()
-            .filter(|r| r.all_node_ids().contains(&node_id))
+            .filter(|r| r.referenced_node_ids().contains(&node_id))
             .count();
         Ok(cnt as i64)
     }
@@ -995,12 +1078,14 @@ impl Db {
             serde_json::to_string(&report.occupied_tcp_ports).unwrap_or_else(|_| "[]".into());
         let occupied_udp_json =
             serde_json::to_string(&report.occupied_udp_ports).unwrap_or_else(|_| "[]".into());
+        let landing_json =
+            serde_json::to_string(&report.landing_protocols).unwrap_or_else(|_| "[]".into());
 
         sqlx::query(
             r#"
             INSERT INTO node_runtime_status
-                (node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, uptime_secs, interfaces_json, listener_errors_json, occupied_tcp_ports_json, occupied_udp_ports_json, terminal_disabled, applied_revision)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, uptime_secs, interfaces_json, listener_errors_json, occupied_tcp_ports_json, occupied_udp_ports_json, terminal_disabled, applied_revision, landing_protocols_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET
                 last_seen = excluded.last_seen,
                 node_version = excluded.node_version,
@@ -1013,7 +1098,8 @@ impl Db {
                 occupied_tcp_ports_json = excluded.occupied_tcp_ports_json,
                 occupied_udp_ports_json = excluded.occupied_udp_ports_json,
                 terminal_disabled = excluded.terminal_disabled,
-                applied_revision = excluded.applied_revision
+                applied_revision = excluded.applied_revision,
+                landing_protocols_json = excluded.landing_protocols_json
             "#,
         )
         .bind(node_id)
@@ -1029,9 +1115,24 @@ impl Db {
         .bind(&occupied_udp_json)
         .bind(if report.terminal_disabled { 1i64 } else { 0i64 })
         .bind(report.applied_revision.map(|r| r as i64))
+        .bind(&landing_json)
         .execute(&self.pool)
         .await?;
 
+        Ok(())
+    }
+
+    pub async fn update_node_landing_summaries(
+        &self,
+        node_id: i64,
+        summaries: &[LandingProtocolSummary],
+    ) -> Result<(), sqlx::Error> {
+        let landing_json = serde_json::to_string(summaries).unwrap_or_else(|_| "[]".into());
+        sqlx::query("UPDATE node_runtime_status SET landing_protocols_json = ? WHERE node_id = ?")
+            .bind(&landing_json)
+            .bind(node_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1302,7 +1403,7 @@ impl Db {
         let rules = self.list_rules().await?;
         let status_rows = sqlx::query(
             "SELECT node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, \
-             uptime_secs, interfaces_json, listener_errors_json, terminal_disabled, applied_revision \
+             uptime_secs, interfaces_json, listener_errors_json, terminal_disabled, applied_revision, landing_protocols_json \
              FROM node_runtime_status",
         )
         .fetch_all(&self.pool)
@@ -1348,6 +1449,10 @@ impl Db {
             let applied_revision = row
                 .get::<Option<i64>, _>("applied_revision")
                 .and_then(|r| u64::try_from(r).ok());
+            let landing_protocols: Vec<LandingProtocolSummary> = serde_json::from_str(
+                row.get::<String, _>("landing_protocols_json").as_str(),
+            )
+            .unwrap_or_default();
             status_map.insert(
                 node_id,
                 NodeRuntimeView {
@@ -1364,6 +1469,8 @@ impl Db {
                     security_health: None,
                     terminal_disabled,
                     applied_revision,
+                    landing_protocols,
+                    landing_deploy_job: None,
                 },
             );
         }
@@ -1373,7 +1480,7 @@ impl Db {
             .map(|node| {
                 let rule_count = rules
                     .iter()
-                    .filter(|r| r.all_node_ids().contains(&node.id))
+                    .filter(|r| r.referenced_node_ids().contains(&node.id))
                     .count();
                 let window = compute_active_cycle(
                     today,
@@ -1398,6 +1505,8 @@ impl Db {
                     security_health: None,
                     terminal_disabled: default_term_disabled,
                     applied_revision: None,
+                    landing_protocols: vec![],
+                    landing_deploy_job: None,
                 });
                 NodeView {
                     node,
@@ -1713,15 +1822,26 @@ pub fn normalize_opt_ip(opt: &Option<String>) -> Option<String> {
 }
 
 fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
+    let role = NodeRole::from_db_str(row.get::<String, _>("role").as_str());
+    let landing_desired_protocols = if role == NodeRole::Landing {
+        serde_json::from_str::<Vec<LandingProtocolDeploySpec>>(
+            row.get::<String, _>("landing_desired_protocols_json")
+                .as_str(),
+        )
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Node {
         id: row.get("id"),
         name: row.get("name"),
-        role: NodeRole::from_db_str(row.get::<String, _>("role").as_str()),
+        role,
         ip_stack: IpStack::from_db_str(row.get::<String, _>("ip_stack").as_str()),
         token: row.get("token"),
         public_ip: row.get("public_ip"),
         private_ip: row.get("private_ip"),
         region: row.get("region"),
+        country: row.get("country"),
         line_tag: row.get("line_tag"),
         port_range: row.get("port_range"),
         remark: row.get("remark"),
@@ -1744,7 +1864,7 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
         traffic_reset_day: row.get::<i64, _>("traffic_reset_day").clamp(1, 31) as u8,
         traffic_reset_month: row.get::<i64, _>("traffic_reset_month").clamp(1, 12) as u8,
         blocked_protocols: BlockedProtocol::normalize_for_role(
-            NodeRole::from_db_str(row.get::<String, _>("role").as_str()),
+            role,
             Some(
                 &serde_json::from_str::<Vec<BlockedProtocol>>(
                     row.get::<String, _>("blocked_protocols_json").as_str(),
@@ -1752,6 +1872,7 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
                 .unwrap_or_default(),
             ),
         ),
+        landing_desired_protocols,
         created_at: row.get("created_at"),
     }
 }
@@ -1951,6 +2072,7 @@ mod tests {
             public_ip: pub_ip.to_string(),
             private_ip: priv_ip.to_string(),
             region: "HK".to_string(),
+            country: None,
             line_tag: "IX".to_string(),
             port_range: "10000-60000".to_string(),
             remark: String::new(),
@@ -1968,6 +2090,7 @@ mod tests {
             traffic_reset_month: 1,
             initial_used_bytes: None,
             blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
         }
     }
 
@@ -2247,6 +2370,8 @@ mod tests {
                         host: "8.8.8.8".into(),
                         port: 443,
                         enabled: true,
+                        landing_node_id: None,
+                        landing_protocol: None,
                     }],
                     load_balance_strategy: LoadBalanceStrategy::First,
                     proxy_protocol_send: ProxyProtocolVersion::Off,
@@ -2428,6 +2553,8 @@ mod tests {
                     host: "9.9.9.9".into(),
                     port: 443,
                     enabled: true,
+                    landing_node_id: None,
+                    landing_protocol: None,
                 }],
                 load_balance_strategy: LoadBalanceStrategy::First,
                 proxy_protocol_send: ProxyProtocolVersion::Off,
@@ -2720,6 +2847,7 @@ mod tests {
             applied_revision: Some(1),
             nic_rx_delta: None,
             nic_tx_delta: None,
+            landing_protocols: vec![],
         };
 
         db.upsert_node_status(node.id, &report).await.unwrap();

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Layers,
   LayoutGrid,
   List,
   Lock,
@@ -47,6 +48,8 @@ import {
   nodeServiceName,
 } from '../utils/deploy';
 import { parseSemverSupportsBlockedProtocols } from '../utils/ruleHops';
+import { formatCountryBadge, resolveNodeCountry } from '../utils/country';
+import { LANDING_PROTOCOL_META } from '../utils/landingShare';
 import { TerminalModal } from '../components/TerminalModal';
 import {
   Badge,
@@ -62,11 +65,12 @@ interface NodesPageProps {
   loading: boolean;
   onCreate: () => void;
   onEdit: (node: NodeView) => void;
+  onManageLanding?: (node: NodeView) => void;
   onChanged: () => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.4.0';
+const TARGET_NODE_VERSION = '1.5.0';
 const WS_DISCONNECTED_BADGE_TOOLTIP =
   'HTTP 心跳正常，但 WebSocket 控制通道未连接；远程终端、规则诊断与一键升级暂不可用，请重启节点服务或升级至 v1.3.1+';
 const WS_DISCONNECTED_ACTION_TOOLTIP =
@@ -96,6 +100,7 @@ export function NodesPage({
   loading,
   onCreate,
   onEdit,
+  onManageLanding,
   onChanged,
   onNotify,
 }: NodesPageProps) {
@@ -341,6 +346,10 @@ export function NodesPage({
                 label: `出口 (${nodes.filter((n) => n.role === 'egress').length})`,
               },
               {
+                key: 'landing',
+                label: `落地 (${nodes.filter((n) => n.role === 'landing').length})`,
+              },
+              {
                 key: 'overseas_direct',
                 label: `海外直连机 (${nodes.filter((n) => n.role === 'overseas_direct').length})`,
               },
@@ -429,6 +438,9 @@ export function NodesPage({
               n.online &&
               blockedList.length > 0 &&
               !parseSemverSupportsBlockedProtocols(n.node_version);
+            const countryLabel = formatCountryBadge(resolveNodeCountry(n));
+            const landingInstalled = (n.landing_protocols ?? []).filter((p) => p.installed);
+            const showLandingAction = n.role === 'landing' || landingInstalled.length > 0;
 
             return (
               <div
@@ -456,6 +468,7 @@ export function NodesPage({
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1">
                         <Badge tone={roleBadgeTone(n.role)}>{roleLabel(n.role)}</Badge>
+                        {countryLabel && <Badge tone="neutral">{countryLabel}</Badge>}
                         {n.ip_stack === 'ipv6' ? (
                           <Badge tone="neutral">IPv6</Badge>
                         ) : n.ip_stack === 'dual' ? (
@@ -495,6 +508,22 @@ export function NodesPage({
                             {formatBlockedProtocolsBadge(blockedList)}
                           </Badge>
                         )}
+                        {n.landing_deploy_job?.running && (
+                          <Badge tone="accent">
+                            <RefreshCw className="h-2.5 w-2.5 animate-spin" strokeWidth={2} />
+                            部署落地中
+                          </Badge>
+                        )}
+                        {landingInstalled.map((lp) => (
+                          <Badge
+                            key={lp.protocol}
+                            tone={lp.running ? 'ok' : 'warn'}
+                            className="font-mono"
+                            title={lp.detail || LANDING_PROTOCOL_META[lp.protocol].label}
+                          >
+                            {LANDING_PROTOCOL_META[lp.protocol].shortLabel}:{lp.port}
+                          </Badge>
+                        ))}
                       </div>
                     </div>
 
@@ -709,6 +738,16 @@ export function NodesPage({
                   className="flex flex-wrap items-center justify-between gap-1.5 border-t pt-2.5"
                 >
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {showLandingAction && onManageLanding && (
+                      <button
+                        type="button"
+                        onClick={() => onManageLanding(n)}
+                        className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                      >
+                        <Layers className="h-3 w-3" strokeWidth={1.75} />
+                        落地协议
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={!n.online || wsDisconnected || termLocked}
@@ -834,6 +873,9 @@ export function NodesPage({
                   n.online &&
                   blockedList.length > 0 &&
                   !parseSemverSupportsBlockedProtocols(n.node_version);
+                const countryLabel = formatCountryBadge(resolveNodeCountry(n));
+                const landingInstalled = (n.landing_protocols ?? []).filter((p) => p.installed);
+                const showLandingAction = n.role === 'landing' || landingInstalled.length > 0;
 
                 return (
                   <tr key={n.id} className="hover:bg-[var(--bg-muted)]/60">
@@ -852,7 +894,7 @@ export function NodesPage({
                         </span>
                       </div>
                       <div className="mt-0.5 pl-4 text-[12px] text-[var(--text-muted)] whitespace-nowrap">
-                        {n.region || '未填地区'} · 端口 {n.port_range}
+                        {countryLabel ? `${countryLabel}${n.region ? ` · ${n.region}` : ''}` : n.region || '未填地区'} · 端口 {n.port_range}
                       </div>
                     </td>
 
@@ -893,6 +935,22 @@ export function NodesPage({
                             {formatBlockedProtocolsBadge(blockedList)}
                           </Badge>
                         )}
+                        {n.landing_deploy_job?.running && (
+                          <Badge tone="accent">
+                            <RefreshCw className="h-2.5 w-2.5 animate-spin" strokeWidth={2} />
+                            部署落地中
+                          </Badge>
+                        )}
+                        {landingInstalled.map((lp) => (
+                          <Badge
+                            key={lp.protocol}
+                            tone={lp.running ? 'ok' : 'warn'}
+                            className="font-mono"
+                            title={lp.detail || LANDING_PROTOCOL_META[lp.protocol].label}
+                          >
+                            {LANDING_PROTOCOL_META[lp.protocol].shortLabel}:{lp.port}
+                          </Badge>
+                        ))}
                         {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
                       </div>
                       {n.node_version && (
@@ -1011,6 +1069,17 @@ export function NodesPage({
                         <span className="font-mono text-[12px] tabular text-[var(--text-secondary)] mr-0.5">
                           {n.rule_count} 条
                         </span>
+                        {showLandingAction && onManageLanding && (
+                          <button
+                            type="button"
+                            onClick={() => onManageLanding(n)}
+                            title="管理该节点上的 ss-rust 落地协议"
+                            className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                          >
+                            <Layers className="h-3 w-3" strokeWidth={1.75} />
+                            协议管理
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={
@@ -1187,6 +1256,7 @@ export function NodesPage({
                         { key: 'exit', label: 'IX 出口' },
                         { key: 'relay', label: '通用节点' },
                         { key: 'egress', label: '出口' },
+                        { key: 'landing', label: '落地' },
                         { key: 'overseas_direct', label: '海外直连机' },
                       ] as const
                     ).map((opt) => {

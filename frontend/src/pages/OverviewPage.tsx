@@ -13,6 +13,7 @@ import {
   roleBadgeTone,
   roleLabel,
 } from '../utils/format';
+import { formatCountryBadge, resolveNodeCountry } from '../utils/country';
 import {
   getEnabledStageNodes,
   getRuleStages,
@@ -407,6 +408,11 @@ export function OverviewPage({
                         <span className="font-medium text-[var(--text-primary)]">
                           {n.name}
                         </span>
+                        {formatCountryBadge(resolveNodeCountry(n)) && (
+                          <span className="text-[12px] text-[var(--text-secondary)]">
+                            {formatCountryBadge(resolveNodeCountry(n))}
+                          </span>
+                        )}
                         {n.region && (
                           <span className="text-[12px] text-[var(--text-muted)]">
                             {n.region}

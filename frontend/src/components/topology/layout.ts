@@ -206,7 +206,7 @@ export function buildTopologyModel(
     let column: TopoColumnKey = matchedStage ?? 'entry';
     if (!matchedStage) {
       if (nv?.role === 'exit') column = 'exit';
-      else if (nv?.role === 'egress') column = 'egress1';
+      else if (nv?.role === 'egress' || nv?.role === 'landing') column = 'egress1';
     }
 
     const rate = nodeRateMap.get(nodeId) ?? { upload_bps: 0, download_bps: 0 };
@@ -392,6 +392,9 @@ export function buildTopologyModel(
         const tKey = getTargetKeyForNode(leafEp.node_id, target.host, target.port);
         const tId = `target:${tKey}`;
         const endpoint = `${target.host}:${target.port}`;
+        const landingNode = target.landing_node_id
+          ? nodeMap.get(target.landing_node_id)
+          : undefined;
         let targetTopo = topoNodesMap.get(tId);
         if (!targetTopo) {
           targetTopo = {
@@ -399,9 +402,15 @@ export function buildTopologyModel(
             kind: 'target',
             column: 'target',
             title: endpoint,
-            subtitle: isLoopbackHost(target.host)
-              ? `${leafNode.title} · 本机服务`
-              : '落地目标',
+            subtitle: landingNode
+              ? `${landingNode.name}${
+                  target.landing_protocol
+                    ? ` · ${target.landing_protocol.toUpperCase()}`
+                    : ''
+                }`
+              : isLoopbackHost(target.host)
+                ? `${leafNode.title} · 本机服务`
+                : '落地目标',
             portSummary: `:${target.port}`,
             targetHost: target.host,
             targetPort: target.port,

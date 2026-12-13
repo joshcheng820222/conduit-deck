@@ -374,7 +374,8 @@ mod tests {
                     closed_reason = Some(reason);
                     break;
                 }
-                Ok(Some(WsNodeMessage::DiagResult { .. })) => {}
+                Ok(Some(WsNodeMessage::DiagResult { .. }))
+                | Ok(Some(WsNodeMessage::LandingResult { .. })) => {}
                 Ok(None) => break,
                 Err(_) => continue,
             }

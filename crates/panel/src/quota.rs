@@ -190,6 +190,7 @@ mod tests {
             public_ip: "1.1.1.1".into(),
             private_ip: String::new(),
             region: "HK".into(),
+            country: "CN".into(),
             line_tag: String::new(),
             port_range: "10000-60000".into(),
             remark: String::new(),
@@ -206,6 +207,7 @@ mod tests {
             traffic_reset_day: reset_day,
             traffic_reset_month: reset_month,
             blocked_protocols: Vec::new(),
+            landing_desired_protocols: Vec::new(),
             created_at: String::new(),
         }
     }

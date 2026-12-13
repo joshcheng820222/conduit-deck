@@ -220,7 +220,7 @@ fn parse_u64_digits(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-pub fn node_supports_smart_lb(version: &str) -> bool {
+pub fn node_supports_semver_at_least(version: &str, min: (u64, u64, u64)) -> bool {
     let trimmed = version.trim();
     let stripped = trimmed
         .strip_prefix('v')
@@ -233,14 +233,22 @@ pub fn node_supports_smart_lb(version: &str) -> bool {
     else {
         return false;
     };
-    let (Some(maj), Some(min), Some(pat)) = (
+    let (Some(maj), Some(min_v), Some(pat)) = (
         parse_u64_digits(maj_s),
         parse_u64_digits(min_s),
         parse_u64_digits(pat_s),
     ) else {
         return false;
     };
-    (maj, min, pat) >= (1, 3, 0)
+    (maj, min_v, pat) >= min
+}
+
+pub fn node_supports_smart_lb(version: &str) -> bool {
+    node_supports_semver_at_least(version, (1, 3, 0))
+}
+
+pub fn node_supports_landing(version: &str) -> bool {
+    node_supports_semver_at_least(version, (1, 5, 0))
 }
 
 /// Compile all active listener configs that `node_id` must serve.
@@ -447,6 +455,7 @@ mod tests {
             public_ip: pub_ip.into(),
             private_ip: priv_ip.into(),
             region: "HK".into(),
+            country: "HK".into(),
             line_tag: "IX".into(),
             port_range: "20000-20010".into(),
             remark: String::new(),
@@ -463,6 +472,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             blocked_protocols: Vec::new(),
+            landing_desired_protocols: Vec::new(),
             created_at: String::new(),
         }
     }
@@ -493,11 +503,15 @@ mod tests {
                     host: "198.51.100.10".into(),
                     port: 443,
                     enabled: true,
+                    landing_node_id: None,
+                    landing_protocol: None,
                 },
                 RuleTarget {
                     host: "198.51.100.11".into(),
                     port: 443,
                     enabled: true,
+                    landing_node_id: None,
+                    landing_protocol: None,
                 },
             ],
             load_balance_strategy: LoadBalanceStrategy::Failover,
@@ -622,6 +636,8 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 62525,
             enabled: true,
+            landing_node_id: None,
+            landing_protocol: None,
         }];
 
         let n1 = compile_node_listeners(1, &nodes, &[r3.clone()]);
@@ -659,6 +675,8 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 62525,
             enabled: true,
+            landing_node_id: None,
+            landing_protocol: None,
         }];
 
         let n4 = compile_node_listeners(4, &nodes, &[r2.clone()]);

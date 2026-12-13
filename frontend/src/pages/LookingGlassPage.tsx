@@ -19,6 +19,7 @@ import type {
   RulePrefill,
 } from '../api/types';
 import { protocolLabel, roleBadgeTone, roleLabel } from '../utils/format';
+import { formatCountryBadge, normalizeCountryCode, resolveNodeCountry } from '../utils/country';
 import { Badge, EmptyState } from '../components/ui';
 
 interface LookingGlassPageProps {
@@ -182,7 +183,7 @@ export function LookingGlassPage({
       prefill.exit_node_id = item.node_id;
       prefill.exit_outbound_ip = bindIp;
       prefill.rule_group = 'dedicated_only';
-    } else if (item.node_role === 'egress') {
+    } else if (item.node_role === 'egress' || item.node_role === 'landing') {
       prefill.use_egress_hop = true;
       prefill.egress_node_id = item.node_id;
       prefill.egress_outbound_ip = bindIp;
@@ -196,6 +197,8 @@ export function LookingGlassPage({
             ?.id ?? 0;
       }
       prefill.rule_group = 'with_landing';
+      const itemCountry = normalizeCountryCode(item.node_country || item.node_region);
+      if (itemCountry) prefill.target_country = itemCountry;
     } else if (item.node_role === 'relay' || item.node_role === 'overseas_direct') {
       prefill.mode = 'direct';
       prefill.entry_node_id = item.node_id;
@@ -361,6 +364,10 @@ export function LookingGlassPage({
                         label: `出口 (${onlineNodes.filter((n) => n.role === 'egress').length})`,
                       },
                       {
+                        key: 'landing',
+                        label: `落地 (${onlineNodes.filter((n) => n.role === 'landing').length})`,
+                      },
+                      {
                         key: 'relay',
                         label: `通用 (${onlineNodes.filter((n) => n.role === 'relay').length})`,
                       },
@@ -461,6 +468,11 @@ export function LookingGlassPage({
                           </div>
                           <div className="mt-1 flex flex-wrap items-center gap-1 pl-5">
                             <Badge tone={roleBadgeTone(n.role)}>{roleLabel(n.role)}</Badge>
+                            {formatCountryBadge(resolveNodeCountry(n)) && (
+                              <Badge tone="neutral">
+                                {formatCountryBadge(resolveNodeCountry(n))}
+                              </Badge>
+                            )}
                             {n.region && <Badge tone="neutral">{n.region}</Badge>}
                             {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
                             {n.interfaces.length > 0 && (
@@ -559,6 +571,9 @@ export function LookingGlassPage({
                             <Badge tone={roleBadgeTone(item.node_role)}>
                               {roleLabel(item.node_role)}
                             </Badge>
+                            {formatCountryBadge(item.node_country) && (
+                              <Badge tone="neutral">{formatCountryBadge(item.node_country)}</Badge>
+                            )}
                             {item.node_region && (
                               <span className="text-[11.5px] text-[var(--text-muted)]">
                                 {item.node_region}

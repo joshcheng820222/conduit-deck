@@ -10,6 +10,8 @@ export function nodeServiceName(role: NodeRole): string {
       return 'conduit-deck-relay';
     case 'egress':
       return 'conduit-deck-egress';
+    case 'landing':
+      return 'conduit-deck-landing';
     case 'overseas_direct':
       return 'conduit-deck-overseas-direct';
   }

@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   FilePlus2,
+  Globe,
   HelpCircle,
   Pause,
   Pencil,
@@ -15,12 +16,16 @@ import {
   Replace,
   Route,
   Search,
+  Share2,
   Trash2,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   ForwardRule,
   HealthLevel,
+  LandingNodeStateResponse,
+  LandingProtocolKind,
   LoadBalanceStrategy,
   NodeView,
   Protocol,
@@ -29,6 +34,7 @@ import type {
   RuleGroup,
   RuleLatencyReport,
   RuleMode,
+  RuleTarget,
 } from '../api/types';
 import {
   formatBytes,
@@ -43,6 +49,7 @@ import {
 import {
   getEgressStages,
   getEnabledStageNodes,
+  getEntryHops,
   getRuleNodeIds,
   getRuleStages,
   isEgressStageKind,
@@ -50,6 +57,15 @@ import {
   resolveStageHopHost,
   ruleTopologyBadgeLabel,
 } from '../utils/ruleHops';
+import {
+  formatCountryBadge,
+  getDedicatedLineCountryPresets,
+  resolveRuleDestinationCountry,
+} from '../utils/country';
+import {
+  LANDING_PROTOCOL_META,
+  buildLandingClientConfigs,
+} from '../utils/landingShare';
 import {
   BatchDiagnoseModal,
   BatchImportDrawer,
@@ -60,6 +76,7 @@ import {
   Badge,
   type BadgeTone,
   ConfirmDialog,
+  CopyButton,
   EmptyState,
   HealthIndicator,
   TableSkeleton,
@@ -71,7 +88,7 @@ interface RulesPageProps {
   ruleLatencies?: RuleLatencyReport[];
   currentRevision?: number;
   loading: boolean;
-  onCreate: () => void;
+  onCreate: (targetCountry?: string) => void;
   onEdit: (rule: ForwardRule) => void;
   onChanged: () => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
@@ -553,6 +570,7 @@ export function RulesPage({
   const [query, setQuery] = useState('');
   const [modeFilter, setModeFilter] = useState<'all' | RuleMode>('all');
   const [groupFilter, setGroupFilter] = useState<'all' | RuleGroup>('all');
+  const [countryFilter, setCountryFilter] = useState<string>('all');
   const [nodeFilter, setNodeFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<RuleStatusFilter>('all');
 
@@ -575,6 +593,42 @@ export function RulesPage({
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagResult, setDiagResult] = useState<RuleDiagResponse | null>(null);
   const [diagError, setDiagError] = useState<string | null>(null);
+
+  const [shareRule, setShareRule] = useState<ForwardRule | null>(null);
+  const [shareTargetIdx, setShareTargetIdx] = useState(0);
+  const [shareEntryIdx, setShareEntryIdx] = useState(0);
+  const [shareLandingState, setShareLandingState] =
+    useState<LandingNodeStateResponse | null>(null);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState<string | null>(null);
+
+  const loadShareLanding = async (landingNodeId: number) => {
+    setShareBusy(true);
+    setShareError(null);
+    setShareLandingState(null);
+    try {
+      const res = await api.getNodeLanding(landingNodeId);
+      setShareLandingState(res);
+      if (res.error) setShareError(res.error);
+    } catch (err) {
+      setShareError(err instanceof Error ? err.message : '拉取落地节点凭据失败');
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const openShareModal = (rule: ForwardRule) => {
+    const managedTargets = rule.targets.filter(
+      (t) => t.landing_node_id && t.landing_protocol,
+    );
+    const first = managedTargets[0];
+    setShareRule(rule);
+    setShareTargetIdx(0);
+    setShareEntryIdx(0);
+    if (first?.landing_node_id) {
+      void loadShareLanding(first.landing_node_id);
+    }
+  };
 
   const handleCopyEndpoint = async (key: string, endpoint: string) => {
     try {
@@ -605,6 +659,14 @@ export function RulesPage({
   };
 
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const countryPresets = useMemo(() => getDedicatedLineCountryPresets(nodes), [nodes]);
+  const ruleCountryMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const r of rules) {
+      m.set(r.id, resolveRuleDestinationCountry(r, nodeMap));
+    }
+    return m;
+  }, [rules, nodeMap]);
   const latencyMap = useMemo(
     () => new Map(ruleLatencies.map((l) => [l.rule_id, l])),
     [ruleLatencies],
@@ -640,6 +702,9 @@ export function RulesPage({
       if (modeFilter !== 'all' && r.mode !== modeFilter) return false;
       const g = r.rule_group || 'other';
       if (groupFilter !== 'all' && g !== groupFilter) return false;
+      if (countryFilter !== 'all' && ruleCountryMap.get(r.id) !== countryFilter) {
+        return false;
+      }
       if (filterNid !== null && !getRuleNodeIds(r).includes(filterNid)) {
         return false;
       }
@@ -684,10 +749,12 @@ export function RulesPage({
     rules,
     modeFilter,
     groupFilter,
+    countryFilter,
     nodeFilter,
     statusFilter,
     query,
     nodeMap,
+    ruleCountryMap,
     latencyMap,
     currentRevision,
   ]);
@@ -928,11 +995,13 @@ export function RulesPage({
           <button
             type="button"
             className="rd-btn-primary"
-            onClick={onCreate}
+            onClick={() => onCreate(countryFilter !== 'all' ? countryFilter : undefined)}
             disabled={nodes.length === 0}
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-            新建规则
+            {countryFilter !== 'all'
+              ? `新建${countryPresets.find((c) => c.code === countryFilter)?.name ?? countryFilter}专线`
+              : '新建规则'}
           </button>
         </div>
       </div>
@@ -1046,6 +1115,47 @@ export function RulesPage({
               className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
             >
               {opt.label} ({cnt})
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Country dedicated line filter */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] mr-1">
+          <Globe className="h-3.5 w-3.5" strokeWidth={1.75} />
+          国家专线：
+        </span>
+        <button
+          type="button"
+          onClick={() => setCountryFilter('all')}
+          style={{
+            backgroundColor: countryFilter === 'all' ? 'var(--accent-soft)' : 'var(--bg-surface)',
+            borderColor: countryFilter === 'all' ? 'var(--accent)' : 'var(--border)',
+            color: countryFilter === 'all' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
+          }}
+          className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+        >
+          全部国家
+        </button>
+        {countryPresets.map((preset) => {
+          const cnt = rules.filter((r) => ruleCountryMap.get(r.id) === preset.code).length;
+          const active = countryFilter === preset.code;
+          return (
+            <button
+              key={preset.code}
+              type="button"
+              onClick={() => setCountryFilter(preset.code)}
+              style={{
+                backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                borderColor: active ? 'var(--accent)' : 'var(--border)',
+                color: active ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
+              }}
+              className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+            >
+              <span>{preset.flag}</span>
+              <span>{preset.name}专线</span>
+              <span className="font-mono text-[11px] opacity-80">({cnt})</span>
             </button>
           );
         })}
@@ -1194,7 +1304,11 @@ export function RulesPage({
           }
           action={
             rules.length === 0 && nodes.length > 0 ? (
-              <button type="button" className="rd-btn-primary" onClick={onCreate}>
+              <button
+                type="button"
+                className="rd-btn-primary"
+                onClick={() => onCreate(countryFilter !== 'all' ? countryFilter : undefined)}
+              >
                 <Plus className="h-3.5 w-3.5" strokeWidth={2} />
                 新建规则
               </button>
@@ -1274,6 +1388,10 @@ export function RulesPage({
                       const enabledTargets = rule.targets.filter((t) => t.enabled);
 
                       const checked = validSelectedIds.has(rule.id);
+                      const destCountryBadge = formatCountryBadge(ruleCountryMap.get(rule.id));
+                      const hasManagedLanding = rule.targets.some(
+                        (t) => t.landing_node_id && t.landing_protocol,
+                      );
                       const syncMeta = computeRuleSyncMeta(
                         rule,
                         nodeMap,
@@ -1318,6 +1436,7 @@ export function RulesPage({
                                 {ruleTopologyBadgeLabel(rule)}
                               </Badge>
                               <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
+                              {destCountryBadge && <Badge tone="neutral">{destCountryBadge}</Badge>}
                               {rule.remark && (
                                 <span className="text-[11.5px] text-[var(--text-muted)] truncate max-w-[160px]">
                                   {rule.remark}
@@ -1424,9 +1543,23 @@ export function RulesPage({
                               />
 
                               <span className="text-[var(--text-secondary)] leading-snug">
-                                {enabledTargets
-                                  .map((t) => formatEndpoint(t.host, t.port))
-                                  .join(', ')}
+                                {enabledTargets.map((t, ti) => {
+                                  const ln = t.landing_node_id
+                                    ? nodeMap.get(t.landing_node_id)
+                                    : undefined;
+                                  const lMeta = t.landing_protocol
+                                    ? LANDING_PROTOCOL_META[t.landing_protocol]
+                                    : null;
+                                  return (
+                                    <span key={`${t.host}-${t.port}-${ti}`}>
+                                      {ti > 0 ? ', ' : ''}
+                                      {ln && lMeta
+                                        ? `${ln.name}[${lMeta.shortLabel}] `
+                                        : ''}
+                                      {formatEndpoint(t.host, t.port)}
+                                    </span>
+                                  );
+                                })}
                               </span>
                             </div>
                           </td>
@@ -1475,6 +1608,17 @@ export function RulesPage({
 
                           <td className="px-4 py-3 align-top text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1">
+                              {hasManagedLanding && (
+                                <button
+                                  type="button"
+                                  onClick={() => openShareModal(rule)}
+                                  title="导出客户端连接配置（自动替换为专线入口 IP:端口）"
+                                  aria-label={`导出客户端配置 ${rule.name}`}
+                                  className="rounded-[3px] p-1.5 text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                                >
+                                  <Share2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => runDiagnose(rule)}
@@ -1709,6 +1853,224 @@ export function RulesPage({
         onConfirm={handleDelete}
         onCancel={() => setDeleting(null)}
       />
+
+      {shareRule && (() => {
+        const managedTargets: RuleTarget[] = shareRule.targets.filter(
+          (t) => t.landing_node_id && t.landing_protocol,
+        );
+        const activeTarget = managedTargets[shareTargetIdx] ?? managedTargets[0];
+        const entryHops = getEntryHops(shareRule);
+        const activeEntryHop = entryHops[shareEntryIdx] ?? entryHops[0];
+        const entryNode = activeEntryHop ? nodeMap.get(activeEntryHop.node_id) : undefined;
+        const entryHost =
+          entryNode?.public_ip.trim() ||
+          entryNode?.private_ip.trim() ||
+          '请在节点设置填写公网IP';
+        const entryPort = activeEntryHop?.port || shareRule.listen_port;
+        const landingNode = activeTarget?.landing_node_id
+          ? nodeMap.get(activeTarget.landing_node_id)
+          : undefined;
+        const proto = activeTarget?.landing_protocol as LandingProtocolKind | undefined;
+        const detail = proto
+          ? shareLandingState?.protocols.find((p) => p.protocol === proto)
+          : undefined;
+        const configs =
+          detail && proto
+            ? buildLandingClientConfigs(detail, {
+                serverHost: entryHost,
+                serverPort: entryPort,
+                tag: `${shareRule.name}-${LANDING_PROTOCOL_META[proto].shortLabel}`,
+              })
+            : null;
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="客户端配置"
+          >
+            <div
+              className="fixed inset-0 bg-black/45"
+              onClick={() => setShareRule(null)}
+            />
+            <div
+              style={{
+                backgroundColor: 'var(--bg-surface-solid)',
+                borderColor: 'var(--border)',
+                boxShadow: 'var(--shadow-drawer)',
+              }}
+              className="relative z-10 flex max-h-[88vh] w-full max-w-2xl flex-col rounded-[4px] border"
+            >
+              <div
+                style={{ borderColor: 'var(--border)' }}
+                className="flex items-center justify-between gap-3 border-b px-5 py-3.5"
+              >
+                <div>
+                  <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
+                    客户端配置 · {shareRule.name}
+                  </h2>
+                  <p className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                    已自动将连接地址替换为前置入口 {entryHost}:{entryPort}，凭据实时取自落地节点「
+                    {landingNode?.name ?? `#${activeTarget?.landing_node_id}`}」
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShareRule(null)}
+                  className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="space-y-3.5 overflow-y-auto px-5 py-4">
+                {(entryHops.length > 1 || managedTargets.length > 1) && (
+                  <div className="flex flex-wrap gap-3 text-[12px]">
+                    {entryHops.length > 1 && (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[var(--text-secondary)]">入口线路：</span>
+                        <select
+                          className="rd-input !w-auto !py-1 !text-[12px]"
+                          value={shareEntryIdx}
+                          onChange={(e) => setShareEntryIdx(Number(e.target.value))}
+                        >
+                          {entryHops.map((h, i) => {
+                            const en = nodeMap.get(h.node_id);
+                            return (
+                              <option key={h.node_id} value={i}>
+                                {en?.name ?? `节点#${h.node_id}`} ({en?.public_ip || '无公网IP'}:
+                                {h.port})
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    )}
+                    {managedTargets.length > 1 && (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[var(--text-secondary)]">关联落地：</span>
+                        <select
+                          className="rd-input !w-auto !py-1 !text-[12px]"
+                          value={shareTargetIdx}
+                          onChange={(e) => {
+                            const idx = Number(e.target.value);
+                            setShareTargetIdx(idx);
+                            const nextT = managedTargets[idx];
+                            if (nextT?.landing_node_id) {
+                              void loadShareLanding(nextT.landing_node_id);
+                            }
+                          }}
+                        >
+                          {managedTargets.map((t, i) => (
+                            <option key={`${t.host}-${t.port}-${i}`} value={i}>
+                              {nodeMap.get(t.landing_node_id!)?.name ?? `落地#${t.landing_node_id}`} ·{' '}
+                              {t.landing_protocol?.toUpperCase()} :{t.port}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {shareBusy ? (
+                  <div className="py-10 text-center text-[13px] text-[var(--text-muted)]">
+                    正在向落地节点读取协议凭据与证书指纹…
+                  </div>
+                ) : shareError ? (
+                  <div
+                    style={{
+                      backgroundColor: 'var(--err-soft)',
+                      color: 'var(--err-soft-fg)',
+                      borderColor: 'var(--err)',
+                    }}
+                    className="rounded-[3px] border px-3 py-2 text-[12.5px]"
+                  >
+                    {shareError}
+                  </div>
+                ) : !detail?.installed ? (
+                  <div className="py-6 text-center text-[13px] text-[var(--text-muted)]">
+                    该落地节点上尚未检测到对应协议的安装配置，请前往「节点管理 → 落地协议」检查。
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {configs?.uri && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                            通用分享链接 (URI)
+                          </span>
+                          <CopyButton value={configs.uri} label="复制 URI" />
+                        </div>
+                        <pre className="overflow-x-auto rounded-[3px] border border-[var(--border)] bg-[var(--bg-muted)] p-2.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                          {configs.uri}
+                        </pre>
+                      </div>
+                    )}
+                    {configs?.surge && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                            Surge 节点配置
+                          </span>
+                          <CopyButton value={configs.surge} label="复制 Surge" />
+                        </div>
+                        <pre className="overflow-x-auto rounded-[3px] border border-[var(--border)] bg-[var(--bg-muted)] p-2.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                          {configs.surge}
+                        </pre>
+                      </div>
+                    )}
+                    {configs?.clash && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                            Clash / Mihomo YAML
+                          </span>
+                          <CopyButton value={configs.clash} label="复制 Clash" />
+                        </div>
+                        <pre className="overflow-x-auto rounded-[3px] border border-[var(--border)] bg-[var(--bg-muted)] p-2.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                          {configs.clash}
+                        </pre>
+                      </div>
+                    )}
+                    {configs?.singbox && (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                            sing-box Outbound JSON
+                          </span>
+                          <CopyButton value={configs.singbox} label="复制 JSON" />
+                        </div>
+                        <pre className="overflow-x-auto rounded-[3px] border border-[var(--border)] bg-[var(--bg-muted)] p-2.5 font-mono text-[11.5px] text-[var(--text-primary)]">
+                          {configs.singbox}
+                        </pre>
+                      </div>
+                    )}
+                    {configs?.wgPeers && configs.wgPeers.length > 0 && (
+                      <div className="space-y-2">
+                        {configs.wgPeers.map((peer) => (
+                          <div key={peer.name} className="space-y-1">
+                            <div className="flex items-center justify-between">
+                              <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                                WireGuard Peer：{peer.name} ({peer.ipv4})
+                              </span>
+                              <CopyButton value={peer.conf} label="复制 .conf" />
+                            </div>
+                            <pre className="overflow-x-auto rounded-[3px] border border-[var(--border)] bg-[var(--bg-muted)] p-2.5 font-mono text-[11.5px] text-[var(--text-primary)] whitespace-pre-wrap">
+                              {peer.conf}
+                            </pre>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

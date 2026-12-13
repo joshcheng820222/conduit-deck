@@ -14,29 +14,35 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use conduit_deck_shared::base64::{decode as base64_decode, encode as base64_encode};
 use conduit_deck_shared::models::{
-    BlockedProtocol, ForwardRule, IpStack, LoadBalanceStrategy, Node, NodeRole, Protocol,
-    RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, MAX_EXTRA_EGRESS_STAGES,
+    BlockedProtocol, ForwardRule, IpStack, LandingProtocolDeploySpec, LandingProtocolKind,
+    LandingProtocolSummary, LoadBalanceStrategy, Node, NodeRole, Protocol, RuleHopEndpoint,
+    RuleHopStage, RuleMode, RuleTarget, MAX_EXTRA_EGRESS_STAGES, normalize_country_code,
+    normalize_node_country, validate_landing_deploy_spec, validate_wg_peer_name,
 };
 use conduit_deck_shared::protocol::{
     BatchCreateRulesRequest, BatchCreateRulesResponse, BatchDiagnoseRequest, BatchRuleAction,
     BatchRuleOperationRequest, BatchRuleOperationResponse, ChangePasswordRequest,
-    CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec, LatencyHistoryResponse,
-    LiveTrafficResponse, LoginRequest, LoginResponse, LookingGlassRequest, LookingGlassResponse,
-    LookingGlassResultItem, McpSettingsView, NodeConfigResponse, NodeStatusReport, NodeView,
-    OverviewResponse, SiteSettingsView, TelegramSettingsView, TestTelegramRequest,
-    UpdateMcpSettingsRequest, UpdateNodeRequest, UpdateRuleRequest, UpdateSiteSettingsRequest,
-    UpdateTelegramSettingsRequest, WsNodeMessage, WsServerMessage,
+    CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec, LandingAction,
+    LandingActionResult, LandingDeployBatchRequest, LandingDeployJobStatus,
+    LandingNodeStateResponse, LandingServiceControlRequest, LandingUninstallRequest,
+    LandingUpdateRequest, LandingWgPeerRequest, LatencyHistoryResponse, LiveTrafficResponse,
+    LoginRequest, LoginResponse, LookingGlassRequest, LookingGlassResponse, LookingGlassResultItem,
+    McpSettingsView, NodeConfigResponse, NodeStatusReport, NodeView, OverviewResponse,
+    SiteSettingsView, TelegramSettingsView, TestTelegramRequest, UpdateMcpSettingsRequest,
+    UpdateNodeRequest, UpdateRuleRequest, UpdateSiteSettingsRequest, UpdateTelegramSettingsRequest,
+    WsNodeMessage, WsServerMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth;
 use crate::compiler::{
     auto_assign_port, check_port_available, compile_node_listeners_for_version, egress_hop_host,
-    format_host_port, ix_hop_host, node_supports_smart_lb, validate_optional_ipv4,
+    format_host_port, ix_hop_host, node_supports_landing, node_supports_smart_lb,
+    validate_optional_ipv4,
 };
 use crate::db::{normalize_opt_ip, Db, TelegramSettingsRecord};
 use crate::hub::WsHub;
@@ -97,6 +103,8 @@ impl LoginThrottle {
     }
 }
 
+const EMBEDDED_SS_RUST_SCRIPT: &str = include_str!("../../../scripts/ss-rust.sh");
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
@@ -105,8 +113,11 @@ pub struct AppState {
     pub revision: Arc<AtomicU64>,
     pub login_throttle: LoginThrottle,
     pub install_script_path: PathBuf,
+    pub ss_rust_script_path: PathBuf,
     pub telemetry: TrafficTelemetry,
     pub notifier: TelegramNotifier,
+    pub landing_jobs: Arc<RwLock<HashMap<i64, LandingDeployJobStatus>>>,
+    pub landing_auto_deploying: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl AppState {
@@ -281,6 +292,16 @@ pub fn build_router(
         .route("/nodes/{id}/rotate-token", post(rotate_node_token))
         .route("/nodes/{id}/upgrade", post(upgrade_node))
         .route("/nodes/{id}/terminal", get(node_terminal_ws))
+        .route("/nodes/{id}/landing", get(get_node_landing))
+        .route("/nodes/{id}/landing/deploy", post(deploy_node_landing))
+        .route("/nodes/{id}/landing/service", post(control_node_landing_service))
+        .route("/nodes/{id}/landing/uninstall", post(uninstall_node_landing))
+        .route("/nodes/{id}/landing/update", post(update_node_landing))
+        .route("/nodes/{id}/landing/wg/peers", post(add_node_landing_wg_peer))
+        .route(
+            "/nodes/{id}/landing/wg/peers/{name}",
+            axum::routing::delete(del_node_landing_wg_peer),
+        )
         .route("/rules", get(list_rules).post(create_rule))
         .route("/rules/batch", post(batch_rule_operation))
         .route("/rules/batch-create", post(batch_create_rules))
@@ -291,7 +312,8 @@ pub fn build_router(
         .route("/looking-glass/probe", post(looking_glass_probe))
         .route("/node/config", get(node_config))
         .route("/node/ws", get(node_ws))
-        .route("/node/report", post(node_report));
+        .route("/node/report", post(node_report))
+        .route("/node/ss-rust.sh", get(serve_ss_rust_script));
 
     let mut app = Router::new()
         .nest("/api/v1", api)
@@ -330,6 +352,21 @@ async fn serve_install_script(State(state): State<AppState>) -> Result<Response,
     let script = tokio::fs::read_to_string(&state.install_script_path)
         .await
         .map_err(|_| AppError::not_found("install.sh not available"))?;
+    Ok((
+        [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+        script,
+    )
+        .into_response())
+}
+
+async fn serve_ss_rust_script(
+    NodeAuth(_node): NodeAuth,
+    State(state): State<AppState>,
+) -> Result<Response, AppError> {
+    let script = match tokio::fs::read_to_string(&state.ss_rust_script_path).await {
+        Ok(text) if !text.trim().is_empty() => text,
+        _ => EMBEDDED_SS_RUST_SCRIPT.to_string(),
+    };
     Ok((
         [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
         script,
@@ -411,8 +448,10 @@ async fn change_password(
 pub(crate) async fn attach_node_live_state(state: &AppState, nodes: &mut [NodeView]) {
     let health_map = state.telemetry.snapshot_node_security_health().await;
     let connected_ids = state.hub.connected_node_ids().await;
+    let landing_jobs = state.landing_jobs.read().await;
     for node in nodes {
         node.runtime.ws_connected = connected_ids.contains(&node.node.id);
+        node.runtime.landing_deploy_job = landing_jobs.get(&node.node.id).cloned();
         if node.runtime.online {
             if let Some(health) = health_map.get(&node.node.id) {
                 node.runtime.security_health = Some(health.clone());
@@ -441,13 +480,7 @@ pub(crate) async fn build_overview_response(state: &AppState) -> Result<Overview
         .count();
     let exit_nodes = nodes
         .iter()
-        .filter(|n| {
-            matches!(
-                n.node.role,
-                conduit_deck_shared::models::NodeRole::Exit
-                    | conduit_deck_shared::models::NodeRole::Egress
-            )
-        })
+        .filter(|n| n.node.role.is_exit_category())
         .count();
     let active_connections: u32 = nodes
         .iter()
@@ -921,6 +954,20 @@ fn validate_and_normalize_node_quota(fields: QuotaFields<'_>) -> Result<(), AppE
     }
 }
 
+fn validate_landing_specs(specs: &[LandingProtocolDeploySpec]) -> Result<(), AppError> {
+    let mut seen = HashSet::new();
+    for spec in specs {
+        validate_landing_deploy_spec(spec).map_err(AppError::bad_request)?;
+        if !seen.insert(spec.protocol) {
+            return Err(AppError::bad_request(format!(
+                "落地协议 {} 存在重复配置",
+                spec.protocol.as_str()
+            )));
+        }
+    }
+    Ok(())
+}
+
 async fn create_node(
     _auth: AdminAuth,
     State(state): State<AppState>,
@@ -946,10 +993,16 @@ async fn create_node(
     if req.initial_used_bytes.is_some_and(|v| v < 0) {
         return Err(AppError::bad_request("已用流量不能为负数"));
     }
+    req.country = Some(normalize_node_country(req.role, req.country.as_deref()));
     req.blocked_protocols = Some(BlockedProtocol::normalize_for_role(
         req.role,
         req.blocked_protocols.as_deref(),
     ));
+    if req.role == NodeRole::Landing {
+        validate_landing_specs(&req.landing_desired_protocols)?;
+    } else {
+        req.landing_desired_protocols.clear();
+    }
     let token = uuid::Uuid::new_v4().to_string();
     let node = state.db.create_node(&req, &token).await?;
     if let Some(init) = req.initial_used_bytes.filter(|&v| v > 0) {
@@ -974,6 +1027,7 @@ async fn update_node(
         return Err(AppError::not_found("节点不存在"));
     };
     let prev_role = node.role;
+    let prev_landing_host = egress_hop_host(&node).to_string();
 
     if let Some(ref name) = req.name {
         if name.trim().is_empty() {
@@ -995,6 +1049,14 @@ async fn update_node(
     }
     if let Some(ref v) = req.region {
         node.region = v.trim().to_string();
+    }
+    if let Some(ref c) = req.country {
+        node.country = normalize_country_code(c);
+    } else if prev_role != NodeRole::Entry
+        && node.role == NodeRole::Entry
+        && node.country.trim().is_empty()
+    {
+        node.country = "CN".to_string();
     }
     if let Some(ref v) = req.line_tag {
         node.line_tag = v.trim().to_string();
@@ -1054,6 +1116,12 @@ async fn update_node(
         node.blocked_protocols =
             BlockedProtocol::normalize_for_role(node.role, Some(&node.blocked_protocols));
     }
+    if node.role != NodeRole::Landing {
+        node.landing_desired_protocols.clear();
+    } else if let Some(ref specs) = req.landing_desired_protocols {
+        validate_landing_specs(specs)?;
+        node.landing_desired_protocols = specs.clone();
+    }
 
     validate_and_normalize_node_proxy(ProxyFields {
         is_po_intranet: node.is_po_intranet,
@@ -1093,12 +1161,29 @@ async fn update_node(
     let ids: Vec<i64> = notify.into_iter().collect();
     state.hub.notify_nodes(&ids).await;
 
+    if egress_hop_host(&node) != prev_landing_host {
+        sync_landing_targets_for_node(&state, &node, None).await?;
+    }
+
     let views = state.db.list_node_views().await?;
     let mut view = views
         .into_iter()
         .find(|v| v.node.id == id)
         .ok_or_else(|| AppError::not_found("节点不存在"))?;
     attach_node_live_state(&state, std::slice::from_mut(&mut view)).await;
+    if view.node.role == NodeRole::Landing
+        && !view.node.landing_desired_protocols.is_empty()
+        && view.runtime.ws_connected
+        && !view.runtime.terminal_disabled
+        && !view.node.disable_terminal
+        && view
+            .runtime
+            .node_version
+            .as_deref()
+            .is_some_and(node_supports_landing)
+    {
+        maybe_spawn_auto_deploy_landing(state.clone(), view.node.clone());
+    }
     Ok(Json(view))
 }
 
@@ -1158,8 +1243,580 @@ fn node_service_name(role: NodeRole) -> &'static str {
         NodeRole::Exit => "conduit-deck-exit",
         NodeRole::Relay => "conduit-deck-relay",
         NodeRole::Egress => "conduit-deck-egress",
+        NodeRole::Landing => "conduit-deck-landing",
         NodeRole::OverseasDirect => "conduit-deck-overseas-direct",
     }
+}
+
+fn landing_public_ips(node: &Node) -> (Option<String>, Option<String>) {
+    let raw = node.public_ip.trim();
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(_) => return (Some(raw.to_string()), None),
+            std::net::IpAddr::V6(_) => return (None, Some(raw.to_string())),
+        }
+    }
+    (None, None)
+}
+
+async fn load_node_view_for_landing(
+    state: &AppState,
+    id: i64,
+) -> Result<(Node, bool, bool, bool, bool), AppError> {
+    let mut views = state.db.list_node_views().await?;
+    attach_node_live_state(state, &mut views).await;
+    let view = views
+        .into_iter()
+        .find(|v| v.node.id == id)
+        .ok_or_else(|| AppError::not_found("节点不存在"))?;
+    let supports_landing = view
+        .runtime
+        .node_version
+        .as_deref()
+        .is_some_and(node_supports_landing);
+    let term_disabled = view.node.disable_terminal || view.runtime.terminal_disabled;
+    Ok((
+        view.node,
+        view.runtime.online,
+        view.runtime.ws_connected,
+        supports_landing,
+        term_disabled,
+    ))
+}
+
+async fn ensure_landing_rpc_ready(state: &AppState, id: i64) -> Result<Node, AppError> {
+    let (node, _online, ws_connected, supports_landing, term_disabled) =
+        load_node_view_for_landing(state, id).await?;
+    if !ws_connected {
+        return Err(AppError::conflict("节点未在线或控制通道未连接"));
+    }
+    if !supports_landing {
+        return Err(AppError::conflict(
+            "节点 Agent 版本低于 v1.5.0，暂不支持落地协议管理，请先升级节点 Agent",
+        ));
+    }
+    if term_disabled {
+        return Err(AppError::forbidden(
+            "节点已启用 --disable-terminal（禁止远程维护），无法远程部署或管理落地协议",
+        ));
+    }
+    Ok(node)
+}
+
+pub(crate) async fn sync_landing_targets_for_node(
+    state: &AppState,
+    node: &Node,
+    summaries: Option<&[LandingProtocolSummary]>,
+) -> Result<usize, AppError> {
+    let desired_host = egress_hop_host(node).trim().to_string();
+    let mut port_by_proto: HashMap<LandingProtocolKind, u16> = HashMap::new();
+    if let Some(items) = summaries {
+        for s in items {
+            if s.installed && s.port > 0 {
+                port_by_proto.insert(s.protocol, s.port);
+            }
+        }
+    }
+    if desired_host.is_empty() && port_by_proto.is_empty() {
+        return Ok(0);
+    }
+
+    let rules = state.db.list_rules().await?;
+    let mut updated_count = 0usize;
+    let mut affected: HashSet<i64> = HashSet::new();
+
+    for mut rule in rules {
+        let mut changed = false;
+        for t in &mut rule.targets {
+            if t.landing_node_id == Some(node.id) {
+                if !desired_host.is_empty() && t.host != desired_host {
+                    t.host = desired_host.clone();
+                    changed = true;
+                }
+                if let Some(proto) = t.landing_protocol {
+                    if let Some(&port) = port_by_proto.get(&proto) {
+                        if t.port != port {
+                            t.port = port;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            state.db.update_rule_record(&rule).await?;
+            affected.extend(rule.all_node_ids());
+            updated_count += 1;
+        }
+    }
+
+    if !affected.is_empty() {
+        state.bump_revision();
+        let notify_ids: Vec<i64> = affected.into_iter().collect();
+        state.hub.notify_nodes(&notify_ids).await;
+    }
+
+    Ok(updated_count)
+}
+
+async fn run_landing_deploy_sequence(
+    state: &AppState,
+    node: &Node,
+    specs: &[LandingProtocolDeploySpec],
+    skip_installed: bool,
+) -> (
+    bool,
+    String,
+    String,
+    Vec<conduit_deck_shared::models::LandingProtocolDetail>,
+    Vec<LandingProtocolSummary>,
+) {
+    let (public_ipv4, public_ipv6) = landing_public_ips(node);
+    let mut job = LandingDeployJobStatus {
+        running: true,
+        current_protocol: specs.first().map(|s| s.protocol),
+        completed: Vec::new(),
+        failed: Vec::new(),
+        last_output: String::new(),
+        updated_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    state.landing_jobs.write().await.insert(node.id, job.clone());
+
+    let mut installed_set: HashSet<LandingProtocolKind> = HashSet::new();
+    let mut latest_protocols = Vec::new();
+    let mut latest_summaries = Vec::new();
+    let mut output_buf = String::new();
+
+    if skip_installed {
+        if let Ok(inspect_res) = state
+            .hub
+            .request_landing_action(node.id, LandingAction::Inspect, Duration::from_secs(20))
+            .await
+        {
+            if !inspect_res.protocols.is_empty() {
+                installed_set = inspect_res
+                    .protocols
+                    .iter()
+                    .filter(|p| p.installed)
+                    .map(|p| p.protocol)
+                    .collect();
+                latest_protocols = inspect_res.protocols;
+            }
+            if !inspect_res.summaries.is_empty() {
+                latest_summaries = inspect_res.summaries;
+            }
+        }
+    }
+
+    for spec in specs {
+        job.current_protocol = Some(spec.protocol);
+        job.updated_at = Some(chrono::Utc::now().to_rfc3339());
+        state.landing_jobs.write().await.insert(node.id, job.clone());
+
+        if skip_installed && installed_set.contains(&spec.protocol) {
+            job.completed.push(spec.protocol);
+            output_buf.push_str(&format!("[{}] 已安装，跳过自动部署\n", spec.protocol.as_str()));
+            job.last_output = output_buf.clone();
+            state.landing_jobs.write().await.insert(node.id, job.clone());
+            continue;
+        }
+
+        let res = state
+            .hub
+            .request_landing_action(
+                node.id,
+                LandingAction::Deploy {
+                    spec: spec.clone(),
+                    public_ipv4: public_ipv4.clone(),
+                    public_ipv6: public_ipv6.clone(),
+                },
+                Duration::from_secs(300),
+            )
+            .await;
+
+        match res {
+            Ok(action_res) => {
+                if !action_res.output.trim().is_empty() {
+                    output_buf.push_str(&format!(
+                        "[{}]\n{}\n",
+                        spec.protocol.as_str(),
+                        action_res.output.trim()
+                    ));
+                } else if !action_res.message.trim().is_empty() {
+                    output_buf.push_str(&format!(
+                        "[{}] {}\n",
+                        spec.protocol.as_str(),
+                        action_res.message.trim()
+                    ));
+                }
+                if !action_res.protocols.is_empty() {
+                    latest_protocols = action_res.protocols;
+                }
+                if !action_res.summaries.is_empty() {
+                    latest_summaries = action_res.summaries;
+                }
+                if action_res.ok {
+                    job.completed.push(spec.protocol);
+                } else {
+                    let msg = if action_res.message.trim().is_empty() {
+                        "部署失败".to_string()
+                    } else {
+                        action_res.message.trim().to_string()
+                    };
+                    job.failed.push(format!("{}: {msg}", spec.protocol.as_str()));
+                }
+            }
+            Err(err) => {
+                output_buf.push_str(&format!("[{}] 错误: {err}\n", spec.protocol.as_str()));
+                job.failed.push(format!("{}: {err}", spec.protocol.as_str()));
+            }
+        }
+        job.last_output = output_buf.clone();
+        job.updated_at = Some(chrono::Utc::now().to_rfc3339());
+        state.landing_jobs.write().await.insert(node.id, job.clone());
+    }
+
+    job.running = false;
+    job.current_protocol = None;
+    job.updated_at = Some(chrono::Utc::now().to_rfc3339());
+    state.landing_jobs.write().await.insert(node.id, job.clone());
+
+    if !latest_summaries.is_empty() {
+        let _ = state
+            .db
+            .update_node_landing_summaries(node.id, &latest_summaries)
+            .await;
+        let _ = sync_landing_targets_for_node(state, node, Some(&latest_summaries)).await;
+    }
+
+    let ok = job.failed.is_empty();
+    let message = if ok {
+        format!("已完成 {} 项落地协议部署", job.completed.len())
+    } else {
+        format!(
+            "部分协议部署失败（成功 {} / 失败 {}）：{}",
+            job.completed.len(),
+            job.failed.len(),
+            job.failed.join("；")
+        )
+    };
+    (ok, message, output_buf, latest_protocols, latest_summaries)
+}
+
+struct AutoDeployGuard {
+    set: Arc<Mutex<HashSet<i64>>>,
+    node_id: i64,
+    released: bool,
+}
+
+impl AutoDeployGuard {
+    async fn release(mut self) {
+        self.set.lock().await.remove(&self.node_id);
+        self.released = true;
+    }
+}
+
+impl Drop for AutoDeployGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let set = Arc::clone(&self.set);
+            let node_id = self.node_id;
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    set.lock().await.remove(&node_id);
+                });
+            }
+        }
+    }
+}
+
+fn maybe_spawn_auto_deploy_landing(state: AppState, node: Node) {
+    if node.landing_desired_protocols.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        {
+            let mut active = state.landing_auto_deploying.lock().await;
+            if !active.insert(node.id) {
+                return;
+            }
+        }
+        let guard = AutoDeployGuard {
+            set: Arc::clone(&state.landing_auto_deploying),
+            node_id: node.id,
+            released: false,
+        };
+        let specs = node.landing_desired_protocols.clone();
+        let (_ok, _msg, _out, _protos, _sums) =
+            run_landing_deploy_sequence(&state, &node, &specs, true).await;
+        let _ = state.db.clear_node_landing_desired_protocols(node.id).await;
+        guard.release().await;
+    });
+}
+
+async fn get_node_landing(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<LandingNodeStateResponse>, AppError> {
+    let (node, online, ws_connected, supports_landing, terminal_disabled) =
+        load_node_view_for_landing(&state, id).await?;
+    let deploy_job = state.landing_jobs.read().await.get(&id).cloned();
+
+    if !ws_connected || !supports_landing || terminal_disabled {
+        let error = if !ws_connected {
+            Some("节点未在线或控制通道未连接".to_string())
+        } else if !supports_landing {
+            Some("节点 Agent 版本低于 v1.5.0，请先升级节点".to_string())
+        } else {
+            Some("节点已启用 --disable-terminal（禁止远程维护）".to_string())
+        };
+        return Ok(Json(LandingNodeStateResponse {
+            node_id: node.id,
+            online,
+            ws_connected,
+            supports_landing,
+            terminal_disabled,
+            desired_protocols: node.landing_desired_protocols,
+            deploy_job,
+            protocols: Vec::new(),
+            error,
+        }));
+    }
+
+    match state
+        .hub
+        .request_landing_action(node.id, LandingAction::Inspect, Duration::from_secs(15))
+        .await
+    {
+        Ok(res) => {
+            if !res.summaries.is_empty() {
+                let _ = state
+                    .db
+                    .update_node_landing_summaries(node.id, &res.summaries)
+                    .await;
+            }
+            Ok(Json(LandingNodeStateResponse {
+                node_id: node.id,
+                online,
+                ws_connected,
+                supports_landing,
+                terminal_disabled,
+                desired_protocols: node.landing_desired_protocols,
+                deploy_job,
+                protocols: res.protocols,
+                error: if res.ok { None } else { Some(res.message) },
+            }))
+        }
+        Err(err) => Ok(Json(LandingNodeStateResponse {
+            node_id: node.id,
+            online,
+            ws_connected,
+            supports_landing,
+            terminal_disabled,
+            desired_protocols: node.landing_desired_protocols,
+            deploy_job,
+            protocols: Vec::new(),
+            error: Some(err),
+        })),
+    }
+}
+
+async fn deploy_node_landing(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<LandingDeployBatchRequest>,
+) -> Result<Json<LandingActionResult>, AppError> {
+    let node = ensure_landing_rpc_ready(&state, id).await?;
+    let specs = req.into_specs();
+    if specs.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个要部署的落地协议"));
+    }
+    validate_landing_specs(&specs)?;
+
+    if specs.len() == 1 {
+        let spec = specs[0].clone();
+        let (public_ipv4, public_ipv6) = landing_public_ips(&node);
+        let res = state
+            .hub
+            .request_landing_action(
+                node.id,
+                LandingAction::Deploy {
+                    spec,
+                    public_ipv4,
+                    public_ipv6,
+                },
+                Duration::from_secs(300),
+            )
+            .await
+            .map_err(AppError::conflict)?;
+        if !res.summaries.is_empty() {
+            let _ = state
+                .db
+                .update_node_landing_summaries(node.id, &res.summaries)
+                .await;
+            let _ = sync_landing_targets_for_node(&state, &node, Some(&res.summaries)).await;
+        }
+        return Ok(Json(res));
+    }
+
+    let (ok, message, output, protocols, summaries) =
+        run_landing_deploy_sequence(&state, &node, &specs, false).await;
+    Ok(Json(LandingActionResult {
+        ok,
+        exit_code: Some(if ok { 0 } else { 1 }),
+        message,
+        output,
+        protocols,
+        summaries,
+    }))
+}
+
+async fn control_node_landing_service(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<LandingServiceControlRequest>,
+) -> Result<Json<LandingActionResult>, AppError> {
+    let node = ensure_landing_rpc_ready(&state, id).await?;
+    let res = state
+        .hub
+        .request_landing_action(
+            node.id,
+            LandingAction::ServiceControl {
+                protocol: req.protocol,
+                op: req.op,
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(AppError::conflict)?;
+    if !res.summaries.is_empty() {
+        let _ = state
+            .db
+            .update_node_landing_summaries(node.id, &res.summaries)
+            .await;
+    }
+    Ok(Json(res))
+}
+
+async fn uninstall_node_landing(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<LandingUninstallRequest>,
+) -> Result<Json<LandingActionResult>, AppError> {
+    let node = ensure_landing_rpc_ready(&state, id).await?;
+    let res = state
+        .hub
+        .request_landing_action(
+            node.id,
+            LandingAction::Uninstall {
+                protocol: req.protocol,
+            },
+            Duration::from_secs(90),
+        )
+        .await
+        .map_err(AppError::conflict)?;
+    let _ = state
+        .db
+        .update_node_landing_summaries(node.id, &res.summaries)
+        .await;
+    Ok(Json(res))
+}
+
+async fn update_node_landing(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<LandingUpdateRequest>,
+) -> Result<Json<LandingActionResult>, AppError> {
+    let node = ensure_landing_rpc_ready(&state, id).await?;
+    let res = state
+        .hub
+        .request_landing_action(
+            node.id,
+            LandingAction::Update {
+                protocol: req.protocol,
+                force: req.force,
+            },
+            Duration::from_secs(300),
+        )
+        .await
+        .map_err(AppError::conflict)?;
+    if !res.summaries.is_empty() {
+        let _ = state
+            .db
+            .update_node_landing_summaries(node.id, &res.summaries)
+            .await;
+        let _ = sync_landing_targets_for_node(&state, &node, Some(&res.summaries)).await;
+    }
+    Ok(Json(res))
+}
+
+async fn add_node_landing_wg_peer(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<LandingWgPeerRequest>,
+) -> Result<Json<LandingActionResult>, AppError> {
+    let node = ensure_landing_rpc_ready(&state, id).await?;
+    let peer_name = match req.peer_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            validate_wg_peer_name(name).map_err(AppError::bad_request)?;
+            Some(name.to_string())
+        }
+        None => None,
+    };
+    let (public_ipv4, _) = landing_public_ips(&node);
+    let res = state
+        .hub
+        .request_landing_action(
+            node.id,
+            LandingAction::WgAddPeer {
+                peer_name,
+                public_ipv4,
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(AppError::conflict)?;
+    if !res.summaries.is_empty() {
+        let _ = state
+            .db
+            .update_node_landing_summaries(node.id, &res.summaries)
+            .await;
+    }
+    Ok(Json(res))
+}
+
+async fn del_node_landing_wg_peer(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path((id, name)): Path<(i64, String)>,
+) -> Result<Json<LandingActionResult>, AppError> {
+    let node = ensure_landing_rpc_ready(&state, id).await?;
+    let clean_name = name.trim().to_string();
+    validate_wg_peer_name(&clean_name).map_err(AppError::bad_request)?;
+    let res = state
+        .hub
+        .request_landing_action(
+            node.id,
+            LandingAction::WgDelPeer {
+                peer_name: clean_name,
+            },
+            Duration::from_secs(30),
+        )
+        .await
+        .map_err(AppError::conflict)?;
+    if !res.summaries.is_empty() {
+        let _ = state
+            .db
+            .update_node_landing_summaries(node.id, &res.summaries)
+            .await;
+    }
+    Ok(Json(res))
 }
 
 fn listen_args_for_stack(ip_stack: IpStack) -> &'static str {
@@ -1380,7 +2037,7 @@ async fn upgrade_node(
                 shell_closed = Some(reason);
                 break;
             }
-            Ok(Some(WsNodeMessage::DiagResult { .. })) => {}
+            Ok(Some(WsNodeMessage::DiagResult { .. } | WsNodeMessage::LandingResult { .. })) => {}
             Ok(None) => {
                 shell_closed = Some("控制通道已关闭".to_string());
                 break;
@@ -1448,7 +2105,7 @@ async fn upgrade_node(
                 }
                 break;
             }
-            Ok(Some(WsNodeMessage::DiagResult { .. })) => {}
+            Ok(Some(WsNodeMessage::DiagResult { .. } | WsNodeMessage::LandingResult { .. })) => {}
             Ok(None) | Err(_) => break,
         }
     }
@@ -1533,6 +2190,15 @@ async fn validate_and_resolve_rule_stages(
     prefix: &str,
 ) -> Result<(), AppError> {
     let node_map: HashMap<i64, &Node> = nodes.iter().map(|n| (n.id, n)).collect();
+    for t in &rule.targets {
+        if let Some(lid) = t.landing_node_id {
+            if !node_map.contains_key(&lid) {
+                return Err(AppError::bad_request(format!(
+                    "{prefix}关联的落地节点 #{lid} 不存在"
+                )));
+            }
+        }
+    }
     let mut seen_nodes_global: HashSet<i64> = HashSet::new();
 
     if rule.entry_hops.is_empty() {
@@ -2455,11 +3121,15 @@ pub(crate) async fn batch_rule_operation_internal(
                     if !s_trim.is_empty() {
                         if t.host.eq_ignore_ascii_case(s_trim) {
                             t.host = r_trim.to_string();
+                            t.landing_node_id = None;
+                            t.landing_protocol = None;
                             if let Some(rp) = *replace_port {
                                 t.port = rp;
                             }
                         } else if t.host.contains(s_trim) {
                             t.host = t.host.replace(s_trim, r_trim);
+                            t.landing_node_id = None;
+                            t.landing_protocol = None;
                             if let Some(rp) = *replace_port {
                                 t.port = rp;
                             }
@@ -2475,6 +3145,8 @@ pub(crate) async fn batch_rule_operation_internal(
                         host: extra.host.trim().to_string(),
                         port: extra.port,
                         enabled: extra.enabled,
+                        landing_node_id: extra.landing_node_id,
+                        landing_protocol: extra.landing_protocol,
                     };
                     let exists = candidate.targets.iter().any(|t| {
                         t.host.eq_ignore_ascii_case(&clean_extra.host)
@@ -3063,6 +3735,7 @@ async fn looking_glass_probe(
                     node_name: format!("节点 #{node_id}"),
                     node_role: NodeRole::Entry,
                     node_region: String::new(),
+                    node_country: String::new(),
                     node_line_tag: String::new(),
                     outbound_bind_ipv4: ip,
                     interface_name: None,
@@ -3101,6 +3774,7 @@ async fn looking_glass_probe(
                             node_name: nv.node.name.clone(),
                             node_role: nv.node.role,
                             node_region: nv.node.region.clone(),
+                            node_country: nv.node.country.clone(),
                             node_line_tag: nv.node.line_tag.clone(),
                             outbound_bind_ipv4: bind_ip,
                             interface_name: iface_name,
@@ -3115,6 +3789,7 @@ async fn looking_glass_probe(
                             node_name: nv.node.name.clone(),
                             node_role: nv.node.role,
                             node_region: nv.node.region.clone(),
+                            node_country: nv.node.country.clone(),
                             node_line_tag: nv.node.line_tag.clone(),
                             outbound_bind_ipv4: bind_ip,
                             interface_name: iface_name,
@@ -3141,6 +3816,7 @@ async fn looking_glass_probe(
                         node_name: nv.node.name.clone(),
                         node_role: nv.node.role,
                         node_region: nv.node.region.clone(),
+                        node_country: nv.node.country.clone(),
                         node_line_tag: nv.node.line_tag.clone(),
                         outbound_bind_ipv4: bind_ip,
                         interface_name: iface_name,
@@ -3197,6 +3873,15 @@ async fn node_report(
         != node_supports_smart_lb(&report.node_version)
     {
         state.hub.notify_config_changed(node.id).await;
+    }
+    if node.role == NodeRole::Landing
+        && !node.landing_desired_protocols.is_empty()
+        && !report.terminal_disabled
+        && !node.disable_terminal
+        && node_supports_landing(&report.node_version)
+        && state.hub.is_node_connected(node.id).await
+    {
+        maybe_spawn_auto_deploy_landing(state.clone(), node.clone());
     }
     let applied = state.db.apply_traffic(node.id, &report.traffic).await?;
     let (rx_delta, tx_delta, source) = match (report.nic_rx_delta, report.nic_tx_delta) {
@@ -3516,7 +4201,7 @@ async fn handle_admin_terminal_ws(
                         let _ = sender.send(Message::Text(text.into())).await;
                         break;
                     }
-                    WsNodeMessage::DiagResult { .. } => {}
+                    WsNodeMessage::DiagResult { .. } | WsNodeMessage::LandingResult { .. } => {}
                 }
             }
             _ = ping_tick.tick() => {
@@ -3636,6 +4321,7 @@ mod tests {
                     public_ip: "240e:96c:7100::5f".to_string(),
                     private_ip: String::new(),
                     region: "JP".to_string(),
+                    country: Some("JP".to_string()),
                     line_tag: String::new(),
                     port_range: "10000-60000".to_string(),
                     remark: String::new(),
@@ -3653,6 +4339,7 @@ mod tests {
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
                     blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
                 },
                 "tok-v6",
             )
@@ -3683,6 +4370,7 @@ mod tests {
             public_ip: "1.1.1.1".into(),
             private_ip: String::new(),
             region: "HK".into(),
+            country: "HK".into(),
             line_tag: String::new(),
             port_range: "10000-60000".into(),
             remark: String::new(),
@@ -3699,6 +4387,7 @@ mod tests {
             traffic_reset_day: 1,
             traffic_reset_month: 1,
             blocked_protocols: Vec::new(),
+            landing_desired_protocols: Vec::new(),
             created_at: String::new(),
         };
 
@@ -3779,8 +4468,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier,
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str, range: &str| CreateNodeRequest {
@@ -3790,6 +4482,7 @@ mod tests {
             public_ip: pub_ip.to_string(),
             private_ip: priv_ip.to_string(),
             region: "HK".to_string(),
+            country: None,
             line_tag: "IX".to_string(),
             port_range: range.to_string(),
             remark: String::new(),
@@ -3807,6 +4500,7 @@ mod tests {
             traffic_reset_month: 1,
             initial_used_bytes: None,
             blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
         };
 
         let entry1 = db.create_node(&mk_node("Entry-1", NodeRole::Entry, "1.1.1.1", "10.0.0.1", "20000-20005"), "t1").await.unwrap();
@@ -3837,6 +4531,8 @@ mod tests {
                 host: host.to_string(),
                 port,
                 enabled: true,
+                landing_node_id: None,
+                landing_protocol: None,
             }],
             load_balance_strategy: LoadBalanceStrategy::First,
             proxy_protocol_send: ProxyProtocolVersion::Off,
@@ -3900,6 +4596,8 @@ mod tests {
                         host: "100.1.1.1".into(),
                         port: 443,
                         enabled: true,
+                        landing_node_id: None,
+                        landing_protocol: None,
                     }),
                     set_strategy: Some(LoadBalanceStrategy::Failover),
                 },
@@ -3992,6 +4690,7 @@ mod tests {
                     public_ip: "1.2.3.4".into(),
                     private_ip: String::new(),
                     region: "JP".into(),
+                    country: None,
                     line_tag: String::new(),
                     port_range: "10000-60000".into(),
                     remark: String::new(),
@@ -4009,6 +4708,7 @@ mod tests {
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
                     blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
                 },
                 "tok-q",
             )
@@ -4123,8 +4823,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let too_many_req = UpdateTelegramSettingsRequest {
@@ -4211,8 +4914,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier,
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str| CreateNodeRequest {
@@ -4222,6 +4928,7 @@ mod tests {
             public_ip: pub_ip.to_string(),
             private_ip: priv_ip.to_string(),
             region: "HK".to_string(),
+            country: None,
             line_tag: "IX".to_string(),
             port_range: "10000-60000".to_string(),
             remark: String::new(),
@@ -4239,6 +4946,7 @@ mod tests {
             traffic_reset_month: 1,
             initial_used_bytes: None,
             blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
         };
 
         let entry = db
@@ -4279,6 +4987,8 @@ mod tests {
                         host: "9.9.9.9".into(),
                         port: 443,
                         enabled: true,
+                        landing_node_id: None,
+                        landing_protocol: None,
                     }],
                     load_balance_strategy: LoadBalanceStrategy::First,
                     proxy_protocol_send: ProxyProtocolVersion::Off,
@@ -4318,6 +5028,8 @@ mod tests {
                         host: "8.8.4.4".into(),
                         port: 53,
                         enabled: true,
+                        landing_node_id: None,
+                        landing_protocol: None,
                     }],
                     load_balance_strategy: LoadBalanceStrategy::First,
                     proxy_protocol_send: ProxyProtocolVersion::Off,
@@ -4349,6 +5061,7 @@ mod tests {
             applied_revision: Some(1),
             nic_rx_delta: None,
             nic_tx_delta: None,
+            landing_protocols: Vec::new(),
         };
 
         let _ = node_report(
@@ -4477,8 +5190,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str, pr: &str| {
@@ -4489,6 +5205,7 @@ mod tests {
                 public_ip: pub_ip.to_string(),
                 private_ip: priv_ip.to_string(),
                 region: "HK".to_string(),
+                country: None,
                 line_tag: "IX".to_string(),
                 port_range: pr.to_string(),
                 remark: String::new(),
@@ -4506,6 +5223,7 @@ mod tests {
                 traffic_reset_month: 1,
                 initial_used_bytes: None,
                 blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
             }
         };
 
@@ -4574,8 +5292,8 @@ mod tests {
                     },
                 ],
                 targets: vec![
-                    RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true },
-                    RuleTarget { host: "8.8.8.8".into(), port: 443, enabled: true },
+                    RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true, landing_node_id: None, landing_protocol: None },
+                    RuleTarget { host: "8.8.8.8".into(), port: 443, enabled: true, landing_node_id: None, landing_protocol: None },
                 ],
                 load_balance_strategy: LoadBalanceStrategy::RoundRobin,
                 proxy_protocol_send: ProxyProtocolVersion::V2,
@@ -4719,8 +5437,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str| CreateNodeRequest {
@@ -4730,6 +5451,7 @@ mod tests {
             public_ip: pub_ip.to_string(),
             private_ip: priv_ip.to_string(),
             region: "HK".to_string(),
+            country: None,
             line_tag: "IX".to_string(),
             port_range: "10000-60000".to_string(),
             remark: String::new(),
@@ -4747,6 +5469,7 @@ mod tests {
             traffic_reset_month: 1,
             initial_used_bytes: None,
             blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", ""), "te1").await.unwrap();
@@ -4779,7 +5502,7 @@ mod tests {
             exit_hops: vec![],
             ix_load_balance_strategy: LoadBalanceStrategy::First,
             egress_stages: vec![],
-            targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true }],
+            targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true, landing_node_id: None, landing_protocol: None }],
             load_balance_strategy: LoadBalanceStrategy::First,
             proxy_protocol_send: ProxyProtocolVersion::Off,
             ix_proxy_protocol: false,
@@ -4878,8 +5601,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str| CreateNodeRequest {
@@ -4889,6 +5615,7 @@ mod tests {
             public_ip: pub_ip.to_string(),
             private_ip: priv_ip.to_string(),
             region: "HK".to_string(),
+            country: None,
             line_tag: "IX".to_string(),
             port_range: "10000-60000".to_string(),
             remark: String::new(),
@@ -4906,6 +5633,7 @@ mod tests {
             traffic_reset_month: 1,
             initial_used_bytes: None,
             blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", ""), "te1").await.unwrap();
@@ -4951,7 +5679,7 @@ mod tests {
                     load_balance_strategy: LoadBalanceStrategy::First,
                     proxy_protocol: true,
                 }],
-                targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true }],
+                targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true, landing_node_id: None, landing_protocol: None }],
                 load_balance_strategy: LoadBalanceStrategy::First,
                 proxy_protocol_send: ProxyProtocolVersion::Off,
                 ix_proxy_protocol: true,
@@ -4986,6 +5714,7 @@ mod tests {
             applied_revision: Some(1),
             nic_rx_delta: None,
             nic_tx_delta: None,
+            landing_protocols: Vec::new(),
         };
 
         for (node, up, down, target, rtt) in [
@@ -5054,8 +5783,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let mk_node = |name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str| CreateNodeRequest {
@@ -5065,6 +5797,7 @@ mod tests {
             public_ip: pub_ip.to_string(),
             private_ip: priv_ip.to_string(),
             region: "HK".to_string(),
+            country: None,
             line_tag: "IX".to_string(),
             port_range: "10000-60000".to_string(),
             remark: String::new(),
@@ -5082,6 +5815,7 @@ mod tests {
             traffic_reset_month: 1,
             initial_used_bytes: None,
             blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", "10.0.0.1"), "te1").await.unwrap();
@@ -5134,7 +5868,7 @@ mod tests {
                 exit_hops: vec![],
                 ix_load_balance_strategy: LoadBalanceStrategy::Smart,
                 egress_stages: six_stages,
-                targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true }],
+                targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true, landing_node_id: None, landing_protocol: None }],
                 load_balance_strategy: LoadBalanceStrategy::Smart,
                 proxy_protocol_send: ProxyProtocolVersion::V2,
                 ix_proxy_protocol: true,
@@ -5185,11 +5919,11 @@ mod tests {
                 exit_hops: vec![],
                 ix_load_balance_strategy: LoadBalanceStrategy::First,
                 egress_stages: seven_stages,
-                targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true }],
+                targets: vec![RuleTarget { host: "9.9.9.9".into(), port: 443, enabled: true, landing_node_id: None, landing_protocol: None }],
                 load_balance_strategy: LoadBalanceStrategy::First,
-                proxy_protocol_send: ProxyProtocolVersion::Off,
+                proxy_protocol_send: conduit_deck_shared::models::ProxyProtocolVersion::Off,
                 ix_proxy_protocol: false,
-                rule_group: RuleGroup::WithLanding,
+                rule_group: conduit_deck_shared::models::RuleGroup::WithLanding,
                 remark: String::new(),
             },
         )
@@ -5211,8 +5945,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let entry = db
@@ -5224,6 +5961,7 @@ mod tests {
                     public_ip: "1.1.1.1".into(),
                     private_ip: String::new(),
                     region: "HK".into(),
+                    country: None,
                     line_tag: String::new(),
                     port_range: "10000-60000".into(),
                     remark: String::new(),
@@ -5241,6 +5979,7 @@ mod tests {
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
                     blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
                 },
                 "tok-smart",
             )
@@ -5269,8 +6008,8 @@ mod tests {
                 ix_load_balance_strategy: LoadBalanceStrategy::First,
                 egress_stages: vec![],
                 targets: vec![
-                    RuleTarget { host: "8.8.8.8".into(), port: 443, enabled: true },
-                    RuleTarget { host: "1.1.1.1".into(), port: 443, enabled: true },
+                    RuleTarget { host: "8.8.8.8".into(), port: 443, enabled: true, landing_node_id: None, landing_protocol: None },
+                    RuleTarget { host: "1.1.1.1".into(), port: 443, enabled: true, landing_node_id: None, landing_protocol: None },
                 ],
                 load_balance_strategy: LoadBalanceStrategy::Smart,
                 proxy_protocol_send: ProxyProtocolVersion::Off,
@@ -5301,6 +6040,7 @@ mod tests {
             applied_revision: Some(1),
             nic_rx_delta: None,
             nic_tx_delta: None,
+            landing_protocols: Vec::new(),
         };
 
         // 1.2.0 node report -> downgraded to Failover, no ConfigChanged notification.
@@ -5383,8 +6123,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
         let node = db
             .create_node(
@@ -5395,6 +6138,7 @@ mod tests {
                     public_ip: "1.1.1.1".into(),
                     private_ip: String::new(),
                     region: "HK".into(),
+                    country: None,
                     line_tag: String::new(),
                     port_range: "10000-60000".into(),
                     remark: String::new(),
@@ -5412,6 +6156,7 @@ mod tests {
                     traffic_reset_month: 1,
                     initial_used_bytes: None,
                     blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
                 },
                 token,
             )
@@ -5580,8 +6325,11 @@ mod tests {
             revision: Arc::new(AtomicU64::new(1)),
             login_throttle: LoginThrottle::default(),
             install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("scripts/ss-rust.sh"),
             telemetry: TrafficTelemetry::new(),
             notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
         };
 
         let base_req = |name: &str, role: NodeRole| CreateNodeRequest {
@@ -5591,6 +6339,7 @@ mod tests {
             public_ip: "1.1.1.1".into(),
             private_ip: "10.0.0.1".into(),
             region: "US".into(),
+            country: Some("US".into()),
             line_tag: "CN2-GIA".into(),
             port_range: "10000-20000".into(),
             remark: String::new(),
@@ -5608,6 +6357,7 @@ mod tests {
             traffic_reset_month: 1,
             initial_used_bytes: None,
             blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
         };
 
         // 1. OverseasDirect defaults to empty blocked_protocols and counts under entry_nodes
@@ -5676,6 +6426,8 @@ mod tests {
                     host: "9.9.9.9".into(),
                     port: 443,
                     enabled: true,
+                    landing_node_id: None,
+                    landing_protocol: None,
                 }],
                 load_balance_strategy: Default::default(),
                 proxy_protocol_send: Default::default(),
@@ -5739,5 +6491,175 @@ mod tests {
         .await
         .unwrap();
         assert!(demoted.node.blocked_protocols.is_empty());
+    }
+
+    #[tokio::test]
+    async fn landing_node_country_defaults_overview_counts_and_target_sync() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("missing/ss-rust.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        let base_req = |name: &str, role: NodeRole, country: Option<&str>| CreateNodeRequest {
+            name: name.into(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: "45.67.89.10".into(),
+            private_ip: String::new(),
+            region: String::new(),
+            country: country.map(str::to_string),
+            line_tag: String::new(),
+            port_range: "10000-20000".into(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+            blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
+        };
+
+        // 1. Entry defaults to CN when country omitted; Landing defaults to "" when omitted.
+        let (_, Json(entry_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(base_req("SZ-Entry", NodeRole::Entry, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry_view.node.country, "CN");
+
+        // 2. Landing normalizes country hint ("日本" -> "JP") and keeps blocked_protocols empty.
+        let mut landing_req = base_req("JP-Landing-01", NodeRole::Landing, Some("日本"));
+        landing_req.landing_desired_protocols = vec![LandingProtocolDeploySpec {
+            protocol: LandingProtocolKind::Snell,
+            port: Some(18443),
+            ss_cipher: None,
+            password: None,
+            username: None,
+            psk: Some("snell-psk-test-123".into()),
+            snell_version: Some(6),
+            sni: None,
+            wg_peer_name: None,
+            wg_mtu: None,
+        }];
+        let (_, Json(landing_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(landing_req),
+        )
+        .await
+        .unwrap();
+        assert_eq!(landing_view.node.country, "JP");
+        assert!(landing_view.node.blocked_protocols.is_empty());
+        assert_eq!(landing_view.node.landing_desired_protocols.len(), 1);
+        assert_eq!(node_service_name(NodeRole::Landing), "conduit-deck-landing");
+
+        // 3. Overview counts Landing under exit_nodes.
+        let overview = build_overview_response(&state).await.unwrap();
+        assert_eq!(overview.entry_nodes, 1);
+        assert_eq!(overview.exit_nodes, 1);
+
+        // 4. serve_ss_rust_script falls back to embedded script when file path does not exist.
+        let resp = serve_ss_rust_script(NodeAuth(landing_view.node.clone()), State(state.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 5. Rule referencing the landing node syncs host on IP change and port on summary update.
+        let (_conn, mut rx_entry) = state.hub.register(entry_view.node.id).await;
+        let rule = create_rule_internal(
+            &state,
+            CreateRuleRequest {
+                name: "JP-Dedicated".into(),
+                enabled: true,
+                mode: RuleMode::Direct,
+                protocol: Protocol::Tcp,
+                entry_node_id: entry_view.node.id,
+                listen_port: Some(12000),
+                entry_outbound_ip: None,
+                exit_node_id: None,
+                ix_port: None,
+                exit_outbound_ip: None,
+                egress_node_id: None,
+                egress_port: None,
+                egress_outbound_ip: None,
+                egress_proxy_protocol: false,
+                entry_hops: vec![],
+                exit_hops: vec![],
+                ix_load_balance_strategy: LoadBalanceStrategy::First,
+                egress_stages: vec![],
+                targets: vec![RuleTarget {
+                    host: "45.67.89.10".into(),
+                    port: 18443,
+                    enabled: true,
+                    landing_node_id: Some(landing_view.node.id),
+                    landing_protocol: Some(LandingProtocolKind::Snell),
+                }],
+                load_balance_strategy: LoadBalanceStrategy::First,
+                proxy_protocol_send: conduit_deck_shared::models::ProxyProtocolVersion::Off,
+                ix_proxy_protocol: false,
+                rule_group: conduit_deck_shared::models::RuleGroup::WithLanding,
+                remark: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let _ = drain_config_changed(&mut rx_entry);
+
+        let _ = update_node(
+            AdminAuth,
+            State(state.clone()),
+            Path(landing_view.node.id),
+            Json(UpdateNodeRequest {
+                public_ip: Some("45.67.89.99".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let updated_rule = state.db.get_rule(rule.id).await.unwrap().unwrap();
+        assert_eq!(updated_rule.targets[0].host, "45.67.89.99");
+        assert_eq!(drain_config_changed(&mut rx_entry), 1);
+
+        let changed = sync_landing_targets_for_node(
+            &state,
+            &state.db.get_node(landing_view.node.id).await.unwrap().unwrap(),
+            Some(&[LandingProtocolSummary {
+                protocol: LandingProtocolKind::Snell,
+                installed: true,
+                running: true,
+                port: 19443,
+                transport: Protocol::Tcp,
+                detail: "Snell v6".into(),
+            }]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(changed, 1);
+        let synced_rule = state.db.get_rule(rule.id).await.unwrap().unwrap();
+        assert_eq!(synced_rule.targets[0].port, 19443);
+        assert_eq!(drain_config_changed(&mut rx_entry), 1);
     }
 }
