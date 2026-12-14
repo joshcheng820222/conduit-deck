@@ -843,6 +843,7 @@ async fn run_ss_rust_script(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.env("DEBIAN_FRONTEND", "noninteractive");
+    cmd.env("SS_RUST_AUTO_CLEAN_LEGACY", "1");
     if let Some(ip4) = public_ipv4.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.env("SS_RUST_PUBLIC_IPV4", ip4);
     }
@@ -1574,6 +1575,148 @@ mod tests {
         assert_eq!(wg.wg_peers.len(), 1);
         assert_eq!(wg.wg_peers[0].name, "peer1");
         assert!(wg.wg_peers[0].client_conf.contains("PrivateKey = PRIV1"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_clean_legacy_removes_only_matching_protocol_in_sandbox() {
+        let root = std::env::temp_dir().join(format!(
+            "cd-ssrust-autoclean-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let fs_root = root.join("fs");
+        let managed = root.join("managed");
+        let cfg_dir = managed.join("etc/ss-rust");
+        let bin_dir = managed.join("usr/local/bin");
+        let unit_dir = managed.join("etc/systemd/system");
+        let wg_dir = managed.join("etc/wireguard");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        std::fs::create_dir_all(&wg_dir).unwrap();
+
+        let legacy_snell_unit = fs_root.join("etc/systemd/system/snell-server.service");
+        let legacy_snell_bin = fs_root.join("usr/local/bin/snell-server");
+        let legacy_snell_dir = fs_root.join("etc/snell");
+        let legacy_snell_cfg = legacy_snell_dir.join("config.conf");
+
+        let legacy_ss_unit = fs_root.join("etc/systemd/system/shadowsocks-libev.service");
+        let legacy_ss_cfg_dir = fs_root.join("etc/shadowsocks-libev");
+        let legacy_ss_cfg = legacy_ss_cfg_dir.join("config.json");
+
+        let legacy_xray_unit = fs_root.join("etc/systemd/system/xray.service");
+        let legacy_xray_cfg_dir = fs_root.join("etc/xray");
+        let legacy_xray_cfg = legacy_xray_cfg_dir.join("config.json");
+
+        std::fs::create_dir_all(legacy_snell_unit.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy_snell_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&legacy_snell_dir).unwrap();
+        std::fs::create_dir_all(&legacy_ss_cfg_dir).unwrap();
+        std::fs::create_dir_all(&legacy_xray_cfg_dir).unwrap();
+
+        std::fs::write(
+            &legacy_snell_unit,
+            "[Service]\nExecStart=/usr/local/bin/snell-server -c /etc/snell/config.conf\n",
+        )
+        .unwrap();
+        std::fs::write(&legacy_snell_bin, b"#!/bin/sh\necho snell\n").unwrap();
+        std::fs::write(
+            &legacy_snell_cfg,
+            "[snell-server]\nlisten = 0.0.0.0:48888\npsk = testpsk\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            &legacy_ss_unit,
+            "[Service]\nExecStart=/usr/local/bin/ss-server -c /etc/shadowsocks-libev/config.json\n",
+        )
+        .unwrap();
+        std::fs::write(&legacy_ss_cfg, r#"{"server_port":8388}"#).unwrap();
+
+        std::fs::write(
+            &legacy_xray_unit,
+            "[Service]\nExecStart=/usr/local/bin/xray run -config /etc/xray/config.json\n",
+        )
+        .unwrap();
+        std::fs::write(&legacy_xray_cfg, "{}").unwrap();
+
+        let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ss-rust.sh");
+        let raw_script = std::fs::read_to_string(&script_path).expect("read scripts/ss-rust.sh");
+        let marker = "\nif [[ $# -gt 0 ]]; then\n";
+        let cut_idx = raw_script
+            .find(marker)
+            .expect("main dispatch guard in ss-rust.sh");
+        let lib_script = format!(
+            "{}\ncheck_legacy_conflict_for_proto snell 0 48888\n",
+            &raw_script[..cut_idx]
+        );
+        let runner_path = root.join("run_legacy_check.sh");
+        std::fs::write(&runner_path, lib_script).unwrap();
+
+        // 1. Opt-out (SS_RUST_AUTO_CLEAN_LEGACY=0) warns only and leaves everything untouched.
+        let out_disabled = std::process::Command::new("bash")
+            .arg(&runner_path)
+            .env("SS_RUST_LEGACY_ROOT", &fs_root)
+            .env("SS_RUST_CFGDIR", &cfg_dir)
+            .env("SS_RUST_BINDIR", &bin_dir)
+            .env("SS_RUST_UNITDIR", &unit_dir)
+            .env("SS_RUST_WG_SYSCONFDIR", &wg_dir)
+            .env("SS_RUST_SKIP_SYSTEMD", "1")
+            .env("SS_RUST_SKIP_FIREWALL", "1")
+            .env("SS_RUST_AUTO_CLEAN_LEGACY", "0")
+            .output()
+            .expect("run ss-rust legacy check with auto clean disabled");
+        assert!(
+            out_disabled.status.success(),
+            "disabled mode failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_disabled.stdout),
+            String::from_utf8_lossy(&out_disabled.stderr)
+        );
+        let stdout_disabled = String::from_utf8_lossy(&out_disabled.stdout);
+        assert!(stdout_disabled.contains("clean-legacy"), "{stdout_disabled}");
+        assert!(legacy_snell_unit.exists());
+        assert!(legacy_snell_bin.exists());
+        assert!(legacy_snell_dir.exists());
+        assert!(legacy_ss_unit.exists());
+        assert!(legacy_xray_unit.exists());
+
+        // 2. Default (unset -> SS_RUST_AUTO_CLEAN_LEGACY=1) auto-uninstalls snell-3p while keeping ss/xray untouched.
+        let out_enabled = std::process::Command::new("bash")
+            .arg(&runner_path)
+            .env("SS_RUST_LEGACY_ROOT", &fs_root)
+            .env("SS_RUST_CFGDIR", &cfg_dir)
+            .env("SS_RUST_BINDIR", &bin_dir)
+            .env("SS_RUST_UNITDIR", &unit_dir)
+            .env("SS_RUST_WG_SYSCONFDIR", &wg_dir)
+            .env("SS_RUST_SKIP_SYSTEMD", "1")
+            .env("SS_RUST_SKIP_FIREWALL", "1")
+            .env_remove("SS_RUST_AUTO_CLEAN_LEGACY")
+            .output()
+            .expect("run ss-rust legacy check with auto clean enabled");
+        assert!(
+            out_enabled.status.success(),
+            "enabled mode failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out_enabled.stdout),
+            String::from_utf8_lossy(&out_enabled.stderr)
+        );
+        let stdout_enabled = String::from_utf8_lossy(&out_enabled.stdout);
+        assert!(
+            stdout_enabled.contains("正在自动卸载上述冲突的第三方/旧版 Snell 组件")
+                && stdout_enabled.contains("snell-3p"),
+            "{stdout_enabled}"
+        );
+        assert!(!legacy_snell_unit.exists());
+        assert!(!legacy_snell_bin.exists());
+        assert!(!legacy_snell_dir.exists());
+        assert!(legacy_ss_unit.exists());
+        assert!(legacy_ss_cfg.exists());
+        assert!(legacy_xray_unit.exists());
+        assert!(legacy_xray_cfg.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
