@@ -521,14 +521,18 @@ export function RuleDrawer({
         if (cMeta) setName(`${cMeta.name}专线`);
       }
       if (initCountry && (!prefill?.targets || prefill.targets.length === 0)) {
-        const matchedLanding = sortNodesWithPreferredCountry(
+        const countryProtocolCandidates = sortNodesWithPreferredCountry(
           latestNodes.filter(
             (n) =>
               (n.role === 'landing' || (n.landing_protocols ?? []).some((p) => p.installed)) &&
+              (n.landing_protocols ?? []).some((p) => p.installed) &&
               resolveNodeCountry(n) === initCountry,
           ),
           initCountry,
-        )[0];
+        );
+        const matchedLanding =
+          countryProtocolCandidates.find((n) => n.role === 'landing') ??
+          countryProtocolCandidates[0];
         const firstLp =
           matchedLanding?.landing_protocols?.find((p) => p.installed && p.running) ??
           matchedLanding?.landing_protocols?.find((p) => p.installed);
@@ -681,12 +685,15 @@ export function RuleDrawer({
       const canAutoFillTarget =
         targets.length === 1 && !targets[0].host.trim() && !targets[0].landing_node_id;
       if (canAutoFillTarget) {
-        const matchedLanding = nodes.find(
+        const countryProtocolCandidates = nodes.filter(
           (n) =>
             (n.role === 'landing' || (n.landing_protocols ?? []).some((p) => p.installed)) &&
             resolveNodeCountry(n) === nextCode &&
             (n.landing_protocols ?? []).some((p) => p.installed),
         );
+        const matchedLanding =
+          countryProtocolCandidates.find((n) => n.role === 'landing') ??
+          countryProtocolCandidates[0];
         const firstLp =
           matchedLanding?.landing_protocols?.find((p) => p.installed && p.running) ??
           matchedLanding?.landing_protocols?.find((p) => p.installed);
@@ -717,7 +724,7 @@ export function RuleDrawer({
   ) => {
     const host = landingNode.public_ip.trim() || landingNode.private_ip.trim();
     if (!host) {
-      setError(`落地节点「${landingNode.name}」未填写公网 IP 或内网 IP`);
+      setError(`节点「${landingNode.name}」未填写公网 IP 或内网 IP`);
       return;
     }
     const nextTarget: RuleTarget = {
@@ -1726,7 +1733,7 @@ export function RuleDrawer({
               <div className="flex items-center justify-between gap-2 text-[11.5px]">
                 <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
                   <Layers className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
-                  从已配置「落地」节点一键选用协议（同步 IP 与端口）
+                  从已配置「落地 / 直连」节点一键选用协议（同步 IP 与端口）
                 </span>
                 <span className="text-[var(--text-muted)]">点击协议即填入并切换为带落地规则</span>
               </div>
@@ -1750,6 +1757,9 @@ export function RuleDrawer({
                           )}
                           <span>{ln.name}</span>
                         </span>
+                        {ln.role !== 'landing' && (
+                          <Badge tone="info">{roleLabel(ln.role)}</Badge>
+                        )}
                         <span className="font-mono text-[11px] text-[var(--text-muted)]">
                           {ln.public_ip || ln.private_ip || '未填 IP'}
                         </span>

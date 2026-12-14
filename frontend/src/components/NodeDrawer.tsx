@@ -41,6 +41,7 @@ import {
   formatQuotaPct,
   normalizeBlockedProtocols,
   roleSupportsBlockedProtocols,
+  roleSupportsLandingProtocols,
 } from '../utils/format';
 import { parseSemverSupportsBlockedProtocols } from '../utils/ruleHops';
 
@@ -59,7 +60,7 @@ const ROLE_OPTIONS: { value: NodeRole; label: string; hint: string }[] = [
   { value: 'relay', label: '通用节点', hint: '单机直连或接出口节点' },
   { value: 'egress', label: '出口', hint: '独立出站机，可接在通用或 IX 之后' },
   { value: 'landing', label: '落地', hint: '部署多协议落地机并供专线直接选择' },
-  { value: 'overseas_direct', label: '海外直连机', hint: '海外回国优化线路 VPS / 独服' },
+  { value: 'overseas_direct', label: '海外直连机', hint: '海外回国优化线路 VPS / 独服，支持多协议部署' },
 ];
 
 const IP_STACK_OPTIONS: { value: IpStack; label: string; hint: string }[] = [
@@ -386,7 +387,7 @@ export function NodeDrawer({
       blocked_protocols: roleSupportsBlockedProtocols(role)
         ? normalizeBlockedProtocols(blockedProtocols)
         : [],
-      landing_desired_protocols: role === 'landing' ? landingDesired : [],
+      landing_desired_protocols: roleSupportsLandingProtocols(role) ? landingDesired : [],
       ...(initialUsedBytes !== undefined ? { initial_used_bytes: initialUsedBytes } : {}),
       ...(setUsedBytes !== undefined ? { set_used_bytes: setUsedBytes } : {}),
     };
@@ -628,7 +629,7 @@ export function NodeDrawer({
             </div>
           )}
 
-          {role === 'landing' && (
+          {roleSupportsLandingProtocols(role) && (
             <div
               style={{
                 borderColor:
@@ -645,7 +646,9 @@ export function NodeDrawer({
                   />
                   <div>
                     <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
-                      落地协议配置（集成 ss-rust v2.2.1）
+                      {role === 'overseas_direct'
+                        ? '直连协议配置（集成 ss-rust v2.2.1）'
+                        : '落地协议配置（集成 ss-rust v2.2.1）'}
                     </div>
                     <div className="text-[11.5px] text-[var(--text-muted)]">
                       {activeNode

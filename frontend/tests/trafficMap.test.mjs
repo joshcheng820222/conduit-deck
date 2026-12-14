@@ -1074,3 +1074,74 @@ test('resolveSelectedNodeRuleBps and buildTrafficMapGraph handle landing node li
   assert.equal(ep3.downloadBps, 8500);
   assert.equal(ep3.totalBps, 11000);
 });
+
+test('overseas_direct node with installed protocols shows direct NIC rates and incoming-arc fallback', () => {
+  const entry = makeNode({
+    id: 1,
+    name: 'CN-Entry',
+    role: 'entry',
+    country: 'CN',
+    region: 'CN-GD',
+    public_ip: '203.0.113.10',
+  });
+  const odDirect = makeNode({
+    id: 21,
+    name: 'Turin-Pro-HK',
+    role: 'overseas_direct',
+    country: 'HK',
+    region: 'HK',
+    public_ip: '216.236.61.26',
+    landing_protocols: [
+      { protocol: 'ss', installed: true, running: true, port: 62525, transport: 'tcp_udp', detail: 'ss' },
+    ],
+  });
+  const odTargetedFallback = makeNode({
+    id: 22,
+    name: 'HGC-Direct-Fallback',
+    role: 'overseas_direct',
+    country: 'HK',
+    region: 'HK',
+    public_ip: '198.51.100.88',
+    landing_protocols: [
+      { protocol: 'snell', installed: true, running: true, port: 48888, transport: 'tcp_udp', detail: 'snell' },
+    ],
+  });
+
+  const ruleToOd = makeRule({
+    id: 201,
+    name: 'HK-Turin-Target',
+    entry_node_id: 1,
+    targets: [
+      {
+        host: '198.51.100.88',
+        port: 48888,
+        enabled: true,
+        landing_node_id: 22,
+        landing_protocol: 'snell',
+      },
+    ],
+  });
+
+  const inputs = buildGraphInputs({
+    nodes: [entry, odDirect, odTargetedFallback],
+    rules: [ruleToOd],
+    nodeRates: [
+      { node_id: 1, upload_bps: 2000, download_bps: 6000 },
+      { node_id: 21, upload_bps: 12000, download_bps: 34000 },
+    ],
+    ruleRates: [{ rule_id: 201, upload_bps: 2000, download_bps: 6000 }],
+    nodeRuleRates: [{ node_id: 1, rule_id: 201, upload_bps: 2000, download_bps: 6000 }],
+    hasNodeRuleTelemetry: true,
+  });
+
+  const graph = trafficMap.buildTrafficMapGraph(inputs);
+  const epDirect = graph.endpoints.find((ep) => ep.key === 'node:21');
+  const epFallback = graph.endpoints.find((ep) => ep.key === 'node:22');
+  assert.ok(epDirect && epFallback);
+  assert.equal(epDirect.uploadBps, 12000);
+  assert.equal(epDirect.downloadBps, 34000);
+  assert.equal(epDirect.totalBps, 46000);
+  assert.equal(epFallback.uploadBps, 2000);
+  assert.equal(epFallback.downloadBps, 6000);
+  assert.equal(epFallback.totalBps, 8000);
+});

@@ -121,6 +121,10 @@ export function roleSupportsBlockedProtocols(role: NodeRole): boolean {
   return role === 'exit' || role === 'egress';
 }
 
+export function roleSupportsLandingProtocols(role: NodeRole): boolean {
+  return role === 'landing' || role === 'overseas_direct';
+}
+
 export function normalizeBlockedProtocols(list?: BlockedProtocol[]): BlockedProtocol[] {
   if (!list || list.length === 0) return [];
   const set = new Set(list);

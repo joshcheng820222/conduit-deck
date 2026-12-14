@@ -689,7 +689,7 @@ impl Db {
         let blocked_json =
             serde_json::to_string(&normalized_blocked).unwrap_or_else(|_| "[]".to_string());
         let normalized_country = normalize_node_country(req.role, req.country.as_deref());
-        let desired_json = if req.role == NodeRole::Landing {
+        let desired_json = if req.role.supports_landing_protocols() {
             serde_json::to_string(&req.landing_desired_protocols)
                 .unwrap_or_else(|_| "[]".to_string())
         } else {
@@ -737,7 +737,7 @@ impl Db {
             BlockedProtocol::normalize_for_role(node.role, Some(&node.blocked_protocols));
         let blocked_json =
             serde_json::to_string(&normalized_blocked).unwrap_or_else(|_| "[]".to_string());
-        let desired_json = if node.role == NodeRole::Landing {
+        let desired_json = if node.role.supports_landing_protocols() {
             serde_json::to_string(&node.landing_desired_protocols)
                 .unwrap_or_else(|_| "[]".to_string())
         } else {
@@ -1823,7 +1823,7 @@ pub fn normalize_opt_ip(opt: &Option<String>) -> Option<String> {
 
 fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
     let role = NodeRole::from_db_str(row.get::<String, _>("role").as_str());
-    let landing_desired_protocols = if role == NodeRole::Landing {
+    let landing_desired_protocols = if role.supports_landing_protocols() {
         serde_json::from_str::<Vec<LandingProtocolDeploySpec>>(
             row.get::<String, _>("landing_desired_protocols_json")
                 .as_str(),
