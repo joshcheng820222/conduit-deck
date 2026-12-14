@@ -20,6 +20,7 @@ OFFLINE_FALLBACK="${SS_RUST_OFFLINE_FALLBACK:-0}"
 UPSTREAM_TIMEOUT="${SS_RUST_UPSTREAM_TIMEOUT:-12}"
 LEGACY_ROOT="${SS_RUST_LEGACY_ROOT:-}"
 LEGACY_ROOT="${LEGACY_ROOT%/}"
+AUTO_CLEAN_LEGACY="${SS_RUST_AUTO_CLEAN_LEGACY:-1}"
 
 # ---------- 上游保底版本（在线查询失败时回退；由 GitHub Actions 巡检同步） ----------
 SS_FALLBACK_VER="v1.25.0"
@@ -5834,7 +5835,7 @@ cli_clean_legacy() {
 }
 
 check_legacy_conflict_for_proto() {
-  local proto=$1 interactive=${2:-0} i matched=() clean_ch=""
+  local proto=$1 interactive=${2:-0} target_port=${3:-} i matched=() clean_ch="" had_fail=0 wait_i
   scan_legacy_protocols
   for ((i = 0; i < ${#LEGACY_IDS[@]}; i++)); do
     if [[ ${LEGACY_CATS[$i]} == "$proto" ]]; then
@@ -5853,6 +5854,22 @@ check_legacy_conflict_for_proto() {
     read -r -e -p "是否先卸载上述冲突组件再继续安装？ [y/N]：" clean_ch
     if [[ ${clean_ch:-n} =~ ^[Yy]$ ]]; then
       confirm_and_uninstall_legacy_indices "${matched[@]}"
+    fi
+  elif [[ $AUTO_CLEAN_LEGACY == "1" ]]; then
+    note "正在自动卸载上述冲突的第三方/旧版 $(proto_display_name "$proto") 组件，随后继续部署..."
+    for i in "${matched[@]}"; do
+      uninstall_legacy_index "$i" || had_fail=1
+    done
+    (( had_fail == 0 )) || die "自动卸载冲突的第三方/旧版 $(proto_display_name "$proto") 组件失败，请检查上方残留或进程提示后重试."
+    if [[ -z $LEGACY_ROOT && $SKIP_SYSTEMD != "1" ]]; then
+      if [[ -n $target_port ]] && valid_port "$target_port"; then
+        for ((wait_i = 0; wait_i < 10; wait_i++)); do
+          port_in_use_by_system "$target_port" || break
+          sleep 0.3
+        done
+      else
+        sleep 0.3
+      fi
     fi
   else
     note "提示: 检测到同类第三方/旧版服务，如需清理可执行 ./ss-rust.sh detect 或 ./ss-rust.sh clean-legacy。"
@@ -5962,7 +5979,8 @@ Shadowsocks 支持加密 (6 种):
   SS_RUST_SKIP_SYSTEMD=1, SS_RUST_SKIP_FIREWALL=1,
   SS_RUST_PUBLIC_IPV4, SS_RUST_PUBLIC_IPV6,
   SS_RUST_WG_BACKEND (auto|kernel|userspace), SS_RUST_WG_SYSCONFDIR,
-  SS_RUST_OFFLINE_FALLBACK=1, SS_RUST_UPSTREAM_TIMEOUT, SS_RUST_LEGACY_ROOT
+  SS_RUST_OFFLINE_FALLBACK=1, SS_RUST_UPSTREAM_TIMEOUT, SS_RUST_LEGACY_ROOT,
+  SS_RUST_AUTO_CLEAN_LEGACY (1|0)
 EOF
 }
 
@@ -5993,7 +6011,7 @@ if [[ $# -gt 0 ]]; then
   shift
   case "$cmd" in
     ss)
-      check_legacy_conflict_for_proto ss 0
+      check_legacy_conflict_for_proto ss 0 "${1:-}"
       ss_port=$(choose_cli_port ss "${1:-}")
       ss_cipher=${2:-aes-256-gcm}
       ss_pass=${3:-}
@@ -6001,25 +6019,25 @@ if [[ $# -gt 0 ]]; then
       view_ss
       ;;
     socks)
-      check_legacy_conflict_for_proto socks 0
+      check_legacy_conflict_for_proto socks 0 "${1:-}"
       sk_port=$(choose_cli_port socks "${1:-}")
       install_socks_core "$sk_port" "${2:-}" "${3:-}"
       view_socks
       ;;
     snell)
-      check_legacy_conflict_for_proto snell 0
+      check_legacy_conflict_for_proto snell 0 "${1:-}"
       sn_port=$(choose_cli_port snell "${1:-}")
       install_snell_core "$sn_port" "${2:-}" "${3:-6}"
       view_snell
       ;;
     anytls)
-      check_legacy_conflict_for_proto anytls 0
+      check_legacy_conflict_for_proto anytls 0 "${1:-}"
       an_port=$(choose_cli_port anytls "${1:-}")
       install_anytls_core "$an_port" "${2:-}" "${3:-www.bing.com}"
       view_anytls
       ;;
     wg)
-      check_legacy_conflict_for_proto wg 0
+      check_legacy_conflict_for_proto wg 0 "${1:-}"
       wg_cli_port=$(choose_cli_port wg "${1:-}")
       wg_cli_peer=${2:-}
       wg_cli_mtu=${3:-$WG_DEFAULT_MTU}
@@ -6082,7 +6100,7 @@ if [[ $# -gt 0 ]]; then
       ;;
     *)
       if [[ $cmd =~ ^[0-9]+$ ]]; then
-        check_legacy_conflict_for_proto ss 0
+        check_legacy_conflict_for_proto ss 0 "$cmd"
         ss_port=$(choose_cli_port ss "$cmd")
         ss_cipher=${1:-aes-256-gcm}
         ss_pass=${2:-}
