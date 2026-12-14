@@ -39,6 +39,7 @@ import {
   roleBadgeTone,
   roleLabel,
   roleSupportsBlockedProtocols,
+  roleSupportsLandingProtocols,
   trafficCountModeShort,
   trafficCycleLabel,
 } from '../utils/format';
@@ -441,7 +442,7 @@ export function NodesPage({
               !parseSemverSupportsBlockedProtocols(n.node_version);
             const nodeCountry = resolveNodeCountry(n);
             const landingInstalled = (n.landing_protocols ?? []).filter((p) => p.installed);
-            const showLandingAction = n.role === 'landing' || landingInstalled.length > 0;
+            const showLandingAction = roleSupportsLandingProtocols(n.role) || landingInstalled.length > 0;
 
             return (
               <div
@@ -516,7 +517,7 @@ export function NodesPage({
                         {n.landing_deploy_job?.running && (
                           <Badge tone="accent">
                             <RefreshCw className="h-2.5 w-2.5 animate-spin" strokeWidth={2} />
-                            部署落地中
+                            {n.role === 'overseas_direct' ? '部署协议中' : '部署落地中'}
                           </Badge>
                         )}
                         {landingInstalled.map((lp) => (
@@ -759,7 +760,7 @@ export function NodesPage({
                         className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
                       >
                         <Layers className="h-3 w-3" strokeWidth={1.75} />
-                        落地协议
+                        {n.role === 'overseas_direct' ? '协议管理' : '落地协议'}
                       </button>
                     )}
                     <button
@@ -889,7 +890,7 @@ export function NodesPage({
                   !parseSemverSupportsBlockedProtocols(n.node_version);
                 const nodeCountry = resolveNodeCountry(n);
                 const landingInstalled = (n.landing_protocols ?? []).filter((p) => p.installed);
-                const showLandingAction = n.role === 'landing' || landingInstalled.length > 0;
+                const showLandingAction = roleSupportsLandingProtocols(n.role) || landingInstalled.length > 0;
 
                 return (
                   <tr key={n.id} className="hover:bg-[var(--bg-muted)]/60">
@@ -960,7 +961,7 @@ export function NodesPage({
                         {n.landing_deploy_job?.running && (
                           <Badge tone="accent">
                             <RefreshCw className="h-2.5 w-2.5 animate-spin" strokeWidth={2} />
-                            部署落地中
+                            {n.role === 'overseas_direct' ? '部署协议中' : '部署落地中'}
                           </Badge>
                         )}
                         {landingInstalled.map((lp) => (
@@ -1061,7 +1062,7 @@ export function NodesPage({
                           </span>
                         </div>
                       ) : n.traffic_quota &&
-                        (n.traffic_quota.used_bytes > 0 || n.role === 'landing') ? (
+                        (n.traffic_quota.used_bytes > 0 || roleSupportsLandingProtocols(n.role)) ? (
                         <div className="mt-1 text-[11px] text-[var(--text-muted)]">
                           累计 {formatBytes(n.traffic_quota.used_bytes)} (↑
                           {formatBytes(n.traffic_quota.tx_bytes)} / ↓
@@ -1102,7 +1103,11 @@ export function NodesPage({
                           <button
                             type="button"
                             onClick={() => onManageLanding(n)}
-                            title="管理该节点上的 ss-rust 落地协议"
+                            title={
+                              n.role === 'overseas_direct'
+                                ? '管理该海外直连机上的 ss-rust 多协议服务'
+                                : '管理该节点上的 ss-rust 落地协议'
+                            }
                             className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
                           >
                             <Layers className="h-3 w-3" strokeWidth={1.75} />

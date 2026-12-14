@@ -105,7 +105,14 @@ export function LandingProtocolsDrawer({
       }
     } catch (err) {
       if (!quiet) {
-        onNotify('err', err instanceof Error ? err.message : '加载落地协议状态失败');
+        onNotify(
+          'err',
+          err instanceof Error
+            ? err.message
+            : node.role === 'overseas_direct'
+              ? '加载节点协议状态失败'
+              : '加载落地协议状态失败',
+        );
       }
     } finally {
       if (!quiet) setLoading(false);
@@ -242,7 +249,14 @@ export function LandingProtocolsDrawer({
     setBusyKey(`update:${kind ?? 'all'}`);
     try {
       const res = await api.updateNodeLanding(node.id, { protocol: kind, force: false });
-      applyActionResult(res, kind ? `${LANDING_PROTOCOL_META[kind].shortLabel} 更新完成` : '全部落地协议已检查更新');
+      applyActionResult(
+        res,
+        kind
+          ? `${LANDING_PROTOCOL_META[kind].shortLabel} 更新完成`
+          : node.role === 'overseas_direct'
+            ? '全部节点协议已检查更新'
+            : '全部落地协议已检查更新',
+      );
     } catch (err) {
       onNotify('err', err instanceof Error ? err.message : '更新失败');
     } finally {
@@ -300,7 +314,11 @@ export function LandingProtocolsDrawer({
       <Drawer
         open={open}
         onClose={onClose}
-        title={`落地协议管理 · ${node.name}`}
+        title={
+          node.role === 'overseas_direct'
+            ? `直连协议管理 · ${node.name}`
+            : `落地协议管理 · ${node.name}`
+        }
         subtitle={`集成 joshcheng820222/ss-rust（v2.2.1）多协议隔离管理 ${countryBadge ? `· ${countryBadge}` : ''}`}
         footer={
           <>
@@ -436,7 +454,7 @@ export function LandingProtocolsDrawer({
 
           {loading && !state ? (
             <div className="py-12 text-center text-[13px] text-[var(--text-muted)]">
-              正在检测节点上的 ss-rust 落地协议状态…
+              正在检测节点上的 ss-rust 协议状态…
             </div>
           ) : (
             <div className="space-y-3">
@@ -920,7 +938,9 @@ export function LandingProtocolsDrawer({
                         className="rounded-[3px] border p-3 space-y-2.5"
                       >
                         <div className="text-[11.5px] text-[var(--text-muted)]">
-                          以下为直连此落地节点的客户端配置（{directServerHost}:{detail?.port}）。配置专线中转后，可在规则列表点击「客户端配置」自动替换为专线入口地址。
+                          {node.role === 'overseas_direct'
+                            ? `以下为直连此海外直连机的客户端配置（${directServerHost}:${detail?.port}）。如需经专线中转，也可在规则列表选中此节点协议并导出中转配置。`
+                            : `以下为直连此落地节点的客户端配置（${directServerHost}:${detail?.port}）。配置专线中转后，可在规则列表点击「客户端配置」自动替换为专线入口地址。`}
                         </div>
                         {configs.uri && (
                           <div className="space-y-1">
@@ -1013,7 +1033,7 @@ export function LandingProtocolsDrawer({
       <ConfirmDialog
         open={confirmUninstall !== null}
         title={`卸载 ${confirmUninstall?.label ?? ''}？`}
-        description="将停止并移除该落地协议的 systemd 服务与配置，不影响同机其他落地协议与 ConduitDeck Agent 服务。"
+        description="将停止并移除该协议的 systemd 服务与配置，不影响同机其他协议与 ConduitDeck Agent 服务。"
         confirmLabel="确认卸载"
         danger
         busy={busyKey !== null}

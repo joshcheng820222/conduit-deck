@@ -39,6 +39,10 @@ impl NodeRole {
         matches!(self, Self::Exit | Self::Egress)
     }
 
+    pub fn supports_landing_protocols(self) -> bool {
+        matches!(self, Self::Landing | Self::OverseasDirect)
+    }
+
     pub fn is_exit_category(self) -> bool {
         matches!(self, Self::Exit | Self::Egress | Self::Landing)
     }
@@ -1608,6 +1612,13 @@ mod tests {
         assert!(!NodeRole::OverseasDirect.supports_blocked_protocols());
         assert!(NodeRole::Exit.supports_blocked_protocols());
         assert!(NodeRole::Egress.supports_blocked_protocols());
+
+        assert!(NodeRole::Landing.supports_landing_protocols());
+        assert!(NodeRole::OverseasDirect.supports_landing_protocols());
+        assert!(!NodeRole::Entry.supports_landing_protocols());
+        assert!(!NodeRole::Exit.supports_landing_protocols());
+        assert!(!NodeRole::Relay.supports_landing_protocols());
+        assert!(!NodeRole::Egress.supports_landing_protocols());
 
         assert_eq!(
             BlockedProtocol::normalize_for_role(NodeRole::Exit, None),

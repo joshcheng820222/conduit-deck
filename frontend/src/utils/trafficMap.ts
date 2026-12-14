@@ -902,7 +902,13 @@ export function buildTrafficMapGraph({
   }
 
   for (const ep of endpointMap.values()) {
-    if (ep.kind === 'node' && ep.node?.role === 'landing' && ep.totalBps === 0) {
+    if (
+      ep.kind === 'node' &&
+      ep.node &&
+      (ep.node.role === 'landing' ||
+        (ep.node.landing_protocols ?? []).some((p) => p.installed)) &&
+      ep.totalBps === 0
+    ) {
       let inUp = 0;
       let inDown = 0;
       for (const arc of arcList) {

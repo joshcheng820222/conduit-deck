@@ -998,7 +998,7 @@ async fn create_node(
         req.role,
         req.blocked_protocols.as_deref(),
     ));
-    if req.role == NodeRole::Landing {
+    if req.role.supports_landing_protocols() {
         validate_landing_specs(&req.landing_desired_protocols)?;
     } else {
         req.landing_desired_protocols.clear();
@@ -1116,7 +1116,7 @@ async fn update_node(
         node.blocked_protocols =
             BlockedProtocol::normalize_for_role(node.role, Some(&node.blocked_protocols));
     }
-    if node.role != NodeRole::Landing {
+    if !node.role.supports_landing_protocols() {
         node.landing_desired_protocols.clear();
     } else if let Some(ref specs) = req.landing_desired_protocols {
         validate_landing_specs(specs)?;
@@ -1171,7 +1171,7 @@ async fn update_node(
         .find(|v| v.node.id == id)
         .ok_or_else(|| AppError::not_found("节点不存在"))?;
     attach_node_live_state(&state, std::slice::from_mut(&mut view)).await;
-    if view.node.role == NodeRole::Landing
+    if view.node.role.supports_landing_protocols()
         && !view.node.landing_desired_protocols.is_empty()
         && view.runtime.ws_connected
         && !view.runtime.terminal_disabled
@@ -3916,7 +3916,7 @@ async fn node_report(
     {
         state.hub.notify_config_changed(node.id).await;
     }
-    if node.role == NodeRole::Landing
+    if node.role.supports_landing_protocols()
         && !node.landing_desired_protocols.is_empty()
         && !report.terminal_disabled
         && !node.disable_terminal
@@ -6942,5 +6942,201 @@ mod tests {
             .unwrap();
         assert_eq!(relayed_rate.upload_bps, 10_000);
         assert_eq!(relayed_rate.download_bps, 10_000);
+    }
+
+    #[tokio::test]
+    async fn overseas_direct_node_supports_protocol_deployment_and_telemetry() {
+        let db = Db::connect(":memory:").await.expect("in-memory db");
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "test-secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("missing/ss-rust.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        let ss_spec = LandingProtocolDeploySpec {
+            protocol: LandingProtocolKind::Ss,
+            port: Some(18388),
+            ss_cipher: Some("2022-blake3-aes-128-gcm".into()),
+            password: Some("AAAAAAAAAAAAAAAAAAAAAA==".into()),
+            username: None,
+            psk: None,
+            snell_version: None,
+            sni: None,
+            wg_peer_name: None,
+            wg_mtu: None,
+        };
+        let snell_spec = LandingProtocolDeploySpec {
+            protocol: LandingProtocolKind::Snell,
+            port: Some(18443),
+            ss_cipher: None,
+            password: None,
+            username: None,
+            psk: Some("od-snell-psk-123".into()),
+            snell_version: Some(6),
+            sni: None,
+            wg_peer_name: None,
+            wg_mtu: None,
+        };
+
+        // 1. Creating an overseas_direct node preserves landing_desired_protocols, keeps blocked_protocols empty,
+        // keeps overseas-direct service name, and counts under entry_nodes (not exit_nodes).
+        let create_req = CreateNodeRequest {
+            name: "HK-Turin-OD".into(),
+            role: NodeRole::OverseasDirect,
+            ip_stack: IpStack::Ipv4,
+            public_ip: "216.236.61.26".into(),
+            private_ip: String::new(),
+            region: "HK".into(),
+            country: Some("HK".into()),
+            line_tag: String::new(),
+            port_range: "10000-20000".into(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: Default::default(),
+            traffic_limit_bytes: None,
+            traffic_count_mode: Default::default(),
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+            blocked_protocols: None,
+            landing_desired_protocols: vec![ss_spec.clone(), snell_spec.clone()],
+        };
+        let (_, Json(od_view)) = create_node(AdminAuth, State(state.clone()), Json(create_req))
+            .await
+            .unwrap();
+        assert_eq!(od_view.node.role, NodeRole::OverseasDirect);
+        assert!(od_view.node.blocked_protocols.is_empty());
+        assert_eq!(od_view.node.landing_desired_protocols.len(), 2);
+        assert_eq!(
+            node_service_name(NodeRole::OverseasDirect),
+            "conduit-deck-overseas-direct"
+        );
+
+        let views = state.db.list_node_views().await.unwrap();
+        let reloaded = views.iter().find(|v| v.node.id == od_view.node.id).unwrap();
+        assert_eq!(reloaded.node.landing_desired_protocols.len(), 2);
+
+        let overview = build_overview_response(&state).await.unwrap();
+        assert_eq!(overview.entry_nodes, 1);
+        assert_eq!(overview.exit_nodes, 0);
+
+        // 2. Updating landing_desired_protocols persists; switching role to Entry clears them.
+        let Json(updated_od) = update_node(
+            AdminAuth,
+            State(state.clone()),
+            Path(od_view.node.id),
+            Json(UpdateNodeRequest {
+                landing_desired_protocols: Some(vec![snell_spec.clone()]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated_od.node.landing_desired_protocols.len(), 1);
+        assert_eq!(
+            updated_od.node.landing_desired_protocols[0].protocol,
+            LandingProtocolKind::Snell
+        );
+
+        let Json(as_entry) = update_node(
+            AdminAuth,
+            State(state.clone()),
+            Path(od_view.node.id),
+            Json(UpdateNodeRequest {
+                role: Some(NodeRole::Entry),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(as_entry.node.landing_desired_protocols.is_empty());
+
+        let Json(restored_od) = update_node(
+            AdminAuth,
+            State(state.clone()),
+            Path(od_view.node.id),
+            Json(UpdateNodeRequest {
+                role: Some(NodeRole::OverseasDirect),
+                landing_desired_protocols: Some(vec![ss_spec]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored_od.node.role, NodeRole::OverseasDirect);
+        assert_eq!(restored_od.node.landing_desired_protocols.len(), 1);
+
+        // 3. serve_ss_rust_script authorizes and serves script for overseas_direct nodes.
+        let resp = serve_ss_rust_script(NodeAuth(restored_od.node.clone()), State(state.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. Reporting running landing_protocols with NIC delta on overseas_direct populates live rates & quota.
+        let _ = node_report(
+            NodeAuth(restored_od.node.clone()),
+            State(state.clone()),
+            Json(NodeStatusReport {
+                node_version: "1.5.1".into(),
+                cpu_usage: 4.0,
+                mem_usage: 18.0,
+                active_connections: 5,
+                uptime_secs: 200,
+                interfaces: vec![],
+                listener_errors: vec![],
+                traffic: vec![],
+                occupied_tcp_ports: vec![],
+                occupied_udp_ports: vec![],
+                rule_latencies: vec![],
+                security_health: None,
+                terminal_disabled: false,
+                applied_revision: Some(1),
+                nic_rx_delta: Some(50_000),
+                nic_tx_delta: Some(150_000),
+                landing_protocols: vec![LandingProtocolSummary {
+                    protocol: LandingProtocolKind::Ss,
+                    installed: true,
+                    running: true,
+                    port: 18388,
+                    transport: Protocol::TcpUdp,
+                    detail: "ss".into(),
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+
+        let snap = live_traffic(AdminAuth, State(state.clone())).await.0;
+        assert_eq!(snap.total_upload_bps, 30_000);
+        assert_eq!(snap.total_download_bps, 10_000);
+        assert_eq!(
+            snap.node_rates,
+            vec![conduit_deck_shared::protocol::NodeLiveRate {
+                node_id: restored_od.node.id,
+                upload_bps: 30_000,
+                download_bps: 10_000,
+            }]
+        );
+        let nodes_after = list_nodes(AdminAuth, State(state.clone())).await.unwrap().0;
+        let od_after = nodes_after
+            .iter()
+            .find(|n| n.node.id == restored_od.node.id)
+            .unwrap();
+        assert_eq!(od_after.traffic_quota.used_bytes, 200_000);
+        assert_eq!(od_after.runtime.active_connections, 5);
     }
 }
