@@ -40,6 +40,7 @@
 
   --shadow-drawer: -12px 0 32px rgba(22, 22, 22, 0.12);
   --shadow-dialog: 0 18px 40px rgba(22, 22, 22, 0.18);
+  --shadow-floating: 0 10px 28px rgba(22, 22, 22, 0.11), 0 2px 6px rgba(22, 22, 22, 0.06);
 
   --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -85,6 +86,7 @@
 
   --shadow-drawer: -16px 0 40px rgba(0, 0, 0, 0.6);
   --shadow-dialog: 0 20px 48px rgba(0, 0, 0, 0.72);
+  --shadow-floating: 0 12px 32px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.32);
 }
 
 *,
@@ -168,6 +170,22 @@ kbd,
     border: 1px solid var(--border);
     border-top-color: var(--border-highlight);
     border-radius: 4px;
+  }
+
+  .rd-sticky-dock {
+    background-color: var(--bg-surface);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--border);
+    border-top-color: var(--border-highlight);
+    border-radius: 4px;
+    transition: box-shadow 180ms ease, border-color 180ms ease, background-color 180ms ease;
+  }
+
+  .rd-sticky-dock[data-stuck="true"] {
+    background-color: color-mix(in srgb, var(--bg-surface-solid) 94%, transparent);
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-floating);
   }
 
   .rd-input {

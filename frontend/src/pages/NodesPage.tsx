@@ -10,6 +10,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   Shield,
   Terminal,
@@ -52,6 +53,12 @@ import { parseSemverSupportsBlockedProtocols } from '../utils/ruleHops';
 import { resolveNodeCountry } from '../utils/country';
 import { CountryLabel } from '../components/CountryFlag';
 import { LANDING_PROTOCOL_META } from '../utils/landingShare';
+import { nodeMatchesQuery } from '../utils/search';
+import {
+  BackToTopButton,
+  QuickSearchInput,
+  StickyActionBar,
+} from '../components/StickyActionBar';
 import { TerminalModal } from '../components/TerminalModal';
 import {
   Badge,
@@ -106,7 +113,9 @@ export function NodesPage({
   onChanged,
   onNotify,
 }: NodesPageProps) {
+  const [query, setQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | NodeRole>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
   const [viewMode, setViewMode] = useState<'table' | 'cards'>(() => {
     const saved = localStorage.getItem('rd_nodes_view');
     return saved === 'cards' ? 'cards' : 'table';
@@ -271,9 +280,24 @@ export function NodesPage({
   };
 
   const filtered = useMemo(() => {
-    if (roleFilter === 'all') return nodes;
-    return nodes.filter((n) => n.role === roleFilter);
-  }, [nodes, roleFilter]);
+    return nodes.filter((n) => {
+      if (roleFilter !== 'all' && n.role !== roleFilter) return false;
+      if (statusFilter === 'online' && !n.online) return false;
+      if (statusFilter === 'offline' && n.online) return false;
+      if (!nodeMatchesQuery(n, query)) return false;
+      return true;
+    });
+  }, [nodes, roleFilter, statusFilter, query]);
+
+  const offlineNodesCount = nodes.length - onlineNodes.length;
+  const hasActiveFilter =
+    query.trim().length > 0 || roleFilter !== 'all' || statusFilter !== 'all';
+
+  const resetFilters = () => {
+    setQuery('');
+    setRoleFilter('all');
+    setStatusFilter('all');
+  };
 
   const handleDelete = async () => {
     if (!deleting) return;
@@ -291,135 +315,209 @@ export function NodesPage({
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-            节点管理与探针状态
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            统一管理前置入口、IX 出口、通用节点、海外直连机与独立出口机，支持运维表格与实时探针状态卡片双视图切换
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="rd-btn-secondary"
-            disabled={upgradableOnlineNodes.length === 0}
-            onClick={openBatchUpgrade}
-            title={
-              upgradableOnlineNodes.length === 0
-                ? '当前没有可远程升级的在线节点'
-                : '按机器类型与 IPv4 / IPv6 / 双栈批量远程升级'
-            }
-          >
-            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
-            一键远程升级
-          </button>
-          <button type="button" className="rd-btn-primary" onClick={onCreate}>
-            <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-            添加节点
-          </button>
-        </div>
+    <div className="space-y-4">
+      <div>
+        <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
+          节点管理与探针状态
+        </h1>
+        <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
+          统一管理前置入口、IX 出口、通用节点、海外直连机与独立出口机，支持运维表格与实时探针状态卡片双视图切换
+        </p>
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div
-          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
-          className="inline-flex flex-wrap rounded-[4px] border p-0.5"
-        >
-          {(
-            [
-              { key: 'all', label: `全部 (${nodes.length})` },
-              {
-                key: 'entry',
-                label: `前置入口 (${nodes.filter((n) => n.role === 'entry').length})`,
-              },
-              {
-                key: 'exit',
-                label: `IX 出口 (${nodes.filter((n) => n.role === 'exit').length})`,
-              },
-              {
-                key: 'relay',
-                label: `通用 (${nodes.filter((n) => n.role === 'relay').length})`,
-              },
-              {
-                key: 'egress',
-                label: `出口 (${nodes.filter((n) => n.role === 'egress').length})`,
-              },
-              {
-                key: 'landing',
-                label: `落地 (${nodes.filter((n) => n.role === 'landing').length})`,
-              },
-              {
-                key: 'overseas_direct',
-                label: `海外直连机 (${nodes.filter((n) => n.role === 'overseas_direct').length})`,
-              },
-            ] as const
-          ).map((tab) => {
-            const active = roleFilter === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setRoleFilter(tab.key)}
+      <StickyActionBar>
+        {({ isStuck, scrollToTop }) => (
+          <div className="divide-y divide-[var(--border)]">
+            {/* Primary row: Search + Status + View toggle + Primary actions */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <QuickSearchInput
+                  value={query}
+                  onChange={setQuery}
+                  ariaLabel="搜索节点"
+                  placeholder="搜索节点名 / IP / 地区 / 网卡 / 协议 / 备注..."
+                  className="w-full sm:w-72 md:w-80"
+                />
+
+                <select
+                  aria-label="按在线状态筛选节点"
+                  className="rd-input h-8 w-auto min-w-[116px] text-[12.5px]"
+                  value={statusFilter}
+                  onChange={(e) =>
+                    setStatusFilter(e.target.value as 'all' | 'online' | 'offline')
+                  }
+                >
+                  <option value="all">全部状态 ({nodes.length})</option>
+                  <option value="online">在线 ({onlineNodes.length})</option>
+                  <option value="offline">离线 ({offlineNodesCount})</option>
+                </select>
+
+                <div
+                  style={{
+                    borderColor: 'var(--border)',
+                    backgroundColor: 'var(--bg-surface-solid)',
+                  }}
+                  className="inline-flex h-8 items-center rounded-[3px] border p-0.5 text-[12px]"
+                  role="group"
+                  aria-label="节点视图模式切换"
+                >
+                  <button
+                    type="button"
+                    onClick={() => switchViewMode('table')}
+                    style={{
+                      backgroundColor: viewMode === 'table' ? 'var(--bg-muted)' : 'transparent',
+                      color:
+                        viewMode === 'table'
+                          ? 'var(--text-primary)'
+                          : 'var(--text-secondary)',
+                    }}
+                    className="inline-flex h-full items-center gap-1.5 rounded-[2px] px-2.5 font-medium transition-colors cursor-pointer"
+                  >
+                    <List className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    运维列表
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchViewMode('cards')}
+                    style={{
+                      backgroundColor: viewMode === 'cards' ? 'var(--bg-muted)' : 'transparent',
+                      color:
+                        viewMode === 'cards'
+                          ? 'var(--text-primary)'
+                          : 'var(--text-secondary)',
+                    }}
+                    className="inline-flex h-full items-center gap-1.5 rounded-[2px] px-2.5 font-medium transition-colors cursor-pointer"
+                  >
+                    <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    探针卡片
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  className="rd-btn-secondary h-8"
+                  disabled={upgradableOnlineNodes.length === 0}
+                  onClick={openBatchUpgrade}
+                  title={
+                    upgradableOnlineNodes.length === 0
+                      ? '当前没有可远程升级的在线节点'
+                      : '按机器类型与 IPv4 / IPv6 / 双栈批量远程升级'
+                  }
+                >
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  一键远程升级
+                </button>
+                <button type="button" className="rd-btn-primary h-8" onClick={onCreate}>
+                  <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+                  添加节点
+                </button>
+                <BackToTopButton visible={isStuck} onClick={scrollToTop} />
+              </div>
+            </div>
+
+            {/* Secondary row: Role tabs + match summary */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+              <div
                 style={{
-                  backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
-                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  borderColor: 'var(--border)',
+                  backgroundColor: 'var(--bg-surface-solid)',
                 }}
-                className="rounded-[2px] px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
+                className="inline-flex flex-wrap rounded-[3px] border p-0.5"
               >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
+                {(
+                  [
+                    { key: 'all', label: `全部 (${nodes.length})` },
+                    {
+                      key: 'entry',
+                      label: `前置入口 (${nodes.filter((n) => n.role === 'entry').length})`,
+                    },
+                    {
+                      key: 'exit',
+                      label: `IX 出口 (${nodes.filter((n) => n.role === 'exit').length})`,
+                    },
+                    {
+                      key: 'relay',
+                      label: `通用 (${nodes.filter((n) => n.role === 'relay').length})`,
+                    },
+                    {
+                      key: 'egress',
+                      label: `出口 (${nodes.filter((n) => n.role === 'egress').length})`,
+                    },
+                    {
+                      key: 'landing',
+                      label: `落地 (${nodes.filter((n) => n.role === 'landing').length})`,
+                    },
+                    {
+                      key: 'overseas_direct',
+                      label: `海外直连机 (${nodes.filter((n) => n.role === 'overseas_direct').length})`,
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const active = roleFilter === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => setRoleFilter(tab.key)}
+                      style={{
+                        backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
+                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      }}
+                      className="rounded-[2px] px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
 
-        <div
-          style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
-          className="inline-flex rounded-[4px] border p-0.5 text-[12px]"
-          role="group"
-          aria-label="节点视图模式切换"
-        >
-          <button
-            type="button"
-            onClick={() => switchViewMode('table')}
-            style={{
-              backgroundColor: viewMode === 'table' ? 'var(--bg-muted)' : 'transparent',
-              color: viewMode === 'table' ? 'var(--text-primary)' : 'var(--text-secondary)',
-            }}
-            className="inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
-          >
-            <List className="h-3.5 w-3.5" strokeWidth={1.75} />
-            运维列表
-          </button>
-          <button
-            type="button"
-            onClick={() => switchViewMode('cards')}
-            style={{
-              backgroundColor: viewMode === 'cards' ? 'var(--bg-muted)' : 'transparent',
-              color: viewMode === 'cards' ? 'var(--text-primary)' : 'var(--text-secondary)',
-            }}
-            className="inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
-          >
-            <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.75} />
-            探针卡片
-          </button>
-        </div>
-      </div>
+              <div className="flex items-center gap-2.5 text-[12px] text-[var(--text-muted)]">
+                <span className="font-mono tabular">
+                  {hasActiveFilter
+                    ? `匹配 ${filtered.length} / ${nodes.length} 台`
+                    : `在线 ${onlineNodes.length} / 共 ${nodes.length} 台`}
+                </span>
+                {hasActiveFilter && (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[12px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                    重置筛选
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </StickyActionBar>
 
       {loading && nodes.length === 0 ? (
         <TableSkeleton rows={4} cols={7} />
       ) : filtered.length === 0 ? (
         <EmptyState
           icon={<Server className="h-5 w-5" strokeWidth={1.75} />}
-          title={nodes.length === 0 ? '还没有节点' : '该分类下没有节点'}
-          description="添加前置入口节点或 IX 出口节点后，复制部署环境变量即可秒级接入。"
+          title={nodes.length === 0 ? '还没有节点' : '没有匹配的节点'}
+          description={
+            nodes.length === 0
+              ? '添加前置入口节点或 IX 出口节点后，复制部署环境变量即可秒级接入。'
+              : '试试调整搜索关键词或重置当前筛选条件。'
+          }
           action={
-            <button type="button" className="rd-btn-primary" onClick={onCreate}>
-              <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-              添加节点
-            </button>
+            nodes.length === 0 ? (
+              <button type="button" className="rd-btn-primary" onClick={onCreate}>
+                <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+                添加节点
+              </button>
+            ) : (
+              <button type="button" className="rd-btn-secondary" onClick={resetFilters}>
+                <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                重置筛选
+              </button>
+            )
           }
         />
       ) : viewMode === 'cards' ? (

@@ -3,6 +3,8 @@ import {
   ArrowLeftRight,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Download,
   FilePlus2,
@@ -14,9 +16,10 @@ import {
   Plus,
   RefreshCw,
   Replace,
+  RotateCcw,
   Route,
-  Search,
   Share2,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -66,6 +69,12 @@ import {
   LANDING_PROTOCOL_META,
   buildLandingClientConfigs,
 } from '../utils/landingShare';
+import { ruleMatchesQuery } from '../utils/search';
+import {
+  BackToTopButton,
+  QuickSearchInput,
+  StickyActionBar,
+} from '../components/StickyActionBar';
 import {
   BatchDiagnoseModal,
   BatchImportDrawer,
@@ -573,6 +582,9 @@ export function RulesPage({
   const [countryFilter, setCountryFilter] = useState<string>('all');
   const [nodeFilter, setNodeFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<RuleStatusFilter>('all');
+  const [filtersExpanded, setFiltersExpanded] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 768,
+  );
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [batchBusy, setBatchBusy] = useState(false);
@@ -695,7 +707,6 @@ export function RulesPage({
   );
 
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
     const filterNid = nodeFilter === 'all' ? null : Number(nodeFilter);
 
     const matched = rules.filter((r) => {
@@ -718,25 +729,7 @@ export function RulesPage({
         return false;
       }
 
-      if (!q) return true;
-      const stageSearchText = getRuleStages(r)
-        .flatMap((st) =>
-          st.nodes.map((ep) => {
-            const n = nodeMap.get(ep.node_id);
-            const host = resolveStageHopHost(st.kind, n);
-            return `${n?.name ?? ''} ${host} ${ep.port || ''} ${ep.outbound_ip ?? ''}`;
-          }),
-        )
-        .join(' ')
-        .toLowerCase();
-      const targetsStr = r.targets.map((t) => `${t.host}:${t.port}`).join(' ');
-      return (
-        r.name.toLowerCase().includes(q) ||
-        r.remark.toLowerCase().includes(q) ||
-        ruleGroupLabel(g).toLowerCase().includes(q) ||
-        stageSearchText.includes(q) ||
-        targetsStr.toLowerCase().includes(q)
-      );
+      return ruleMatchesQuery(r, nodeMap, query, ruleCountryMap.get(r.id));
     });
 
     return matched.sort((a, b) => {
@@ -758,6 +751,23 @@ export function RulesPage({
     latencyMap,
     currentRevision,
   ]);
+
+  const secondaryFilterCount =
+    (nodeFilter !== 'all' ? 1 : 0) +
+    (statusFilter !== 'all' ? 1 : 0) +
+    (groupFilter !== 'all' ? 1 : 0) +
+    (countryFilter !== 'all' ? 1 : 0);
+  const hasActiveFilter =
+    query.trim().length > 0 || modeFilter !== 'all' || secondaryFilterCount > 0;
+
+  const resetFilters = () => {
+    setQuery('');
+    setModeFilter('all');
+    setGroupFilter('all');
+    setCountryFilter('all');
+    setNodeFilter('all');
+    setStatusFilter('all');
+  };
 
   const groupedSections = useMemo(() => {
     const map = new Map<RuleGroup, ForwardRule[]>();
@@ -956,338 +966,465 @@ export function RulesPage({
   const showGroupHeaders = groupFilter === 'all' && groupedSections.length > 0;
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-            专线规则
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            一屏编排多跳管道、按节点精准筛选、勾选批量切线/换目标 IP，以及文本与 JSON 批量导入导出
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="rd-btn-secondary"
-            disabled={rules.length === 0}
-            onClick={() =>
-              handleExportJson(
-                selectedRules.length > 0 ? selectedRules : filtered.length > 0 ? filtered : rules,
-              )
-            }
-            title="导出已选规则或当前筛选列表为 JSON"
-          >
-            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
-            {selectedRules.length > 0
-              ? `导出所选 (${selectedRules.length})`
-              : '导出 JSON'}
-          </button>
-          <button
-            type="button"
-            className="rd-btn-secondary"
-            disabled={nodes.length === 0}
-            onClick={() => setImportOpen(true)}
-          >
-            <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-            批量添加 / 导入
-          </button>
-          <button
-            type="button"
-            className="rd-btn-primary"
-            onClick={() => onCreate(countryFilter !== 'all' ? countryFilter : undefined)}
-            disabled={nodes.length === 0}
-          >
-            <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-            {countryFilter !== 'all'
-              ? `新建${countryPresets.find((c) => c.code === countryFilter)?.name ?? countryFilter}专线`
-              : '新建规则'}
-          </button>
-        </div>
+    <div className="space-y-4">
+      <div>
+        <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
+          专线规则
+        </h1>
+        <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
+          一屏编排多跳管道、按节点精准筛选、勾选批量切线/换目标 IP，以及文本与 JSON 批量导入导出
+        </p>
       </div>
 
-      {/* Mode tabs + Node filter + Status filter + Search */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <div
-            style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-surface)' }}
-            className="inline-flex rounded-[4px] border p-0.5"
-          >
-            {(
-              [
-                { key: 'all', label: `全部 (${rules.length})` },
-                {
-                  key: 'ix_chain',
-                  label: `IX 专线 (${rules.filter((r) => r.mode === 'ix_chain').length})`,
-                },
-                {
-                  key: 'direct',
-                  label: `单跳直连 (${rules.filter((r) => r.mode === 'direct').length})`,
-                },
-              ] as const
-            ).map((tab) => {
-              const active = modeFilter === tab.key;
-              return (
-                <button
-                  key={tab.key}
-                  type="button"
-                  onClick={() => setModeFilter(tab.key)}
+      {/* Floating Sticky Control Dock: Search + Mode + Collapsible Filters + Primary & Batch Actions */}
+      <StickyActionBar>
+        {({ isStuck, scrollToTop }) => (
+          <div className="divide-y divide-[var(--border)]">
+            {/* Row 1: Search + Mode + Filter Toggle + Primary Actions */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <QuickSearchInput
+                  value={query}
+                  onChange={setQuery}
+                  ariaLabel="搜索专线规则"
+                  placeholder="搜索规则 / 节点 / IP域名 / 端口 / 国家 / 协议..."
+                  className="w-full sm:w-72 md:w-80"
+                />
+
+                <div
                   style={{
-                    backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
-                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    borderColor: 'var(--border)',
+                    backgroundColor: 'var(--bg-surface-solid)',
                   }}
-                  className="rounded-[2px] px-3 py-1 text-[12.5px] font-medium transition-colors cursor-pointer"
+                  className="inline-flex h-8 items-center rounded-[3px] border p-0.5"
                 >
-                  {tab.label}
+                  {(
+                    [
+                      { key: 'all', label: `全部 (${rules.length})` },
+                      {
+                        key: 'ix_chain',
+                        label: `IX 专线 (${rules.filter((r) => r.mode === 'ix_chain').length})`,
+                      },
+                      {
+                        key: 'direct',
+                        label: `单跳直连 (${rules.filter((r) => r.mode === 'direct').length})`,
+                      },
+                    ] as const
+                  ).map((tab) => {
+                    const active = modeFilter === tab.key;
+                    return (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setModeFilter(tab.key)}
+                        style={{
+                          backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
+                          color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                        }}
+                        className="h-full rounded-[2px] px-2.5 text-[12px] font-medium transition-colors cursor-pointer"
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setFiltersExpanded((prev) => !prev)}
+                  aria-expanded={filtersExpanded}
+                  style={
+                    secondaryFilterCount > 0 && !filtersExpanded
+                      ? {
+                          borderColor: 'var(--accent)',
+                          backgroundColor: 'var(--accent-soft)',
+                          color: 'var(--accent-soft-fg)',
+                        }
+                      : undefined
+                  }
+                  className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+                  title={
+                    filtersExpanded
+                      ? '收起节点/状态/分组/国家筛选以腾出更多视野'
+                      : '展开全部筛选条件'
+                  }
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{filtersExpanded ? '收起筛选' : '展开筛选'}</span>
+                  {secondaryFilterCount > 0 && (
+                    <span
+                      style={{
+                        backgroundColor: 'var(--accent)',
+                        color: 'var(--accent-fg)',
+                      }}
+                      className="inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[10.5px] leading-none"
+                    >
+                      {secondaryFilterCount}
+                    </span>
+                  )}
+                  {filtersExpanded ? (
+                    <ChevronUp className="h-3.5 w-3.5 opacity-75" strokeWidth={1.75} />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5 opacity-75" strokeWidth={1.75} />
+                  )}
                 </button>
-              );
-            })}
+
+                {!filtersExpanded && hasActiveFilter && (
+                  <div className="inline-flex items-center gap-2 text-[12px] text-[var(--text-muted)]">
+                    <span className="font-mono tabular">
+                      匹配 {filtered.length}/{rules.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={resetFilters}
+                      className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[12px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                    >
+                      <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                      重置
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  className="rd-btn-secondary h-8"
+                  disabled={rules.length === 0}
+                  onClick={() =>
+                    handleExportJson(
+                      selectedRules.length > 0
+                        ? selectedRules
+                        : filtered.length > 0
+                          ? filtered
+                          : rules,
+                    )
+                  }
+                  title="导出已选规则或当前筛选列表为 JSON"
+                >
+                  <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  {selectedRules.length > 0
+                    ? `导出所选 (${selectedRules.length})`
+                    : '导出 JSON'}
+                </button>
+                <button
+                  type="button"
+                  className="rd-btn-secondary h-8"
+                  disabled={nodes.length === 0}
+                  onClick={() => setImportOpen(true)}
+                >
+                  <FilePlus2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  批量添加 / 导入
+                </button>
+                <button
+                  type="button"
+                  className="rd-btn-primary h-8"
+                  onClick={() =>
+                    onCreate(countryFilter !== 'all' ? countryFilter : undefined)
+                  }
+                  disabled={nodes.length === 0}
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+                  {countryFilter !== 'all'
+                    ? `新建${countryPresets.find((c) => c.code === countryFilter)?.name ?? countryFilter}专线`
+                    : '新建规则'}
+                </button>
+                <BackToTopButton visible={isStuck} onClick={scrollToTop} />
+              </div>
+            </div>
+
+            {/* Row 2: Collapsible Secondary Filters (Node + Status + Group + Country) */}
+            {filtersExpanded && (
+              <div className="space-y-2 px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="按涉及节点筛选"
+                    className="rd-input h-8 w-auto min-w-[160px] text-[12px]"
+                    value={nodeFilter}
+                    onChange={(e) => setNodeFilter(e.target.value)}
+                  >
+                    <option value="all">全部涉及节点</option>
+                    {nodes.map((n) => (
+                      <option key={n.id} value={String(n.id)}>
+                        [{roleLabel(n.role)}] {n.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="按运行状态筛选"
+                    className="rd-input h-8 w-auto min-w-[128px] text-[12px]"
+                    value={statusFilter}
+                    onChange={(e) => setStatusFilter(e.target.value as RuleStatusFilter)}
+                  >
+                    <option value="all">全部状态</option>
+                    <option value="enabled">
+                      启用中 ({rules.filter((r) => r.enabled).length})
+                    </option>
+                    <option value="disabled">
+                      已暂停 ({rules.filter((r) => !r.enabled).length})
+                    </option>
+                    <option value="issue">异常 / 告警 ({issueCount})</option>
+                  </select>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setGroupFilter('all')}
+                      style={{
+                        backgroundColor:
+                          groupFilter === 'all'
+                            ? 'var(--accent-soft)'
+                            : 'var(--bg-surface-solid)',
+                        borderColor:
+                          groupFilter === 'all' ? 'var(--accent)' : 'var(--border)',
+                        color:
+                          groupFilter === 'all'
+                            ? 'var(--accent-soft-fg)'
+                            : 'var(--text-secondary)',
+                      }}
+                      className="rounded-[3px] border px-2 py-1 text-[11.5px] font-medium transition-colors cursor-pointer"
+                    >
+                      全部分组 ({rules.length})
+                    </button>
+                    {RULE_GROUP_OPTIONS.map((opt) => {
+                      const cnt = rules.filter(
+                        (r) => (r.rule_group || 'other') === opt.value,
+                      ).length;
+                      const active = groupFilter === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setGroupFilter(opt.value)}
+                          style={{
+                            backgroundColor: active
+                              ? 'var(--accent-soft)'
+                              : 'var(--bg-surface-solid)',
+                            borderColor: active ? 'var(--accent)' : 'var(--border)',
+                            color: active
+                              ? 'var(--accent-soft-fg)'
+                              : 'var(--text-secondary)',
+                          }}
+                          className="rounded-[3px] border px-2 py-1 text-[11.5px] font-medium transition-colors cursor-pointer"
+                        >
+                          {opt.label} ({cnt})
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] mr-0.5">
+                      <Globe className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      国家专线：
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setCountryFilter('all')}
+                      style={{
+                        backgroundColor:
+                          countryFilter === 'all'
+                            ? 'var(--accent-soft)'
+                            : 'var(--bg-surface-solid)',
+                        borderColor:
+                          countryFilter === 'all' ? 'var(--accent)' : 'var(--border)',
+                        color:
+                          countryFilter === 'all'
+                            ? 'var(--accent-soft-fg)'
+                            : 'var(--text-secondary)',
+                      }}
+                      className="rounded-[3px] border px-2 py-0.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+                    >
+                      全部国家
+                    </button>
+                    {countryPresets.map((preset) => {
+                      const cnt = rules.filter(
+                        (r) => ruleCountryMap.get(r.id) === preset.code,
+                      ).length;
+                      const active = countryFilter === preset.code;
+                      return (
+                        <button
+                          key={preset.code}
+                          type="button"
+                          onClick={() => setCountryFilter(preset.code)}
+                          style={{
+                            backgroundColor: active
+                              ? 'var(--accent-soft)'
+                              : 'var(--bg-surface-solid)',
+                            borderColor: active ? 'var(--accent)' : 'var(--border)',
+                            color: active
+                              ? 'var(--accent-soft-fg)'
+                              : 'var(--text-secondary)',
+                          }}
+                          className="inline-flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-[11.5px] font-medium transition-colors cursor-pointer"
+                        >
+                          <CountryFlag code={preset.code} flag={preset.flag} />
+                          <span>{preset.name}专线</span>
+                          <span className="font-mono text-[10.5px] opacity-80">({cnt})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-2.5 text-[12px] text-[var(--text-muted)]">
+                    <span className="font-mono tabular">
+                      {hasActiveFilter
+                        ? `匹配 ${filtered.length} / ${rules.length} 条`
+                        : `共 ${rules.length} 条规则`}
+                    </span>
+                    {hasActiveFilter && (
+                      <button
+                        type="button"
+                        onClick={resetFilters}
+                        className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[12px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                      >
+                        <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                        重置筛选
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Row 3: Integrated Batch Operations Bar when rules are selected */}
+            {validSelectedIds.size > 0 && (
+              <div
+                style={{
+                  backgroundColor:
+                    'color-mix(in srgb, var(--accent-soft) 50%, var(--bg-surface-solid))',
+                }}
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-b-[4px] px-3.5 py-2"
+              >
+                <div className="flex items-center gap-2.5 text-[13px]">
+                  <Badge tone="accent" className="font-mono">
+                    已选 {validSelectedIds.size} 条
+                  </Badge>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    className="text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline cursor-pointer"
+                  >
+                    取消选择
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={() => runQuickBatchOp({ op: 'enable' }, '批量启用')}
+                    className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+                  >
+                    <Play className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
+                    启用
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={() => runQuickBatchOp({ op: 'disable' }, '批量暂停')}
+                    className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+                  >
+                    <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    暂停
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={() => setSwitchNodesOpen(true)}
+                    className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+                  >
+                    <ArrowLeftRight
+                      className="h-3.5 w-3.5 text-[var(--accent)]"
+                      strokeWidth={1.75}
+                    />
+                    批量切线
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={() => setReplaceTargetsOpen(true)}
+                    className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+                  >
+                    <Replace
+                      className="h-3.5 w-3.5 text-[var(--accent)]"
+                      strokeWidth={1.75}
+                    />
+                    替换目标 IP
+                  </button>
+
+                  <select
+                    aria-label="批量修改分组"
+                    disabled={batchBusy}
+                    value=""
+                    onChange={(e) => {
+                      const g = e.target.value as RuleGroup;
+                      if (!g) return;
+                      runQuickBatchOp(
+                        { op: 'set_group', rule_group: g },
+                        `批量移动至「${ruleGroupLabel(g)}」`,
+                      );
+                    }}
+                    className="rd-input h-8 w-auto text-[12px]"
+                  >
+                    <option value="">改分组…</option>
+                    {RULE_GROUP_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    aria-label="批量修改调度策略"
+                    disabled={batchBusy}
+                    value=""
+                    onChange={(e) => {
+                      const lb = e.target.value as LoadBalanceStrategy;
+                      if (!lb) return;
+                      runQuickBatchOp(
+                        { op: 'set_load_balance', load_balance_strategy: lb },
+                        `批量设为「${lbLabel(lb)}」`,
+                      );
+                    }}
+                    className="rd-input h-8 w-auto text-[12px]"
+                  >
+                    <option value="">改策略…</option>
+                    <option value="failover">故障转移</option>
+                    <option value="round_robin">轮询均衡</option>
+                    <option value="smart">智能选路 (Smart)</option>
+                    <option value="first">仅主目标</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={handleRunBatchDiagnose}
+                    className="rd-btn-secondary h-8 px-2.5 text-[12px]"
+                    title="并发探测所选规则（单次最多前 30 条）"
+                  >
+                    <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    批量诊断
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={batchBusy}
+                    onClick={() => setConfirmBatchDelete(true)}
+                    className="rd-btn-danger h-8 px-2.5 text-[12px]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    删除
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
-
-          <select
-            aria-label="按涉及节点筛选"
-            className="rd-input h-8 w-auto min-w-[160px] text-[12.5px]"
-            value={nodeFilter}
-            onChange={(e) => setNodeFilter(e.target.value)}
-          >
-            <option value="all">全部涉及节点</option>
-            {nodes.map((n) => (
-              <option key={n.id} value={String(n.id)}>
-                [{roleLabel(n.role)}] {n.name}
-              </option>
-            ))}
-          </select>
-
-          <select
-            aria-label="按运行状态筛选"
-            className="rd-input h-8 w-auto min-w-[132px] text-[12.5px]"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as RuleStatusFilter)}
-          >
-            <option value="all">全部状态</option>
-            <option value="enabled">启用中 ({rules.filter((r) => r.enabled).length})</option>
-            <option value="disabled">已暂停 ({rules.filter((r) => !r.enabled).length})</option>
-            <option value="issue">异常 / 告警 ({issueCount})</option>
-          </select>
-        </div>
-
-        <div className="relative w-full sm:w-64">
-          <Search
-            className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
-            strokeWidth={1.75}
-          />
-          <input
-            className="rd-input pl-8 h-8 text-[12.5px]"
-            placeholder="搜索规则 / 节点 / IP域名 / 端口..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </div>
-      </div>
-
-      {/* Group filter pills */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <button
-          type="button"
-          onClick={() => setGroupFilter('all')}
-          style={{
-            backgroundColor: groupFilter === 'all' ? 'var(--accent-soft)' : 'var(--bg-surface)',
-            borderColor: groupFilter === 'all' ? 'var(--accent)' : 'var(--border)',
-            color: groupFilter === 'all' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
-          }}
-          className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
-        >
-          全部分组 ({rules.length})
-        </button>
-        {RULE_GROUP_OPTIONS.map((opt) => {
-          const cnt = rules.filter((r) => (r.rule_group || 'other') === opt.value).length;
-          const active = groupFilter === opt.value;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => setGroupFilter(opt.value)}
-              style={{
-                backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                borderColor: active ? 'var(--accent)' : 'var(--border)',
-                color: active ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
-              }}
-              className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
-            >
-              {opt.label} ({cnt})
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Country dedicated line filter */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-muted)] mr-1">
-          <Globe className="h-3.5 w-3.5" strokeWidth={1.75} />
-          国家专线：
-        </span>
-        <button
-          type="button"
-          onClick={() => setCountryFilter('all')}
-          style={{
-            backgroundColor: countryFilter === 'all' ? 'var(--accent-soft)' : 'var(--bg-surface)',
-            borderColor: countryFilter === 'all' ? 'var(--accent)' : 'var(--border)',
-            color: countryFilter === 'all' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
-          }}
-          className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
-        >
-          全部国家
-        </button>
-        {countryPresets.map((preset) => {
-          const cnt = rules.filter((r) => ruleCountryMap.get(r.id) === preset.code).length;
-          const active = countryFilter === preset.code;
-          return (
-            <button
-              key={preset.code}
-              type="button"
-              onClick={() => setCountryFilter(preset.code)}
-              style={{
-                backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
-                borderColor: active ? 'var(--accent)' : 'var(--border)',
-                color: active ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
-              }}
-              className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
-            >
-              <CountryFlag code={preset.code} flag={preset.flag} />
-              <span>{preset.name}专线</span>
-              <span className="font-mono text-[11px] opacity-80">({cnt})</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Sticky Batch Operations Toolbar when rules are selected */}
-      {validSelectedIds.size > 0 && (
-        <div
-          style={{
-            borderColor: 'var(--accent)',
-            backgroundColor: 'var(--bg-surface-solid)',
-            boxShadow: 'var(--shadow-dialog)',
-          }}
-          className="sticky top-14 z-20 flex flex-wrap items-center justify-between gap-2.5 rounded-[4px] border px-4 py-2.5"
-        >
-          <div className="flex items-center gap-2.5 text-[13px]">
-            <Badge tone="accent" className="font-mono">
-              已选 {validSelectedIds.size} 条
-            </Badge>
-            <button
-              type="button"
-              onClick={() => setSelectedIds(new Set())}
-              className="text-[12px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline cursor-pointer"
-            >
-              取消选择
-            </button>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => runQuickBatchOp({ op: 'enable' }, '批量启用')}
-              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
-            >
-              <Play className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
-              启用
-            </button>
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => runQuickBatchOp({ op: 'disable' }, '批量暂停')}
-              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
-            >
-              <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
-              暂停
-            </button>
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => setSwitchNodesOpen(true)}
-              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
-            >
-              <ArrowLeftRight className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
-              批量切线
-            </button>
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => setReplaceTargetsOpen(true)}
-              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
-            >
-              <Replace className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
-              替换目标 IP
-            </button>
-
-            <select
-              aria-label="批量修改分组"
-              disabled={batchBusy}
-              value=""
-              onChange={(e) => {
-                const g = e.target.value as RuleGroup;
-                if (!g) return;
-                runQuickBatchOp(
-                  { op: 'set_group', rule_group: g },
-                  `批量移动至「${ruleGroupLabel(g)}」`,
-                );
-              }}
-              className="rd-input h-8 w-auto text-[12px]"
-            >
-              <option value="">改分组…</option>
-              {RULE_GROUP_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-
-            <select
-              aria-label="批量修改调度策略"
-              disabled={batchBusy}
-              value=""
-              onChange={(e) => {
-                const lb = e.target.value as LoadBalanceStrategy;
-                if (!lb) return;
-                runQuickBatchOp(
-                  { op: 'set_load_balance', load_balance_strategy: lb },
-                  `批量设为「${lbLabel(lb)}」`,
-                );
-              }}
-              className="rd-input h-8 w-auto text-[12px]"
-            >
-              <option value="">改策略…</option>
-              <option value="failover">故障转移</option>
-              <option value="round_robin">轮询均衡</option>
-              <option value="smart">智能选路 (Smart)</option>
-              <option value="first">仅主目标</option>
-            </select>
-
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={handleRunBatchDiagnose}
-              className="rd-btn-secondary h-8 px-2.5 text-[12px]"
-              title="并发探测所选规则（单次最多前 30 条）"
-            >
-              <HelpCircle className="h-3.5 w-3.5" strokeWidth={1.75} />
-              批量诊断
-            </button>
-
-            <button
-              type="button"
-              disabled={batchBusy}
-              onClick={() => setConfirmBatchDelete(true)}
-              className="rd-btn-danger h-8 px-2.5 text-[12px]"
-            >
-              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              删除
-            </button>
-          </div>
-        </div>
-      )}
+        )}
+      </StickyActionBar>
 
       {loading && rules.length === 0 ? (
         <TableSkeleton rows={5} cols={9} />
@@ -1307,10 +1444,17 @@ export function RulesPage({
               <button
                 type="button"
                 className="rd-btn-primary"
-                onClick={() => onCreate(countryFilter !== 'all' ? countryFilter : undefined)}
+                onClick={() =>
+                  onCreate(countryFilter !== 'all' ? countryFilter : undefined)
+                }
               >
                 <Plus className="h-3.5 w-3.5" strokeWidth={2} />
                 新建规则
+              </button>
+            ) : rules.length > 0 ? (
+              <button type="button" className="rd-btn-secondary" onClick={resetFilters}>
+                <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                重置筛选
               </button>
             ) : undefined
           }
