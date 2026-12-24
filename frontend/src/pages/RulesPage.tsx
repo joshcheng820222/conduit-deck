@@ -88,6 +88,8 @@ import {
   CopyButton,
   EmptyState,
   HealthIndicator,
+  PageHeader,
+  StatusLed,
   TableSkeleton,
 } from '../components/ui';
 
@@ -968,15 +970,17 @@ export function RulesPage({
   const showGroupHeaders = groupFilter === 'all' && groupedSections.length > 0;
 
   return (
-    <div className="space-y-4">
-      <div>
-        <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-          专线规则
-        </h1>
-        <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-          一屏编排多跳管道、按节点精准筛选、勾选批量切线/换目标 IP，以及文本与 JSON 批量导入导出
-        </p>
-      </div>
+    <div className="space-y-5 rd-fade-up">
+      <PageHeader
+        kicker={
+          <>
+            <StatusLed tone={issueCount > 0 ? 'warn' : 'ok'} />
+            <span>FORWARDING PIPELINES</span>
+          </>
+        }
+        title="专线规则"
+        subtitle="一屏编排多跳管道、按节点精准筛选、勾选批量切线/换目标 IP，以及文本与 JSON 批量导入导出"
+      />
 
       {/* Floating Sticky Control Dock: Search + Mode + Collapsible Filters + Primary & Batch Actions */}
       <StickyActionBar>
@@ -993,13 +997,7 @@ export function RulesPage({
                   className="w-full sm:w-72 md:w-80"
                 />
 
-                <div
-                  style={{
-                    borderColor: 'var(--border)',
-                    backgroundColor: 'var(--bg-surface-solid)',
-                  }}
-                  className="inline-flex h-8 items-center rounded-[var(--r-sm)] border p-0.5"
-                >
+                <div className="rd-seg">
                   {(
                     [
                       { key: 'all', label: `全部 (${rules.length})` },
@@ -1019,11 +1017,8 @@ export function RulesPage({
                         key={tab.key}
                         type="button"
                         onClick={() => setModeFilter(tab.key)}
-                        style={{
-                          backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
-                          color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                        }}
-                        className="h-full rounded-[var(--r-xs)] px-2.5 text-[12px] font-medium transition-colors cursor-pointer"
+                        data-active={active}
+                        className="rd-seg-btn"
                       >
                         {tab.label}
                       </button>
@@ -1462,43 +1457,41 @@ export function RulesPage({
           }
         />
       ) : (
-        <div className="rd-surface overflow-x-auto">
-          <table className="w-full border-collapse text-left">
+        <div className="rd-surface overflow-hidden">
+          <div className="overflow-x-auto">
+          <table className="rd-table">
             <thead>
-              <tr
-                style={{ borderColor: 'var(--border)' }}
-                className="border-b text-[12px] font-medium text-[var(--text-secondary)]"
-              >
-                <th className="w-10 px-3 py-2.5 text-center">
+              <tr>
+                <th className="w-10 !px-3 text-center">
                   <input
                     type="checkbox"
                     aria-label="全选当前筛选规则"
                     checked={allFilteredSelected}
                     onChange={toggleSelectAllFiltered}
-                    className="h-3.5 w-3.5 accent-[var(--accent)] cursor-pointer"
+                    className="h-3.5 w-3.5 cursor-pointer"
                   />
                 </th>
-                <th className="px-4 py-2.5 whitespace-nowrap">规则与同步回执</th>
-                <th className="px-4 py-2.5 whitespace-nowrap">协议与策略</th>
-                <th className="px-4 py-2.5 whitespace-nowrap">链路编排（入口 → IX 出口 → 目标）</th>
+                <th>规则与同步回执</th>
+                <th>协议与策略</th>
+                <th>链路编排（入口 → IX 出口 → 目标）</th>
                 <th
-                  className="px-4 py-2.5 text-right whitespace-nowrap"
+                  className="text-right"
                   title="由规则入口节点每 10 秒 TCP 探测真实下一跳（IX 出口或直连目标）一次，取最近 60 次平均延迟"
                 >
                   端内延迟
                 </th>
                 <th
-                  className="px-4 py-2.5 text-center whitespace-nowrap"
+                  className="text-center"
                   title="综合出口/入口节点内核安全遥测（DDoS、SYN 半连接、丢包、SSH 扫段）与端内延迟波动"
                 >
                   出口健康度
                 </th>
-                <th className="px-4 py-2.5 text-right whitespace-nowrap">流量 (↑ / ↓)</th>
-                <th className="px-4 py-2.5 text-center whitespace-nowrap">启用</th>
-                <th className="px-4 py-2.5 text-right whitespace-nowrap">操作</th>
+                <th className="text-right">流量 (↑ / ↓)</th>
+                <th className="text-center">启用</th>
+                <th className="text-right">操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border)] text-[13px]">
+            <tbody className="text-[13px]">
               {groupedSections.map((section) => {
                 const groupAllChecked = section.items.every((r) =>
                   validSelectedIds.has(r.id),
@@ -1814,6 +1807,7 @@ export function RulesPage({
               })}
             </tbody>
           </table>
+          </div>
         </div>
       )}
 

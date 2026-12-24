@@ -44,7 +44,7 @@ import {
 } from '../utils/latency';
 import { TrafficQuotaRing } from '../components/TrafficQuotaRing';
 import { LiveMeshTopology } from '../components/LiveMeshTopology';
-import { Badge, EmptyState } from '../components/ui';
+import { Badge, EmptyState, PageHeader, PanelHeader, StatusLed } from '../components/ui';
 import { indexMeasuredPeerLinks, retransColor, retransSeverity } from '../utils/liveMesh';
 import {
   EGRESS_STAGE_KINDS,
@@ -531,66 +531,54 @@ function NodeQuotaDialsSection({
   if (nodes.length === 0) return null;
 
   return (
-    <section className="rd-surface px-4 py-3.5 sm:px-5 space-y-3.5">
-      <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <Gauge className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
-          <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-            节点流量额度
-          </h2>
-          <Badge tone="neutral" className="font-mono text-[11px]">
-            {sortedNodes.length} 台
-          </Badge>
-          {critCount > 0 && (
-            <Badge tone="err" className="font-mono text-[11px]">
-              {critCount} 台告警
+    <section className="rd-surface px-4 py-4 sm:px-5 space-y-3.5">
+      <PanelHeader
+        kicker="QUOTA METERS"
+        title={
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span>节点流量额度</span>
+            <Badge tone="neutral" className="font-mono text-[11px]">
+              {sortedNodes.length} 台
             </Badge>
-          )}
-          {warnCount > 0 && (
-            <Badge tone="warn" className="font-mono text-[11px]">
-              {warnCount} 台注意
-            </Badge>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2.5">
-          <span className="hidden md:inline text-[11.5px] text-[var(--text-muted)]">
-            点击圆盘卡片可调整节点额度或账单周期
+            {critCount > 0 && (
+              <Badge tone="err" className="font-mono text-[11px]">
+                {critCount} 台告警
+              </Badge>
+            )}
+            {warnCount > 0 && (
+              <Badge tone="warn" className="font-mono text-[11px]">
+                {warnCount} 台注意
+              </Badge>
+            )}
           </span>
-          <div
-            style={{
-              backgroundColor: 'var(--bg-muted)',
-              borderColor: 'var(--border)',
-            }}
-            className="inline-flex rounded-[var(--r-sm)] border p-0.5 text-[11.5px]"
-          >
-            <button
-              type="button"
-              onClick={() => setQuotaFilter('all')}
-              style={{
-                backgroundColor: quotaFilter === 'all' ? 'var(--bg-surface)' : 'transparent',
-                color: quotaFilter === 'all' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              }}
-              className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
-            >
-              全部节点 ({nodes.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setQuotaFilter('limited')}
-              style={{
-                backgroundColor:
-                  quotaFilter === 'limited' ? 'var(--bg-surface)' : 'transparent',
-                color:
-                  quotaFilter === 'limited' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              }}
-              className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
-            >
-              仅限额节点 ({limitedCount})
-            </button>
+        }
+        icon={<Gauge className="h-3.5 w-3.5 text-[var(--accent-text)]" strokeWidth={1.75} />}
+        actions={
+          <div className="flex items-center gap-2.5">
+            <span className="hidden md:inline text-[11.5px] text-[var(--text-muted)]">
+              点击圆盘卡片可调整节点额度或账单周期
+            </span>
+            <div className="rd-seg">
+              <button
+                type="button"
+                onClick={() => setQuotaFilter('all')}
+                data-active={quotaFilter === 'all'}
+                className="rd-seg-btn"
+              >
+                全部节点 ({nodes.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuotaFilter('limited')}
+                data-active={quotaFilter === 'limited'}
+                className="rd-seg-btn"
+              >
+                仅限额节点 ({limitedCount})
+              </button>
+            </div>
           </div>
-        </div>
-      </div>
+        }
+      />
 
       {sortedNodes.length === 0 ? (
         <div
@@ -1606,34 +1594,36 @@ export function TrafficFlowPage({
 
   if (onlineNodes.length === 0) {
     return (
-      <div className="space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-              实时流量
-            </h1>
-            <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-              在线节点实时转发链路、吞吐速率流向与近 10 分钟流量波动
-            </p>
-          </div>
-          <button
-            type="button"
-            className="rd-btn-secondary"
-            onClick={onToggleFullscreen}
-          >
-            {fullscreen ? (
-              <>
-                <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                退出全屏
-              </>
-            ) : (
-              <>
-                <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                全屏视图
-              </>
-            )}
-          </button>
-        </div>
+      <div className="space-y-5 rd-fade-up">
+        <PageHeader
+          kicker={
+            <>
+              <StatusLed tone="idle" />
+              <span>REAL-TIME FLOW ENGINE</span>
+            </>
+          }
+          title="实时流量"
+          subtitle="在线节点实时转发链路、吞吐速率流向与近 10 分钟流量波动"
+          actions={
+            <button
+              type="button"
+              className="rd-btn-secondary"
+              onClick={onToggleFullscreen}
+            >
+              {fullscreen ? (
+                <>
+                  <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  退出全屏
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  全屏视图
+                </>
+              )}
+            </button>
+          }
+        />
 
         <EmptyState
           icon={<Radio className="h-5 w-5" strokeWidth={1.75} />}
@@ -1655,158 +1645,130 @@ export function TrafficFlowPage({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5 rd-fade-up">
       {/* Header & Live KPI strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-              实时流量
-            </h1>
-            <Badge tone="ok" className="font-mono text-[11px]">
-              <span
-                className="rd-pulse-dot h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: 'var(--ok)' }}
-              />
-              LIVE · 3s
-            </Badge>
-          </div>
-          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            展示全部在线机器与活跃专线的实时流速动效（共 {onlineNodes.length} 台在线节点，
-            {onlineRules.length} 条可用链路）
-          </p>
-        </div>
-
-        {/* Inline live KPI metrics + controls */}
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="rd-surface flex items-center divide-x divide-[var(--border)] px-1 py-1 text-[12px]">
-            <div className="px-2.5 py-0.5">
-              <span className="text-[var(--text-muted)] mr-1.5">总下行</span>
-              <span
-                className="font-mono font-semibold tabular"
-                style={{
-                  color:
-                    (live?.total_download_bps ?? 0) > 0
-                      ? 'var(--ok)'
-                      : 'var(--text-primary)',
-                }}
-              >
-                ↓ {formatRate(live?.total_download_bps ?? 0)}
-              </span>
-            </div>
-            <div className="px-2.5 py-0.5">
-              <span className="text-[var(--text-muted)] mr-1.5">总上行</span>
-              <span
-                className="font-mono font-semibold tabular"
-                style={{
-                  color:
-                    (live?.total_upload_bps ?? 0) > 0
-                      ? 'var(--accent-text)'
-                      : 'var(--text-primary)',
-                }}
-              >
-                ↑ {formatRate(live?.total_upload_bps ?? 0)}
-              </span>
-            </div>
-            <div className="hidden sm:block px-2.5 py-0.5">
-              <span className="text-[var(--text-muted)] mr-1.5">活跃链路</span>
-              <span className="font-mono font-medium tabular text-[var(--text-primary)]">
-                {activeRuleCount}/{onlineRules.length}
-              </span>
-            </div>
-            <div className="hidden md:block px-2.5 py-0.5">
-              <span className="text-[var(--text-muted)] mr-1.5">在线连接</span>
-              <span className="font-mono font-medium tabular text-[var(--text-primary)]">
-                {onlineActiveConnections}
-              </span>
-            </div>
-          </div>
-
-          <div
-            style={{
-              backgroundColor: 'var(--bg-muted)',
-              borderColor: 'var(--border)',
-            }}
-            className="inline-flex rounded-[var(--r-sm)] border p-0.5 text-[12px]"
-          >
-            {(
-              [
-                { key: 'mesh', label: '内核实测全景' },
-                { key: 'rules', label: '规则转发链路' },
-              ] as { key: FlowMode; label: string }[]
-            ).map((opt) => {
-              const active = flowMode === opt.key;
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => setFlowMode(opt.key)}
+      <PageHeader
+        kicker={
+          <>
+            <StatusLed tone="ok" pulse />
+            <span>REAL-TIME FLOW ENGINE · LIVE 3S</span>
+          </>
+        }
+        title="实时流量"
+        subtitle={`展示全部在线机器与活跃专线的实时流速动效（共 ${onlineNodes.length} 台在线节点，${onlineRules.length} 条可用链路）`}
+        actions={
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="rd-well flex items-center divide-x divide-[var(--border-hairline)] px-1 py-1 text-[12px]">
+              <div className="px-2.5 py-0.5">
+                <span className="text-[var(--text-muted)] mr-1.5">总下行</span>
+                <span
+                  className="font-mono font-semibold tabular"
                   style={{
-                    backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
-                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    color:
+                      (live?.total_download_bps ?? 0) > 0
+                        ? 'var(--ok)'
+                        : 'var(--text-primary)',
                   }}
-                  className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
                 >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {flowMode === 'rules' && (
-          <div
-            style={{
-              backgroundColor: 'var(--bg-muted)',
-              borderColor: 'var(--border)',
-            }}
-            className="inline-flex rounded-[var(--r-sm)] border p-0.5 text-[12px]"
-          >
-            {(
-              [
-                { key: 'all', label: '全部在线' },
-                { key: 'active', label: '仅活跃流量' },
-                { key: 'ix', label: '多跳链路' },
-              ] as { key: FlowFilter; label: string }[]
-            ).map((opt) => {
-              const active = filter === opt.key;
-              return (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => setFilter(opt.key)}
+                  ↓ {formatRate(live?.total_download_bps ?? 0)}
+                </span>
+              </div>
+              <div className="px-2.5 py-0.5">
+                <span className="text-[var(--text-muted)] mr-1.5">总上行</span>
+                <span
+                  className="font-mono font-semibold tabular"
                   style={{
-                    backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
-                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                    color:
+                      (live?.total_upload_bps ?? 0) > 0
+                        ? 'var(--accent-text)'
+                        : 'var(--text-primary)',
                   }}
-                  className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
                 >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
-          )}
+                  ↑ {formatRate(live?.total_upload_bps ?? 0)}
+                </span>
+              </div>
+              <div className="hidden sm:block px-2.5 py-0.5">
+                <span className="text-[var(--text-muted)] mr-1.5">活跃链路</span>
+                <span className="font-mono font-medium tabular text-[var(--text-primary)]">
+                  {activeRuleCount}/{onlineRules.length}
+                </span>
+              </div>
+              <div className="hidden md:block px-2.5 py-0.5">
+                <span className="text-[var(--text-muted)] mr-1.5">在线连接</span>
+                <span className="font-mono font-medium tabular text-[var(--text-primary)]">
+                  {onlineActiveConnections}
+                </span>
+              </div>
+            </div>
 
-          <button
-            type="button"
-            className="rd-btn-secondary"
-            onClick={onToggleFullscreen}
-            title={fullscreen ? '退出全屏 (Esc)' : '全屏监控视图'}
-          >
-            {fullscreen ? (
-              <>
-                <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                退出全屏
-              </>
-            ) : (
-              <>
-                <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                全屏视图
-              </>
+            <div className="rd-seg">
+              {(
+                [
+                  { key: 'mesh', label: '内核实测全景' },
+                  { key: 'rules', label: '规则转发链路' },
+                ] as { key: FlowMode; label: string }[]
+              ).map((opt) => {
+                const active = flowMode === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setFlowMode(opt.key)}
+                    data-active={active}
+                    className="rd-seg-btn"
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {flowMode === 'rules' && (
+              <div className="rd-seg">
+                {(
+                  [
+                    { key: 'all', label: '全部在线' },
+                    { key: 'active', label: '仅活跃流量' },
+                    { key: 'ix', label: '多跳链路' },
+                  ] as { key: FlowFilter; label: string }[]
+                ).map((opt) => {
+                  const active = filter === opt.key;
+                  return (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setFilter(opt.key)}
+                      data-active={active}
+                      className="rd-seg-btn"
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
             )}
-          </button>
-        </div>
-      </div>
+
+            <button
+              type="button"
+              className="rd-btn-secondary"
+              onClick={onToggleFullscreen}
+              title={fullscreen ? '退出全屏 (Esc)' : '全屏监控视图'}
+            >
+              {fullscreen ? (
+                <>
+                  <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  退出全屏
+                </>
+              ) : (
+                <>
+                  <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  全屏视图
+                </>
+              )}
+            </button>
+          </div>
+        }
+      />
 
       {/* Live 10-minute Throughput Chart */}
       <ThroughputHistoryChart history={live?.history ?? []} />

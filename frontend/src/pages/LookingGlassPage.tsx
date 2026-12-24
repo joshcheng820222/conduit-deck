@@ -22,7 +22,7 @@ import { protocolLabel, roleBadgeTone, roleLabel } from '../utils/format';
 import { normalizeCountryCode, resolveNodeCountry } from '../utils/country';
 import { CountryLabel } from '../components/CountryFlag';
 import { getPairedEntryIdsForExit, getPairedExitIdsForEntry } from '../utils/ixPairs';
-import { Badge, EmptyState } from '../components/ui';
+import { Badge, EmptyState, PageHeader, StatusLed } from '../components/ui';
 
 interface LookingGlassPageProps {
   nodes: NodeView[];
@@ -246,17 +246,17 @@ export function LookingGlassPage({
   }, [response]);
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-            Looking Glass 选路比测
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            建规则前跨多台在线节点与多网卡源 IPv4 并发实测 TCP 握手延迟及 UDP DF Path MTU，一键择优生成转发规则
-          </p>
-        </div>
-      </div>
+    <div className="space-y-5 rd-fade-up">
+      <PageHeader
+        kicker={
+          <>
+            <StatusLed tone="accent" />
+            <span>LOOKING GLASS · MULTI-NIC PROBE</span>
+          </>
+        }
+        title="Looking Glass 选路比测"
+        subtitle="建规则前跨多台在线节点与多网卡源 IPv4 并发实测 TCP 握手延迟及 UDP DF Path MTU，一键择优生成转发规则"
+      />
 
       {nodes.length === 0 ? (
         <EmptyState

@@ -11,7 +11,7 @@ import { TopologyCanvas } from '../components/topology/TopologyCanvas';
 import { TopologyInspectorDrawer } from '../components/topology/TopologyInspectorDrawer';
 import { buildTopologyModel } from '../components/topology/layout';
 import type { TopoSelection } from '../components/topology/types';
-import { EmptyState } from '../components/ui';
+import { EmptyState, PageHeader, StatusLed } from '../components/ui';
 import { getEgressStages, getEntryHops } from '../utils/ruleHops';
 
 type TopologyViewMode = 'canvas' | 'list';
@@ -124,15 +124,17 @@ export function TopologyPage({
 
   if (rules.length === 0) {
     return (
-      <div className="space-y-5">
-        <div>
-          <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-            链路拓扑
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            审计前置入口节点、IX 专线内网跳、逐规则出站源 IP 与落地目标映射
-          </p>
-        </div>
+      <div className="space-y-5 rd-fade-up">
+        <PageHeader
+          kicker={
+            <>
+              <StatusLed tone="idle" />
+              <span>LINK TOPOLOGY · AUDIT</span>
+            </>
+          }
+          title="链路拓扑"
+          subtitle="审计前置入口节点、IX 专线内网跳、逐规则出站源 IP 与落地目标映射"
+        />
         <EmptyState
           icon={<GitBranch className="h-5 w-5" strokeWidth={1.75} />}
           title="尚无专线链路可展示"
@@ -154,98 +156,76 @@ export function TopologyPage({
   const filterSignature = `${entryFilter ?? 'all'}|${egressOrTargetFilter ?? 'all'}`;
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-5 rd-fade-up">
       {/* Header & Status Strip + Dual View Switcher */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-            链路拓扑
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            多跳实时延迟拓扑画布、全链路追踪、历史 RTT 走势与规则路径审计
-          </p>
-        </div>
+      <PageHeader
+        kicker={
+          <>
+            <StatusLed tone={model.statusCounts.bad > 0 ? 'err' : model.statusCounts.warn > 0 ? 'warn' : 'ok'} />
+            <span>LINK TOPOLOGY · HOP AUDIT</span>
+          </>
+        }
+        title="链路拓扑"
+        subtitle="多跳实时延迟拓扑画布、全链路追踪、历史 RTT 走势与规则路径审计"
+        actions={
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* Hop Latency Status Strip */}
+            <div className="rd-well flex flex-wrap items-center gap-2.5 px-3 py-1.5 font-mono text-[11.5px] tabular">
+              <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+                <StatusLed tone="ok" className="!h-[6px] !w-[6px]" />
+                正常 {model.statusCounts.good}
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+                <StatusLed tone="warn" className="!h-[6px] !w-[6px]" />
+                告警 {model.statusCounts.warn}
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
+                <StatusLed tone="err" className="!h-[6px] !w-[6px]" />
+                异常 {model.statusCounts.bad}
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
+                <StatusLed tone="idle" className="!h-[6px] !w-[6px]" />
+                未知 {model.statusCounts.unknown}
+              </span>
+            </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Hop Latency Status Strip */}
-          <div
-            style={{
-              borderColor: 'var(--border)',
-              backgroundColor: 'var(--bg-surface)',
-            }}
-            className="flex flex-wrap items-center gap-2.5 rounded-[var(--r-sm)] border px-3 py-1.5 font-mono text-[11.5px] tabular"
-          >
-            <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--ok)' }} />
-              正常 {model.statusCounts.good}
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--warn)' }} />
-              告警 {model.statusCounts.warn}
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
-              <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--err)' }} />
-              异常 {model.statusCounts.bad}
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
-              <span
-                className="h-2 w-2 rounded-full"
-                style={{ backgroundColor: 'var(--text-muted)' }}
-              />
-              未知 {model.statusCounts.unknown}
-            </span>
-          </div>
+            {/* Dual-View Switcher */}
+            <div
+              className="rd-seg"
+              role="tablist"
+              aria-label="拓扑视图切换"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'canvas'}
+                data-active={viewMode === 'canvas'}
+                onClick={() => setViewMode('canvas')}
+                className="rd-seg-btn"
+              >
+                <Network className="h-3.5 w-3.5" strokeWidth={1.75} />
+                拓扑画布
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'list'}
+                data-active={viewMode === 'list'}
+                onClick={() => setViewMode('list')}
+                className="rd-seg-btn"
+              >
+                <List className="h-3.5 w-3.5" strokeWidth={1.75} />
+                审计列表
+              </button>
+            </div>
 
-          {/* Dual-View Switcher */}
-          <div
-            style={{
-              backgroundColor: 'var(--bg-muted)',
-              borderColor: 'var(--border)',
-            }}
-            className="inline-flex rounded-[var(--r-md)] border p-0.5 text-[12px]"
-            role="tablist"
-            aria-label="拓扑视图切换"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'canvas'}
-              onClick={() => setViewMode('canvas')}
-              style={{
-                backgroundColor:
-                  viewMode === 'canvas' ? 'var(--bg-surface-solid)' : 'transparent',
-                color:
-                  viewMode === 'canvas' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              }}
-              className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
-            >
-              <Network className="h-3.5 w-3.5" strokeWidth={1.75} />
-              拓扑画布
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'list'}
-              onClick={() => setViewMode('list')}
-              style={{
-                backgroundColor:
-                  viewMode === 'list' ? 'var(--bg-surface-solid)' : 'transparent',
-                color:
-                  viewMode === 'list' ? 'var(--text-primary)' : 'var(--text-secondary)',
-              }}
-              className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
-            >
-              <List className="h-3.5 w-3.5" strokeWidth={1.75} />
-              审计列表
+            <button type="button" className="rd-btn-primary" onClick={onCreateRule}>
+              <Plus className="h-3.5 w-3.5" strokeWidth={2} />
+              新建规则
             </button>
           </div>
-
-          <button type="button" className="rd-btn-primary" onClick={onCreateRule}>
-            <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-            新建规则
-          </button>
-        </div>
-      </div>
+        }
+      />
 
       {/* Filter Chips Strip (Entry & Egress/Target) */}
       {(entryChipOptions.length > 1 || egressTargetChipOptions.length > 1) && (

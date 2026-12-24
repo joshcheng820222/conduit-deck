@@ -91,6 +91,8 @@ import {
   ConfirmDialog,
   EmptyState,
   HealthIndicator,
+  PageHeader,
+  StatusLed,
   TableSkeleton,
 } from '../components/ui';
 
@@ -501,15 +503,17 @@ export function NodesPage({
   };
 
   return (
-    <div className="space-y-4">
-      <div>
-        <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-          节点管理与探针状态
-        </h1>
-        <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-          统一管理前置入口、IX 出口、通用节点、海外直连机与独立出口机，支持运维表格与实时探针状态卡片双视图切换
-        </p>
-      </div>
+    <div className="space-y-5 rd-fade-up">
+      <PageHeader
+        kicker={
+          <>
+            <StatusLed tone={offlineNodesCount > 0 ? 'warn' : 'ok'} pulse={offlineNodesCount === 0} />
+            <span>NODE FLEET · PROBES</span>
+          </>
+        }
+        title="节点管理与探针状态"
+        subtitle="统一管理前置入口、IX 出口、通用节点、海外直连机与独立出口机，支持运维表格与实时探针状态卡片双视图切换"
+      />
 
       <StickyActionBar>
         {({ isStuck, scrollToTop }) => (
@@ -558,25 +562,15 @@ export function NodesPage({
                 </div>
 
                 <div
-                  style={{
-                    borderColor: 'var(--border)',
-                    backgroundColor: 'var(--bg-surface-solid)',
-                  }}
-                  className="inline-flex h-8 items-center rounded-[var(--r-sm)] border p-0.5 text-[12px]"
+                  className="rd-seg"
                   role="group"
                   aria-label="节点视图模式切换"
                 >
                   <button
                     type="button"
                     onClick={() => switchViewMode('table')}
-                    style={{
-                      backgroundColor: viewMode === 'table' ? 'var(--bg-muted)' : 'transparent',
-                      color:
-                        viewMode === 'table'
-                          ? 'var(--text-primary)'
-                          : 'var(--text-secondary)',
-                    }}
-                    className="inline-flex h-full items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 font-medium transition-colors cursor-pointer"
+                    data-active={viewMode === 'table'}
+                    className="rd-seg-btn"
                   >
                     <List className="h-3.5 w-3.5" strokeWidth={1.75} />
                     运维列表
@@ -584,14 +578,8 @@ export function NodesPage({
                   <button
                     type="button"
                     onClick={() => switchViewMode('cards')}
-                    style={{
-                      backgroundColor: viewMode === 'cards' ? 'var(--bg-muted)' : 'transparent',
-                      color:
-                        viewMode === 'cards'
-                          ? 'var(--text-primary)'
-                          : 'var(--text-secondary)',
-                    }}
-                    className="inline-flex h-full items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 font-medium transition-colors cursor-pointer"
+                    data-active={viewMode === 'cards'}
+                    className="rd-seg-btn"
                   >
                     <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.75} />
                     探针卡片
@@ -669,13 +657,7 @@ export function NodesPage({
 
             {/* Secondary row: Role tabs + match summary */}
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
-              <div
-                style={{
-                  borderColor: 'var(--border)',
-                  backgroundColor: 'var(--bg-surface-solid)',
-                }}
-                className="inline-flex flex-wrap rounded-[var(--r-sm)] border p-0.5"
-              >
+              <div className="rd-seg flex-wrap">
                 {(
                   [
                     { key: 'all', label: `全部 (${nodes.length})` },
@@ -711,11 +693,8 @@ export function NodesPage({
                       key={tab.key}
                       type="button"
                       onClick={() => setRoleFilter(tab.key)}
-                      style={{
-                        backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
-                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      }}
-                      className="rounded-[var(--r-xs)] px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                      data-active={active}
+                      className="rd-seg-btn"
                     >
                       {tab.label}
                     </button>
@@ -780,13 +759,7 @@ export function NodesPage({
             return (
               <section key={section.role} className="space-y-2.5">
                 {showRoleGroups && (
-                  <div
-                    style={{
-                      backgroundColor: 'var(--bg-muted)',
-                      borderColor: 'var(--border)',
-                    }}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border px-3.5 py-2"
-                  >
+                  <div className="rd-well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
                     <button
                       type="button"
                       onClick={() => toggleRoleCollapsed(section.role)}
@@ -842,22 +815,16 @@ export function NodesPage({
             return (
               <div
                 key={n.id}
-                className="rd-surface flex flex-col justify-between p-4 space-y-3.5"
+                className="rd-surface rd-sheen flex flex-col justify-between p-4 space-y-3.5"
               >
                 <div className="space-y-3">
                   {/* Top Header */}
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span
-                          className={`h-2 w-2 shrink-0 rounded-full ${
-                            n.online && (downBps + upBps > 0) ? 'rd-pulse-dot' : ''
-                          }`}
-                          style={{
-                            backgroundColor: n.online
-                              ? 'var(--ok)'
-                              : 'var(--border-strong)',
-                          }}
+                        <StatusLed
+                          tone={n.online ? 'ok' : 'idle'}
+                          pulse={n.online && downBps + upBps > 0}
                         />
                         <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
                           {n.name}
@@ -1287,28 +1254,25 @@ export function NodesPage({
           })}
         </div>
       ) : (
-        <div className="rd-surface overflow-x-auto">
-          <table className="w-full border-collapse text-left">
+        <div className="rd-surface overflow-hidden">
+          <div className="overflow-x-auto">
+          <table className="rd-table">
             <thead>
-              <tr
-                style={{ borderColor: 'var(--border)' }}
-                className="border-b text-[12px] font-medium text-[var(--text-secondary)]"
-              >
-                <th className="px-4 py-2.5 whitespace-nowrap">节点与地区</th>
-                <th className="px-4 py-2.5 whitespace-nowrap">角色 / 线路</th>
-                <th className="px-4 py-2.5 whitespace-nowrap">公网 IP / 专线 IP</th>
-                <th className="px-4 py-2.5 whitespace-nowrap">上报网卡 IPv4</th>
-                <th className="px-4 py-2.5 whitespace-nowrap">资源 / 实时速率</th>
+              <tr>
+                <th>节点与地区</th>
+                <th>角色 / 线路</th>
+                <th>公网 IP / 专线 IP</th>
+                <th>上报网卡 IPv4</th>
+                <th>资源 / 实时速率</th>
                 <th
-                  className="px-4 py-2.5 whitespace-nowrap"
                   title="基于节点内核 /proc 遥测检测 DDoS 洪水、SYN 半连接、丢包及 C 段 SSH 扫段"
                 >
                   健康度
                 </th>
-                <th className="px-4 py-2.5 text-right whitespace-nowrap">规则 / 操作</th>
+                <th className="text-right">规则 / 操作</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border)] text-[13px]">
+            <tbody className="text-[13px]">
               {(showRoleGroups
                 ? roleSections
                 : [{ role: roleFilter as NodeRole, label: roleLabel(roleFilter as NodeRole), hint: '', items: filtered, onlineCount: filtered.filter((n) => n.online).length }]
@@ -1374,17 +1338,10 @@ export function NodesPage({
                 const showLandingAction = roleSupportsLandingProtocols(n.role) || landingInstalled.length > 0;
 
                 return (
-                  <tr key={n.id} className="hover:bg-[var(--bg-muted)]/60">
-                    <td className="px-4 py-3 align-top min-w-[175px]">
+                  <tr key={n.id}>
+                    <td className="align-top min-w-[175px]">
                       <div className="flex items-center gap-2">
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-full"
-                          style={{
-                            backgroundColor: n.online
-                              ? 'var(--ok)'
-                              : 'var(--border-strong)',
-                          }}
-                        />
+                        <StatusLed tone={n.online ? 'ok' : 'idle'} />
                         <span className="font-medium text-[var(--text-primary)]">
                           {n.name}
                         </span>
@@ -1742,6 +1699,7 @@ export function NodesPage({
               })}
             </tbody>
           </table>
+          </div>
         </div>
       )}
 
@@ -1758,14 +1716,7 @@ export function NodesPage({
             className="fixed inset-0 rd-scrim"
             onClick={() => !bbrBatchRunning && setBbrBatchOpen(false)}
           />
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface-solid)',
-              borderColor: 'var(--border)',
-              boxShadow: 'var(--shadow-drawer)',
-            }}
-            className="relative z-10 flex max-h-[88vh] w-full max-w-4xl flex-col rounded-[var(--r-md)] border"
-          >
+          <div className="rd-dialog relative z-10 flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden">
             <div
               style={{ borderColor: 'var(--border)' }}
               className="flex items-start justify-between gap-4 border-b px-5 py-4"

@@ -26,7 +26,7 @@ import {
   retransColor,
   retransSeverity,
 } from '../utils/liveMesh';
-import { Badge } from './ui';
+import { Badge, PanelHeader, StatusLed } from './ui';
 
 interface LiveMeshTopologyProps {
   nodes: NodeView[];
@@ -300,20 +300,24 @@ export function LiveMeshTopology({
 
       {/* Kernel Telemetry KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <div className="rd-surface px-3.5 py-2.5">
-          <div className="text-[11.5px] text-[var(--text-muted)]">内核实测覆盖</div>
-          <div className="mt-1 flex items-baseline gap-1.5 font-mono text-[17px] font-semibold tabular text-[var(--text-primary)]">
-            <span>{measuredCount}</span>
-            <span className="text-[12px] font-normal text-[var(--text-muted)]">
-              / {onlineCount} 在线
-            </span>
+        <div className="rd-surface rd-sheen px-4 py-3">
+          <div className="flex items-center justify-between gap-1">
+            <span className="rd-kicker text-[9.5px]">DIAG · 01</span>
+            <span className="text-[11px] text-[var(--text-muted)]">实测覆盖</span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-1.5">
+            <span className="rd-metric text-[22px]">{measuredCount}</span>
+            <span className="rd-metric-unit">/ {onlineCount} 在线</span>
           </div>
         </div>
 
-        <div className="rd-surface px-3.5 py-2.5">
-          <div className="text-[11.5px] text-[var(--text-muted)]">实测入站客流</div>
+        <div className="rd-surface rd-sheen px-4 py-3">
+          <div className="flex items-center justify-between gap-1">
+            <span className="rd-kicker text-[9.5px]">INGRESS</span>
+            <span className="text-[11px] text-[var(--text-muted)]">入站客流</span>
+          </div>
           <div
-            className="mt-1 font-mono text-[17px] font-semibold tabular"
+            className="rd-metric mt-2 text-[22px]"
             style={{
               color:
                 (mesh?.total_ingress_bps ?? 0) > 0
@@ -325,10 +329,13 @@ export function LiveMeshTopology({
           </div>
         </div>
 
-        <div className="rd-surface px-3.5 py-2.5">
-          <div className="text-[11.5px] text-[var(--text-muted)]">实测公网出站</div>
+        <div className="rd-surface rd-sheen px-4 py-3">
+          <div className="flex items-center justify-between gap-1">
+            <span className="rd-kicker text-[9.5px]">EGRESS</span>
+            <span className="text-[11px] text-[var(--text-muted)]">公网出站</span>
+          </div>
           <div
-            className="mt-1 font-mono text-[17px] font-semibold tabular"
+            className="rd-metric mt-2 text-[22px]"
             style={{
               color:
                 (mesh?.total_egress_bps ?? 0) > 0 ? 'var(--ok)' : 'var(--text-primary)',
@@ -338,20 +345,32 @@ export function LiveMeshTopology({
           </div>
         </div>
 
-        <div className="rd-surface px-3.5 py-2.5">
-          <div className="text-[11.5px] text-[var(--text-muted)]">全网内核连接</div>
-          <div className="mt-1 font-mono text-[15px] font-semibold tabular text-[var(--text-primary)]">
-            TCP {mesh?.total_tcp_conns ?? 0}
-            <span className="ml-2 text-[12px] font-normal text-[var(--text-secondary)]">
+        <div className="rd-surface rd-sheen px-4 py-3">
+          <div className="flex items-center justify-between gap-1">
+            <span className="rd-kicker text-[9.5px]">SOCKETS</span>
+            <span className="text-[11px] text-[var(--text-muted)]">内核连接</span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-2 font-mono text-[15px] font-semibold tabular text-[var(--text-primary)]">
+            <span>TCP {mesh?.total_tcp_conns ?? 0}</span>
+            <span className="text-[12px] font-normal text-[var(--text-secondary)]">
               UDP {mesh?.total_udp_conns ?? 0}
             </span>
           </div>
         </div>
 
-        <div className="rd-surface px-3.5 py-2.5 col-span-2 lg:col-span-1">
-          <div className="text-[11.5px] text-[var(--text-muted)]">跨跳拥塞 / 高重传</div>
+        <div className="rd-surface rd-sheen px-4 py-3 col-span-2 lg:col-span-1">
+          <div className="flex items-center justify-between gap-1">
+            <span className="rd-kicker text-[9.5px]">
+              <StatusLed
+                tone={(mesh?.congested_links.length ?? 0) > 0 ? 'warn' : 'ok'}
+                className="!h-[5px] !w-[5px]"
+              />
+              RETRANS
+            </span>
+            <span className="text-[11px] text-[var(--text-muted)]">跨跳健康</span>
+          </div>
           <div
-            className="mt-1 font-mono text-[17px] font-semibold tabular"
+            className="rd-metric mt-2 text-[20px]"
             style={{
               color:
                 (mesh?.congested_links.length ?? 0) > 0 ? 'var(--warn)' : 'var(--ok)',
@@ -368,35 +387,35 @@ export function LiveMeshTopology({
       <section className="rd-surface overflow-hidden">
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
+          className="border-b px-4 py-3"
         >
-          <div className="flex items-center gap-2">
-            <Network className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
-            <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-              全链路内核实测流量拓扑（运营商接入 → 节点串联 → 公网实际出站）
-            </h2>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {selectedEgressKey && (
-              <button
-                type="button"
-                onClick={() => setSelectedEgressKey(null)}
-                className="rd-btn-secondary !py-1 !px-2 !text-[11.5px]"
-              >
-                取消聚焦生态
-              </button>
-            )}
-            <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--text-secondary)] cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={activeOnly}
-                onChange={(e) => setActiveOnly(e.target.checked)}
-                className="h-3.5 w-3.5 accent-[var(--accent)]"
-              />
-              仅显示有活跃实测流量的节点
-            </label>
-          </div>
+          <PanelHeader
+            kicker="NETLINK_SOCK_DIAG · LIVE MESH"
+            title="全链路内核实测流量拓扑（运营商接入 → 节点串联 → 公网实际出站）"
+            icon={<Network className="h-3.5 w-3.5 text-[var(--accent-text)]" strokeWidth={1.75} />}
+            actions={
+              <div className="flex flex-wrap items-center gap-2.5">
+                {selectedEgressKey && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedEgressKey(null)}
+                    className="rd-btn-secondary h-7 px-2.5 text-[11.5px]"
+                  >
+                    取消聚焦生态
+                  </button>
+                )}
+                <label className="rd-well inline-flex items-center gap-2 px-2.5 py-1 text-[12px] text-[var(--text-secondary)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={activeOnly}
+                    onChange={(e) => setActiveOnly(e.target.checked)}
+                    className="h-3.5 w-3.5"
+                  />
+                  仅显示活跃实测节点
+                </label>
+              </div>
+            }
+          />
         </div>
 
         {measuredCount === 0 ? (
@@ -513,9 +532,9 @@ export function LiveMeshTopology({
                         y={-10}
                         width={pillW}
                         height={20}
-                        rx={3}
+                        rx={6}
                         fill="var(--bg-surface-solid)"
-                        stroke={link.congested ? color : 'var(--border)'}
+                        stroke={link.congested ? color : 'var(--border-strong)'}
                         strokeWidth={1}
                       />
                       <text
@@ -569,17 +588,17 @@ export function LiveMeshTopology({
                     <rect
                       width={layout.ispW}
                       height={layout.ispH}
-                      rx={3}
-                      fill="var(--bg-surface)"
+                      rx={10}
+                      fill="var(--bg-surface-solid)"
                       stroke={highlighted ? 'var(--accent)' : 'var(--border-strong)'}
                       strokeWidth={highlighted ? 1.6 : 1}
                     />
                     <rect
                       x={0}
-                      y={0}
+                      y={8}
                       width={3}
-                      height={layout.ispH}
-                      rx={1}
+                      height={layout.ispH - 16}
+                      rx={1.5}
                       fill="var(--accent)"
                     />
                     <text
@@ -656,12 +675,12 @@ export function LiveMeshTopology({
                     <rect
                       width={layout.nodeW}
                       height={layout.nodeH}
-                      rx={3}
-                      fill="var(--bg-surface)"
+                      rx={10}
+                      fill="var(--bg-surface-solid)"
                       stroke={isHovered ? 'var(--accent)' : 'var(--border-strong)'}
                       strokeWidth={isHovered ? 1.6 : 1}
                     />
-                    <rect x={0} y={0} width={3} height={layout.nodeH} rx={1} fill={barColor} />
+                    <rect x={0} y={8} width={3} height={layout.nodeH - 16} rx={1.5} fill={barColor} />
                     <text
                       x={12}
                       y={22}
@@ -752,12 +771,12 @@ export function LiveMeshTopology({
                     <rect
                       width={layout.egW}
                       height={layout.egH}
-                      rx={3}
-                      fill="var(--bg-surface)"
+                      rx={10}
+                      fill="var(--bg-surface-solid)"
                       stroke={highlighted ? cat.accent : 'var(--border-strong)'}
                       strokeWidth={highlighted ? 1.8 : 1}
                     />
-                    <rect x={0} y={0} width={3.5} height={layout.egH} rx={1} fill={cat.accent} />
+                    <rect x={0} y={8} width={3.5} height={layout.egH - 16} rx={1.75} fill={cat.accent} />
                     <text
                       x={12}
                       y={22}
@@ -849,17 +868,18 @@ export function LiveMeshTopology({
         <section className="rd-surface overflow-hidden">
           <div
             style={{ borderColor: 'var(--border)' }}
-            className="flex items-center justify-between border-b px-4 py-2.5"
+            className="border-b px-4 py-3"
           >
-            <div className="flex items-center gap-2">
-              <Activity className="h-4 w-4 text-[var(--ok)]" strokeWidth={1.75} />
-              <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                实测跨机串联链路 ({mesh?.measured_chains.length ?? 0})
-              </h3>
-            </div>
-            {(mesh?.congested_links.length ?? 0) > 0 && (
-              <Badge tone="warn">{mesh?.congested_links.length} 条高重传/高延迟</Badge>
-            )}
+            <PanelHeader
+              kicker="MEASURED CHAINS"
+              title={`实测跨机串联链路 (${mesh?.measured_chains.length ?? 0})`}
+              icon={<Activity className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />}
+              actions={
+                (mesh?.congested_links.length ?? 0) > 0 ? (
+                  <Badge tone="warn">{mesh?.congested_links.length} 异常</Badge>
+                ) : undefined
+              }
+            />
           </div>
 
           <div className="divide-y divide-[var(--border)]">
@@ -913,34 +933,35 @@ export function LiveMeshTopology({
         <section className="rd-surface overflow-hidden xl:col-span-2">
           <div
             style={{ borderColor: 'var(--border)' }}
-            className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2.5"
+            className="border-b px-4 py-3 space-y-2.5"
           >
-            <div className="flex items-center gap-2">
-              <Globe className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
-              <h3 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                实际公网出站生态明细
-              </h3>
-            </div>
-            <div className="flex flex-wrap gap-1">
-              {(mesh?.egress_categories ?? []).slice(0, 7).map((cat) => {
-                const active = focusedCategory?.key === cat.key;
-                return (
-                  <button
-                    key={cat.key}
-                    type="button"
-                    onClick={() => setSelectedEgressKey(cat.key)}
-                    style={{
-                      backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-muted)',
-                      borderColor: active ? cat.accent : 'var(--border)',
-                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                    }}
-                    className="rounded-[var(--r-xs)] border px-2 py-0.5 text-[11px] font-medium cursor-pointer"
-                  >
-                    {cat.label} ({cat.share_pct.toFixed(0)}%)
-                  </button>
-                );
-              })}
-            </div>
+            <PanelHeader
+              kicker="PUBLIC EGRESS ATLAS"
+              title="实际公网出站生态明细"
+              icon={<Globe className="h-3.5 w-3.5 text-[var(--accent-text)]" strokeWidth={1.75} />}
+              actions={
+                <div className="flex flex-wrap gap-1.5">
+                  {(mesh?.egress_categories ?? []).slice(0, 7).map((cat) => {
+                    const active = focusedCategory?.key === cat.key;
+                    return (
+                      <button
+                        key={cat.key}
+                        type="button"
+                        onClick={() => setSelectedEgressKey(cat.key)}
+                        style={{
+                          backgroundColor: active ? 'var(--bg-raised)' : 'var(--bg-muted)',
+                          borderColor: active ? cat.accent : 'var(--border)',
+                          color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                        }}
+                        className="rounded-[var(--r-sm)] border px-2 py-0.5 font-mono text-[11px] font-medium transition-colors cursor-pointer"
+                      >
+                        {cat.label} ({cat.share_pct.toFixed(0)}%)
+                      </button>
+                    );
+                  })}
+                </div>
+              }
+            />
           </div>
 
           {!focusedCategory ? (
@@ -986,21 +1007,18 @@ export function LiveMeshTopology({
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-[12px]">
+              <div className="overflow-x-auto rounded-[var(--r-md)] border border-[var(--border)]">
+                <table className="rd-table text-[12px]">
                   <thead>
-                    <tr
-                      style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-                      className="border-b text-[11px]"
-                    >
-                      <th className="py-1.5 pr-3 font-medium">出站落地 / 出口节点</th>
-                      <th className="py-1.5 px-2 font-medium text-right">连接</th>
-                      <th className="py-1.5 px-2 font-medium text-right">实时速率</th>
-                      <th className="py-1.5 px-2 font-medium text-right">平均 RTT</th>
-                      <th className="py-1.5 pl-2 font-medium text-right">重传率</th>
+                    <tr>
+                      <th>出站落地 / 出口节点</th>
+                      <th className="text-right">连接</th>
+                      <th className="text-right">实时速率</th>
+                      <th className="text-right">平均 RTT</th>
+                      <th className="text-right">重传率</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--border)]">
+                  <tbody>
                     {focusedCategory.sources.slice(0, 8).map((src) => {
                       const nv = nodeMap.get(src.node_id);
                       const sev = retransSeverity(src.retrans_pct);
@@ -1008,9 +1026,9 @@ export function LiveMeshTopology({
                         <tr
                           key={src.node_id}
                           onClick={() => nv && onEditNode(nv)}
-                          className="hover:bg-[var(--bg-muted)]/60 cursor-pointer"
+                          className="cursor-pointer"
                         >
-                          <td className="py-2 pr-3">
+                          <td>
                             <div className="flex items-center gap-1.5">
                               <Server className="h-3.5 w-3.5 text-[var(--text-muted)]" />
                               <span className="font-medium text-[var(--text-primary)]">
@@ -1023,11 +1041,11 @@ export function LiveMeshTopology({
                               )}
                             </div>
                           </td>
-                          <td className="py-2 px-2 text-right font-mono tabular text-[var(--text-secondary)]">
+                          <td className="text-right font-mono tabular text-[var(--text-secondary)]">
                             {src.connections}
                           </td>
                           <td
-                            className="py-2 px-2 text-right font-mono tabular font-medium"
+                            className="text-right font-mono tabular font-medium"
                             style={{
                               color:
                                 src.tx_bps + src.rx_bps > 0
@@ -1037,13 +1055,13 @@ export function LiveMeshTopology({
                           >
                             {formatRate(src.tx_bps + src.rx_bps)}
                           </td>
-                          <td className="py-2 px-2 text-right font-mono tabular text-[var(--text-secondary)]">
+                          <td className="text-right font-mono tabular text-[var(--text-secondary)]">
                             {src.avg_rtt_ms !== null && src.avg_rtt_ms !== undefined
                               ? `${src.avg_rtt_ms.toFixed(1)}ms`
                               : '—'}
                           </td>
                           <td
-                            className="py-2 pl-2 text-right font-mono tabular"
+                            className="text-right font-mono tabular"
                             style={{
                               color:
                                 sev !== 'ok' ? retransColor(src.retrans_pct) : 'var(--text-muted)',

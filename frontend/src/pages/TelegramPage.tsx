@@ -13,7 +13,7 @@ import type {
   TelegramSettingsView,
   UpdateTelegramSettingsPayload,
 } from '../api/types';
-import { Badge, TableSkeleton } from '../components/ui';
+import { Badge, PageHeader, StatusLed, TableSkeleton } from '../components/ui';
 
 interface TelegramPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
@@ -307,67 +307,72 @@ export function TelegramPage({ onNotify }: TelegramPageProps) {
 
   if (loading && !data) {
     return (
-      <div className="space-y-5">
-        <div>
-          <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-            Telegram 通知
-          </h1>
-          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            配置定向推送的 Telegram Bot、离线告警阈值、免打扰时间段与定时流量报告
-          </p>
-        </div>
+      <div className="space-y-5 rd-fade-up">
+        <PageHeader
+          kicker={
+            <>
+              <StatusLed tone="idle" />
+              <span>ALERT DISPATCH · TELEGRAM</span>
+            </>
+          }
+          title="Telegram 通知"
+          subtitle="配置定向推送的 Telegram Bot、离线告警阈值、免打扰时间段与定时流量报告"
+        />
         <TableSkeleton rows={4} cols={4} />
       </div>
     );
   }
 
   return (
-    <form onSubmit={handleSave} className="space-y-5">
+    <form onSubmit={handleSave} className="space-y-5 rd-fade-up">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-[20px] font-semibold tracking-tight text-[var(--text-primary)]">
-              Telegram 通知
-            </h1>
+      <PageHeader
+        kicker={
+          <>
+            <StatusLed tone={enabled ? 'ok' : 'idle'} pulse={enabled} />
+            <span>ALERT DISPATCH · TELEGRAM</span>
+          </>
+        }
+        title={
+          <span className="inline-flex flex-wrap items-center gap-2.5">
+            <span>Telegram 通知</span>
             <Badge tone={enabled ? 'ok' : 'neutral'}>
               {enabled ? '推送已启用' : '推送未开启'}
             </Badge>
-          </div>
-          <p className="mt-0.5 text-[13px] text-[var(--text-secondary)]">
-            仅向指定的个人 Telegram ID 定向私聊发送节点告警、端口异常与流量报告
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            className="rd-btn-secondary"
-            disabled={testing}
-            onClick={handleTest}
-          >
-            <Send className="h-3.5 w-3.5" strokeWidth={1.75} />
-            {testing ? '发送中...' : '发送测试消息'}
-          </button>
-          <button
-            type="button"
-            className="rd-btn-secondary"
-            disabled={reporting}
-            onClick={handleReportNow}
-          >
-            <BarChart3 className="h-3.5 w-3.5" strokeWidth={1.75} />
-            {reporting ? '推送中...' : '立即推送报告'}
-          </button>
-          <button
-            type="submit"
-            className="rd-btn-primary"
-            disabled={saving}
-          >
-            <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
-            {saving ? '保存中...' : '保存配置'}
-          </button>
-        </div>
-      </div>
+          </span>
+        }
+        subtitle="仅向指定的个人 Telegram ID 定向私聊发送节点告警、端口异常与流量报告"
+        actions={
+          <>
+            <button
+              type="button"
+              className="rd-btn-secondary"
+              disabled={testing}
+              onClick={handleTest}
+            >
+              <Send className="h-3.5 w-3.5" strokeWidth={1.75} />
+              {testing ? '发送中...' : '发送测试消息'}
+            </button>
+            <button
+              type="button"
+              className="rd-btn-secondary"
+              disabled={reporting}
+              onClick={handleReportNow}
+            >
+              <BarChart3 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              {reporting ? '推送中...' : '立即推送报告'}
+            </button>
+            <button
+              type="submit"
+              className="rd-btn-primary"
+              disabled={saving}
+            >
+              <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
+              {saving ? '保存中...' : '保存配置'}
+            </button>
+          </>
+        }
+      />
 
       {/* Master enable + Bot credentials */}
       <section className="rd-surface p-5 space-y-4">
