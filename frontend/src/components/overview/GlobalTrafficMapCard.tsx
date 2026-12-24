@@ -821,7 +821,7 @@ export function GlobalTrafficMapCard({
                     <span className="text-[13px] font-semibold text-[var(--text-primary)]">
                       全部节点
                     </span>
-                    <span className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[10.5px] tabular text-[var(--text-secondary)]">
+                    <span className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0.5 font-mono text-[10.5px] tabular text-[var(--text-secondary)]">
                       {onlineCount}/{nodes.length} 在线
                     </span>
                   </div>
@@ -954,13 +954,13 @@ export function GlobalTrafficMapCard({
                                       ? '已手动标定坐标'
                                       : `自动识别 (${geo.enName})`
                                   }
-                                  className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0 text-[10.5px] text-[var(--text-secondary)]"
+                                  className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0 text-[10.5px] text-[var(--text-secondary)]"
                                 >
                                   <CountryFlag code={geo.countryCode} flag={geo.flag} />
                                   <span>{geo.name}</span>
                                 </span>
                               ) : (
-                                <span className="inline-flex items-center rounded-[2px] border border-dashed border-[var(--border-strong)] px-1.5 py-0 text-[10.5px] text-[var(--text-muted)]">
+                                <span className="inline-flex items-center rounded-[var(--r-xs)] border border-dashed border-[var(--border-strong)] px-1.5 py-0 text-[10.5px] text-[var(--text-muted)]">
                                   未定位
                                 </span>
                               )}
@@ -990,7 +990,7 @@ export function GlobalTrafficMapCard({
                                 borderColor: pickerOpen ? 'var(--accent)' : 'transparent',
                                 backgroundColor: pickerOpen ? 'var(--accent-soft)' : 'transparent',
                               }}
-                              className="mt-0.5 rounded-[3px] border p-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                              className="mt-0.5 rounded-[var(--r-sm)] border p-1 hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                             >
                               <MapPin className="h-3.5 w-3.5" strokeWidth={1.75} />
                             </button>
@@ -1017,7 +1017,7 @@ export function GlobalTrafficMapCard({
                             borderColor: 'var(--border)',
                             backgroundColor: 'var(--bg-surface-solid)',
                           }}
-                          className="mx-3 mb-2.5 rounded-[3px] border p-2.5 shadow-sm"
+                          className="mx-3 mb-2.5 rounded-[var(--r-sm)] border p-2.5 shadow-sm"
                         >
                           <div className="mb-2 flex items-center justify-between gap-2">
                             <span className="text-[11.5px] font-medium text-[var(--text-primary)]">
@@ -1027,7 +1027,7 @@ export function GlobalTrafficMapCard({
                               type="button"
                               onClick={() => setPickerNodeId(null)}
                               aria-label="关闭城市选择器"
-                              className="rounded-[2px] p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                              className="rounded-[var(--r-xs)] p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                             >
                               <X className="h-3.5 w-3.5" strokeWidth={1.75} />
                             </button>
@@ -1053,7 +1053,7 @@ export function GlobalTrafficMapCard({
                                     backgroundColor: currentOverride ? 'var(--accent-soft)' : undefined,
                                     color: currentOverride ? 'var(--accent-soft-fg)' : undefined,
                                   }}
-                                  className="flex w-full items-center justify-between rounded-[2px] px-2 py-1 text-left text-[12px] hover:bg-[var(--bg-muted)] cursor-pointer"
+                                  className="flex w-full items-center justify-between rounded-[var(--r-xs)] px-2 py-1 text-left text-[12px] hover:bg-[var(--bg-muted)] cursor-pointer"
                                 >
                                   <span className="flex items-center gap-1.5 truncate">
                                     <CountryFlag code={city.countryCode} flag={city.flag} />
@@ -1081,7 +1081,7 @@ export function GlobalTrafficMapCard({
                             <button
                               type="button"
                               onClick={() => assignNodeOverride(node.id, null)}
-                              className="mt-2 flex w-full items-center justify-center gap-1 rounded-[2px] border border-[var(--border)] py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                              className="mt-2 flex w-full items-center justify-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                             >
                               <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
                               <span>恢复自动识别</span>
@@ -1135,13 +1135,13 @@ export function GlobalTrafficMapCard({
                   return (
                     <>
                       <div className="grid grid-cols-2 gap-2 font-mono text-[11px] tabular">
-                        <div className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)]/50 px-2 py-1">
+                        <div className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-muted)]/50 px-2 py-1">
                           <div className="text-[10px] text-[var(--text-muted)]">实时速率</div>
                           <div className="mt-0.5 text-[var(--text-primary)]">
                             ↑{formatRate(up)} · ↓{formatRate(down)}
                           </div>
                         </div>
-                        <div className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)]/50 px-2 py-1">
+                        <div className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-muted)]/50 px-2 py-1">
                           <div className="text-[10px] text-[var(--text-muted)]">连接 / 负载</div>
                           <div className="mt-0.5 text-[var(--text-primary)]">
                             {selectedNode.active_connections} 连接 ·{' '}
@@ -1206,7 +1206,7 @@ export function GlobalTrafficMapCard({
           aria-label="全网实时流量航线大图"
         >
           <div
-            className="fixed inset-0 bg-black/55 backdrop-blur-xs"
+            className="fixed inset-0 rd-scrim"
             onClick={() => setExpanded(false)}
           />
           <div
@@ -1215,7 +1215,7 @@ export function GlobalTrafficMapCard({
               borderColor: 'var(--border)',
               boxShadow: 'var(--shadow-dialog)',
             }}
-            className="relative z-10 flex h-[88vh] w-full max-w-[1440px] flex-col overflow-hidden rounded-[4px] border"
+            className="relative z-10 flex h-[88vh] w-full max-w-[1440px] flex-col overflow-hidden rounded-[var(--r-md)] border"
           >
             {renderCanvasCard(true)}
           </div>
@@ -2153,7 +2153,7 @@ function MapCanvasViewport({
               : '全网实时流量航线'}
           </span>
           {unlocatedCount > 0 && (
-            <span className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
+            <span className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-muted)] px-1.5 py-0.5 text-[11px] text-[var(--text-muted)]">
               {unlocatedCount} 台节点未定位，可点击左侧 Pin 标定
             </span>
           )}
@@ -2165,7 +2165,7 @@ function MapCanvasViewport({
             onClick={() => applyZoom(0.8)}
             title="缩小地图"
             aria-label="缩小地图"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
           </button>
@@ -2174,7 +2174,7 @@ function MapCanvasViewport({
             onClick={() => applyZoom(1.25)}
             title="放大地图"
             aria-label="放大地图"
-            className="inline-flex h-7 w-7 items-center justify-center rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
           </button>
@@ -2182,7 +2182,7 @@ function MapCanvasViewport({
             type="button"
             onClick={handleResetView}
             title="重置视角"
-            className="inline-flex h-7 items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="inline-flex h-7 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <Crosshair className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>复位</span>
@@ -2190,7 +2190,7 @@ function MapCanvasViewport({
           <button
             type="button"
             onClick={onToggleExpanded}
-            className="inline-flex h-7 items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="inline-flex h-7 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
           >
             {isModal ? (
               <>
@@ -2232,7 +2232,7 @@ function MapCanvasViewport({
                 backgroundColor: 'var(--bg-surface-solid)',
                 borderColor: 'var(--border)',
               }}
-              className="rounded-[4px] border px-4 py-2.5 text-center text-[12px] text-[var(--text-secondary)] shadow-sm"
+              className="rounded-[var(--r-md)] border px-4 py-2.5 text-center text-[12px] text-[var(--text-secondary)] shadow-sm"
             >
               暂无已定位节点，可在左侧节点旁点击坐标图标手动标定城市
             </div>
@@ -2249,7 +2249,7 @@ function MapCanvasViewport({
               borderColor: 'var(--border-strong)',
               boxShadow: 'var(--shadow-dialog)',
             }}
-            className="pointer-events-none absolute z-20 w-[224px] rounded-[3px] border px-2.5 py-2 text-[11.5px]"
+            className="pointer-events-none absolute z-20 w-[224px] rounded-[var(--r-sm)] border px-2.5 py-2 text-[11.5px]"
           >
             {hover.kind === 'node' ? (
               <div className="space-y-1">

@@ -613,7 +613,7 @@ export function NodeDrawer({
                 color: 'var(--err-soft-fg)',
                 borderColor: 'var(--err)',
               }}
-              className="rounded-[3px] border px-3 py-2 text-[13px]"
+              className="rounded-[var(--r-sm)] border px-3 py-2 text-[13px]"
             >
               {error}
             </div>
@@ -636,7 +636,7 @@ export function NodeDrawer({
                       borderColor: active ? 'var(--accent)' : 'var(--border)',
                       color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                     }}
-                    className="rounded-[3px] border px-3 py-2 text-left transition-colors cursor-pointer"
+                    className="rounded-[var(--r-sm)] border px-3 py-2 text-left transition-colors cursor-pointer"
                   >
                     <div className="text-[13px] font-medium">{opt.label}</div>
                     <div className="mt-0.5 text-[11px] opacity-80">{opt.hint}</div>
@@ -653,7 +653,7 @@ export function NodeDrawer({
                   blockedProtocols.length > 0 ? 'var(--accent)' : 'var(--border)',
                 backgroundColor: 'var(--bg-canvas)',
               }}
-              className="rounded-[3px] border p-3.5 space-y-3"
+              className="rounded-[var(--r-sm)] border p-3.5 space-y-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -679,21 +679,21 @@ export function NodeDrawer({
                   <button
                     type="button"
                     onClick={() => setBlockedProtocols([...DEFAULT_BLOCKED_PROTOCOLS])}
-                    className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     恢复默认
                   </button>
                   <button
                     type="button"
                     onClick={() => setBlockedProtocols([...ALL_BLOCKED_PROTOCOLS])}
-                    className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     全部禁用
                   </button>
                   <button
                     type="button"
                     onClick={() => setBlockedProtocols([])}
-                    className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                   >
                     全部放行
                   </button>
@@ -712,7 +712,7 @@ export function NodeDrawer({
                           : 'var(--bg-surface)',
                         borderColor: checked ? 'var(--accent)' : 'var(--border)',
                       }}
-                      className="flex items-start gap-2.5 rounded-[3px] border px-3 py-2 cursor-pointer transition-colors"
+                      className="flex items-start gap-2.5 rounded-[var(--r-sm)] border px-3 py-2 cursor-pointer transition-colors"
                     >
                       <input
                         type="checkbox"
@@ -756,7 +756,7 @@ export function NodeDrawer({
                       borderColor: 'var(--warn)',
                       color: 'var(--warn-soft-fg)',
                     }}
-                    className="flex items-start gap-2 rounded-[3px] border px-2.5 py-2 text-[11.5px]"
+                    className="flex items-start gap-2 rounded-[var(--r-sm)] border px-2.5 py-2 text-[11.5px]"
                   >
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
                     <span>
@@ -780,7 +780,7 @@ export function NodeDrawer({
                   landingDesired.length > 0 ? 'var(--accent)' : 'var(--border)',
                 backgroundColor: 'var(--bg-canvas)',
               }}
-              className="rounded-[3px] border p-3.5 space-y-3"
+              className="rounded-[var(--r-sm)] border p-3.5 space-y-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -843,7 +843,7 @@ export function NodeDrawer({
                             : 'var(--bg-surface)',
                           borderColor: checked ? 'var(--accent)' : 'var(--border)',
                         }}
-                        className="rounded-[3px] border px-3 py-2 space-y-2"
+                        className="rounded-[var(--r-sm)] border px-3 py-2 space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <label className="flex items-start gap-2.5 cursor-pointer flex-1">
@@ -871,7 +871,7 @@ export function NodeDrawer({
                                   [kind]: !prev[kind],
                                 }))
                               }
-                              className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                              className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
                             >
                               {expanded ? '收起参数' : '自定义参数'}
                             </button>
@@ -1083,7 +1083,7 @@ export function NodeDrawer({
                       borderColor: active ? 'var(--accent)' : 'var(--border)',
                       color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                     }}
-                    className="rounded-[3px] border px-3 py-2 text-left transition-colors cursor-pointer"
+                    className="rounded-[var(--r-sm)] border px-3 py-2 text-left transition-colors cursor-pointer"
                   >
                     <div className="text-[13px] font-medium">{opt.label}</div>
                     <div className="mt-0.5 text-[11px] opacity-80">{opt.hint}</div>
@@ -1206,7 +1206,7 @@ export function NodeDrawer({
                       borderColor: active ? 'var(--accent)' : 'var(--border)',
                       color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 rounded-[var(--r-sm)] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
                   >
                     <CountryFlag code={preset.code} flag={preset.flag} />
                     <span>{preset.name}</span>
@@ -1224,7 +1224,7 @@ export function NodeDrawer({
                   borderColor: country === '' ? 'var(--border-strong)' : 'var(--border)',
                   color: 'var(--text-secondary)',
                 }}
-                className="rounded-[3px] border px-2.5 py-1 text-[12px] transition-colors cursor-pointer"
+                className="rounded-[var(--r-sm)] border px-2.5 py-1 text-[12px] transition-colors cursor-pointer"
               >
                 未设置
               </button>
@@ -1264,7 +1264,7 @@ export function NodeDrawer({
                   pairedIxNodeIds.length > 0 ? 'var(--accent)' : 'var(--border)',
                 backgroundColor: 'var(--bg-canvas)',
               }}
-              className="rounded-[3px] border p-3.5 space-y-3"
+              className="rounded-[var(--r-sm)] border p-3.5 space-y-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -1298,14 +1298,14 @@ export function NodeDrawer({
                             ).sort((a, b) => a - b),
                           )
                         }
-                        className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                        className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
                         全选
                       </button>
                       <button
                         type="button"
                         onClick={() => setPairedIxNodeIds([])}
-                        className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                        className="rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
                         清空
                       </button>
@@ -1358,7 +1358,7 @@ export function NodeDrawer({
                                 : 'var(--bg-surface)',
                               borderColor: checked ? 'var(--accent)' : 'var(--border)',
                             }}
-                            className="flex items-start gap-2 rounded-[3px] border px-2.5 py-1.5 cursor-pointer transition-colors"
+                            className="flex items-start gap-2 rounded-[var(--r-sm)] border px-2.5 py-1.5 cursor-pointer transition-colors"
                           >
                             <input
                               type="checkbox"
@@ -1402,7 +1402,7 @@ export function NodeDrawer({
                 trafficQuotaCycle !== 'unlimited' ? 'var(--accent)' : 'var(--border)',
               backgroundColor: 'var(--bg-canvas)',
             }}
-            className="rounded-[3px] border p-3.5 space-y-3.5"
+            className="rounded-[var(--r-sm)] border p-3.5 space-y-3.5"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -1445,7 +1445,7 @@ export function NodeDrawer({
                         borderColor: active ? 'var(--accent)' : 'var(--border)',
                         color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                       }}
-                      className="rounded-[3px] border px-3 py-2 text-left transition-colors cursor-pointer"
+                      className="rounded-[var(--r-sm)] border px-3 py-2 text-left transition-colors cursor-pointer"
                     >
                       <div className="text-[12.5px] font-medium">{opt.label}</div>
                       <div className="mt-0.5 text-[11px] opacity-80">{opt.hint}</div>
@@ -1535,7 +1535,7 @@ export function NodeDrawer({
                             borderColor: active ? 'var(--accent)' : 'var(--border)',
                             color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                           }}
-                          className="rounded-[3px] border px-2.5 py-2 text-left transition-colors cursor-pointer"
+                          className="rounded-[var(--r-sm)] border px-2.5 py-2 text-left transition-colors cursor-pointer"
                         >
                           <div className="text-[12.5px] font-medium">{opt.label}</div>
                           <div className="mt-0.5 text-[11px] opacity-80">{opt.hint}</div>
@@ -1674,7 +1674,7 @@ export function NodeDrawer({
                       : 'var(--border)',
                   backgroundColor: 'var(--bg-canvas)',
                 }}
-                className="rounded-[3px] border p-3.5 space-y-3"
+                className="rounded-[var(--r-sm)] border p-3.5 space-y-3"
               >
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="flex items-start gap-2">
@@ -1732,7 +1732,7 @@ export function NodeDrawer({
                       backgroundColor: 'var(--bg-surface)',
                       borderColor: 'var(--border)',
                     }}
-                    className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[3px] border px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]"
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[var(--r-sm)] border px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]"
                   >
                     <span>
                       内核: <strong className="text-[var(--text-primary)]">{liveTcp.kernel_version || '—'}</strong>
@@ -1782,11 +1782,11 @@ export function NodeDrawer({
                               ? 'var(--accent-soft-fg)'
                               : 'var(--text-primary)',
                           }}
-                          className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-mono font-medium transition-colors cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border px-2.5 py-1 text-[12px] font-mono font-medium transition-colors cursor-pointer"
                         >
                           <span>{preset.label}</span>
                           {preset.recommended && (
-                            <span className="rounded-[2px] bg-[var(--accent)] px-1 py-0 text-[10px] font-sans text-white">
+                            <span className="rounded-[var(--r-xs)] bg-[var(--accent)] px-1 py-0 text-[10px] font-sans text-white">
                               推荐
                             </span>
                           )}
@@ -1872,7 +1872,7 @@ export function NodeDrawer({
                               ? 'var(--accent-soft-fg)'
                               : 'var(--text-primary)',
                           }}
-                          className="rounded-[3px] border px-2.5 py-2 text-left transition-colors cursor-pointer"
+                          className="rounded-[var(--r-sm)] border px-2.5 py-2 text-left transition-colors cursor-pointer"
                         >
                           <div className="flex items-center justify-between gap-1">
                             <span className="text-[12.5px] font-medium">
@@ -1908,7 +1908,7 @@ export function NodeDrawer({
                       borderColor:
                         tcpFeedback.tone === 'ok' ? 'var(--ok)' : 'var(--err)',
                     }}
-                    className="rounded-[3px] border px-2.5 py-1.5 text-[12px]"
+                    className="rounded-[var(--r-sm)] border px-2.5 py-1.5 text-[12px]"
                   >
                     {tcpFeedback.text}
                   </div>
@@ -1923,7 +1923,7 @@ export function NodeDrawer({
                         borderColor: 'var(--warn)',
                         color: 'var(--warn-soft-fg)',
                       }}
-                      className="flex items-start gap-2 rounded-[3px] border px-2.5 py-2 text-[11.5px]"
+                      className="flex items-start gap-2 rounded-[var(--r-sm)] border px-2.5 py-2 text-[11.5px]"
                     >
                       <AlertTriangle
                         className="mt-0.5 h-3.5 w-3.5 shrink-0"
@@ -1950,7 +1950,7 @@ export function NodeDrawer({
               borderColor: isPoIntranet ? 'var(--accent)' : 'var(--border)',
               backgroundColor: 'var(--bg-canvas)',
             }}
-            className="rounded-[3px] border p-3.5 space-y-3"
+            className="rounded-[var(--r-sm)] border p-3.5 space-y-3"
           >
             <label className="flex items-start gap-2.5 cursor-pointer">
               <input
@@ -2063,7 +2063,7 @@ export function NodeDrawer({
               borderColor: disableTerminal ? 'var(--warn)' : 'var(--border)',
               backgroundColor: 'var(--bg-canvas)',
             }}
-            className="rounded-[3px] border p-3.5"
+            className="rounded-[var(--r-sm)] border p-3.5"
           >
             <label className="flex items-start gap-2.5 cursor-pointer">
               <input
@@ -2118,7 +2118,7 @@ export function NodeDrawer({
                           backgroundColor: 'var(--bg-muted)',
                           borderColor: 'var(--border)',
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-[2px] border px-2 py-1 text-[12px] font-mono"
+                        className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] border px-2 py-1 text-[12px] font-mono"
                       >
                         <span className="text-[var(--text-muted)]">{iface.name}</span>
                         <span className="text-[var(--text-primary)]">{iface.ipv4}</span>
@@ -2142,7 +2142,7 @@ export function NodeDrawer({
                     <button
                       type="button"
                       onClick={() => setConfirmRotate(true)}
-                      className="inline-flex items-center gap-1 rounded-[3px] px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-[var(--r-sm)] px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
                       轮换 Token
@@ -2155,7 +2155,7 @@ export function NodeDrawer({
                     backgroundColor: 'var(--bg-muted)',
                     borderColor: 'var(--border)',
                   }}
-                  className="overflow-x-auto rounded-[3px] border p-3 text-[12px] leading-relaxed font-mono text-[var(--text-primary)]"
+                  className="overflow-x-auto rounded-[var(--r-sm)] border p-3 text-[12px] leading-relaxed font-mono text-[var(--text-primary)]"
                 >
                   {deploySnippet}
                 </pre>
@@ -2173,7 +2173,7 @@ export function NodeDrawer({
                     backgroundColor: 'var(--bg-muted)',
                     borderColor: 'var(--border)',
                   }}
-                  className="overflow-x-auto rounded-[3px] border p-3 text-[12px] leading-relaxed font-mono text-[var(--text-primary)]"
+                  className="overflow-x-auto rounded-[var(--r-sm)] border p-3 text-[12px] leading-relaxed font-mono text-[var(--text-primary)]"
                 >
                   {uninstallSnippet}
                 </pre>

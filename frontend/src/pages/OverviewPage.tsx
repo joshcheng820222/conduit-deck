@@ -315,7 +315,7 @@ export function OverviewPage({
                                         backgroundColor: 'var(--bg-muted)',
                                         borderColor: 'var(--border)',
                                       }}
-                                      className="rounded-[2px] border px-1 py-0 text-[10.5px] text-[var(--text-secondary)]"
+                                      className="rounded-[var(--r-xs)] border px-1 py-0 text-[10.5px] text-[var(--text-secondary)]"
                                     >
                                       +{extraCount}
                                       {stage.kind !== 'entry'

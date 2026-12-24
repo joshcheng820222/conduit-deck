@@ -562,7 +562,7 @@ function NodeQuotaDialsSection({
               backgroundColor: 'var(--bg-muted)',
               borderColor: 'var(--border)',
             }}
-            className="inline-flex rounded-[3px] border p-0.5 text-[11.5px]"
+            className="inline-flex rounded-[var(--r-sm)] border p-0.5 text-[11.5px]"
           >
             <button
               type="button"
@@ -571,7 +571,7 @@ function NodeQuotaDialsSection({
                 backgroundColor: quotaFilter === 'all' ? 'var(--bg-surface)' : 'transparent',
                 color: quotaFilter === 'all' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
+              className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
             >
               全部节点 ({nodes.length})
             </button>
@@ -584,7 +584,7 @@ function NodeQuotaDialsSection({
                 color:
                   quotaFilter === 'limited' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
+              className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
             >
               仅限额节点 ({limitedCount})
             </button>
@@ -595,7 +595,7 @@ function NodeQuotaDialsSection({
       {sortedNodes.length === 0 ? (
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="rounded-[3px] border border-dashed px-4 py-6 text-center text-[12.5px] text-[var(--text-muted)]"
+          className="rounded-[var(--r-sm)] border border-dashed px-4 py-6 text-center text-[12.5px] text-[var(--text-muted)]"
         >
           暂无配置月度或年度限额的节点；可在「节点管理」中编辑节点设置流量额度与账单日。
         </div>
@@ -639,7 +639,7 @@ function NodeQuotaDialsSection({
                   borderColor: borderTone,
                   backgroundColor: 'var(--bg-canvas)',
                 }}
-                className="group w-full rounded-[4px] border p-3.5 text-left transition-colors hover:bg-[var(--bg-muted)]/55 cursor-pointer"
+                className="group w-full rounded-[var(--r-md)] border p-3.5 text-left transition-colors hover:bg-[var(--bg-muted)]/55 cursor-pointer"
               >
                 <div className="flex items-center justify-between gap-2 mb-3">
                   <div className="flex min-w-0 items-center gap-1.5">
@@ -1727,7 +1727,7 @@ export function TrafficFlowPage({
               backgroundColor: 'var(--bg-muted)',
               borderColor: 'var(--border)',
             }}
-            className="inline-flex rounded-[3px] border p-0.5 text-[12px]"
+            className="inline-flex rounded-[var(--r-sm)] border p-0.5 text-[12px]"
           >
             {(
               [
@@ -1745,7 +1745,7 @@ export function TrafficFlowPage({
                     backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
                     color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                   }}
-                  className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
+                  className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
                 >
                   {opt.label}
                 </button>
@@ -1759,7 +1759,7 @@ export function TrafficFlowPage({
               backgroundColor: 'var(--bg-muted)',
               borderColor: 'var(--border)',
             }}
-            className="inline-flex rounded-[3px] border p-0.5 text-[12px]"
+            className="inline-flex rounded-[var(--r-sm)] border p-0.5 text-[12px]"
           >
             {(
               [
@@ -1778,7 +1778,7 @@ export function TrafficFlowPage({
                     backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
                     color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                   }}
-                  className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
+                  className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
                 >
                   {opt.label}
                 </button>

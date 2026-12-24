@@ -39,7 +39,7 @@ function HopLatencyPill({ latency }: { latency: ResolvedHopLatency }) {
         backgroundColor: latencyStatusSoftBg(latency.status),
         color: latencyStatusSoftFg(latency.status),
       }}
-      className="inline-flex items-center rounded-[2px] px-1.5 py-0.5 font-mono text-[11px] font-medium tabular whitespace-nowrap"
+      className="inline-flex items-center rounded-[var(--r-xs)] px-1.5 py-0.5 font-mono text-[11px] font-medium tabular whitespace-nowrap"
       title={
         latency.inferred
           ? `同节点对参考 (规则 #${latency.inferredFromRuleId})`
@@ -224,7 +224,7 @@ export function TopologyAuditList({
                           </div>
                         )}
                         <div
-                          className={`min-w-[175px] flex-1 rounded-[3px] border border-[var(--border)] ${boxBg} px-3 py-2`}
+                          className={`min-w-[175px] flex-1 rounded-[var(--r-sm)] border border-[var(--border)] ${boxBg} px-3 py-2`}
                         >
                           <div className="flex items-center justify-between gap-1 text-[12px]">
                             <span className="truncate font-medium text-[var(--text-primary)]">
@@ -267,7 +267,7 @@ export function TopologyAuditList({
                   })}
 
                   {/* Final Targets */}
-                  <div className="min-w-[170px] flex-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
+                  <div className="min-w-[170px] flex-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
                     <div className="flex items-center justify-between text-[11.5px] text-[var(--text-muted)]">
                       <span>{lbLabel(rule.load_balance_strategy)}</span>
                       <span className="font-mono tabular">
@@ -395,7 +395,7 @@ export function TopologyAuditList({
                             }
                             className={
                               isEgress
-                                ? 'rounded-[2px] px-2 py-0.5 font-medium'
+                                ? 'rounded-[var(--r-xs)] px-2 py-0.5 font-medium'
                                 : undefined
                             }
                           >

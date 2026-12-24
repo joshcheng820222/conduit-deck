@@ -276,7 +276,7 @@ export function LiveMeshTopology({
             borderColor: 'var(--warn)',
             color: 'var(--warn-soft-fg)',
           }}
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-3.5 py-2.5 text-[12.5px]"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border px-3.5 py-2.5 text-[12.5px]"
         >
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
@@ -934,7 +934,7 @@ export function LiveMeshTopology({
                       borderColor: active ? cat.accent : 'var(--border)',
                       color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                     }}
-                    className="rounded-[2px] border px-2 py-0.5 text-[11px] font-medium cursor-pointer"
+                    className="rounded-[var(--r-xs)] border px-2 py-0.5 text-[11px] font-medium cursor-pointer"
                   >
                     {cat.label} ({cat.share_pct.toFixed(0)}%)
                   </button>

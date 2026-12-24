@@ -173,7 +173,7 @@ export function TopologyPage({
               borderColor: 'var(--border)',
               backgroundColor: 'var(--bg-surface)',
             }}
-            className="flex flex-wrap items-center gap-2.5 rounded-[3px] border px-3 py-1.5 font-mono text-[11.5px] tabular"
+            className="flex flex-wrap items-center gap-2.5 rounded-[var(--r-sm)] border px-3 py-1.5 font-mono text-[11.5px] tabular"
           >
             <span className="inline-flex items-center gap-1.5 text-[var(--text-primary)]">
               <span className="h-2 w-2 rounded-full" style={{ backgroundColor: 'var(--ok)' }} />
@@ -202,7 +202,7 @@ export function TopologyPage({
               backgroundColor: 'var(--bg-muted)',
               borderColor: 'var(--border)',
             }}
-            className="inline-flex rounded-[4px] border p-0.5 text-[12px]"
+            className="inline-flex rounded-[var(--r-md)] border p-0.5 text-[12px]"
             role="tablist"
             aria-label="拓扑视图切换"
           >
@@ -217,7 +217,7 @@ export function TopologyPage({
                 color:
                   viewMode === 'canvas' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
             >
               <Network className="h-3.5 w-3.5" strokeWidth={1.75} />
               拓扑画布
@@ -233,7 +233,7 @@ export function TopologyPage({
                 color:
                   viewMode === 'list' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer"
             >
               <List className="h-3.5 w-3.5" strokeWidth={1.75} />
               审计列表
@@ -264,7 +264,7 @@ export function TopologyPage({
                   color:
                     entryFilter === null ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
                 }}
-                className="rounded-[2px] px-2 py-0.5 font-medium transition-colors cursor-pointer"
+                className="rounded-[var(--r-xs)] px-2 py-0.5 font-medium transition-colors cursor-pointer"
               >
                 全部
               </button>
@@ -279,7 +279,7 @@ export function TopologyPage({
                       backgroundColor: active ? 'var(--accent-soft)' : 'var(--bg-muted)',
                       color: active ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
                     }}
-                    className="rounded-[2px] px-2 py-0.5 font-medium transition-colors cursor-pointer"
+                    className="rounded-[var(--r-xs)] px-2 py-0.5 font-medium transition-colors cursor-pointer"
                   >
                     {opt.label}
                   </button>
@@ -304,7 +304,7 @@ export function TopologyPage({
                       ? 'var(--ok-soft-fg)'
                       : 'var(--text-secondary)',
                 }}
-                className="rounded-[2px] px-2 py-0.5 font-medium transition-colors cursor-pointer"
+                className="rounded-[var(--r-xs)] px-2 py-0.5 font-medium transition-colors cursor-pointer"
               >
                 全部
               </button>
@@ -319,7 +319,7 @@ export function TopologyPage({
                       backgroundColor: active ? 'var(--ok-soft)' : 'var(--bg-muted)',
                       color: active ? 'var(--ok-soft-fg)' : 'var(--text-secondary)',
                     }}
-                    className="rounded-[2px] px-2 py-0.5 font-mono text-[11.5px] font-medium transition-colors cursor-pointer"
+                    className="rounded-[var(--r-xs)] px-2 py-0.5 font-mono text-[11.5px] font-medium transition-colors cursor-pointer"
                   >
                     {opt.label}
                   </button>

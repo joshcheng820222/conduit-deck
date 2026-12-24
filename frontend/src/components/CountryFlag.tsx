@@ -30,7 +30,7 @@ export function TaiwanFlagSvg({ className = '' }: { className?: string }) {
       viewBox="0 0 900 600"
       role="img"
       aria-label="台湾"
-      className={`inline-block h-[0.95em] w-[1.42em] shrink-0 rounded-[2px] align-[-0.12em] ring-1 ring-black/10 ${className}`}
+      className={`inline-block h-[0.95em] w-[1.42em] shrink-0 rounded-[var(--r-xs)] align-[-0.12em] ring-1 ring-black/10 ${className}`}
     >
       <rect width="900" height="600" fill="#FE0000" />
       <rect width="450" height="300" fill="#000095" />

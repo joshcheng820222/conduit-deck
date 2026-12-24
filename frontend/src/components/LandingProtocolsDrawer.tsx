@@ -435,7 +435,7 @@ export function LandingProtocolsDrawer({
               backgroundColor: 'var(--bg-canvas)',
               borderColor: 'var(--border)',
             }}
-            className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] border px-3 py-2.5 text-[12px]"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] border px-3 py-2.5 text-[12px]"
           >
             <div className="flex flex-wrap items-center gap-2">
               {nodeCountry && (
@@ -467,7 +467,7 @@ export function LandingProtocolsDrawer({
                 borderColor: 'var(--warn)',
                 color: 'var(--warn-soft-fg)',
               }}
-              className="flex items-start gap-2 rounded-[3px] border px-3 py-2 text-[12.5px]"
+              className="flex items-start gap-2 rounded-[var(--r-sm)] border px-3 py-2 text-[12.5px]"
             >
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
               <span>{state.error}</span>
@@ -486,7 +486,7 @@ export function LandingProtocolsDrawer({
                   ? 'var(--accent-soft-fg)'
                   : 'var(--warn-soft-fg)',
               }}
-              className="rounded-[3px] border px-3 py-2.5 text-[12.5px] space-y-1"
+              className="rounded-[var(--r-sm)] border px-3 py-2.5 text-[12.5px] space-y-1"
             >
               <div className="flex items-center justify-between gap-2 font-medium">
                 <span>
@@ -517,7 +517,7 @@ export function LandingProtocolsDrawer({
                 backgroundColor: 'var(--bg-muted)',
                 borderColor: 'var(--border)',
               }}
-              className="rounded-[3px] border px-3 py-2 text-[12px] text-[var(--text-secondary)]"
+              className="rounded-[var(--r-sm)] border px-3 py-2 text-[12px] text-[var(--text-secondary)]"
             >
               已排队等待节点首次上线自动安装：
               {state!.desired_protocols
@@ -561,7 +561,7 @@ export function LandingProtocolsDrawer({
                           : 'var(--warn)'
                         : 'var(--border)',
                     }}
-                    className="rounded-[3px] border p-3.5 space-y-3"
+                    className="rounded-[var(--r-sm)] border p-3.5 space-y-3"
                   >
                     {/* Header row */}
                     <div className="flex flex-wrap items-start justify-between gap-2">
@@ -632,7 +632,7 @@ export function LandingProtocolsDrawer({
                                   type="button"
                                   disabled={!canOperate || busyKey !== null}
                                   onClick={() => handleServiceOp(kind, 'restart')}
-                                  className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
+                                  className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
                                 >
                                   <RotateCw className="h-3 w-3" strokeWidth={1.75} />
                                   重启
@@ -641,7 +641,7 @@ export function LandingProtocolsDrawer({
                                   type="button"
                                   disabled={!canOperate || busyKey !== null}
                                   onClick={() => handleServiceOp(kind, 'stop')}
-                                  className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
+                                  className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
                                 >
                                   <Square className="h-3 w-3" strokeWidth={1.75} />
                                   停止
@@ -652,7 +652,7 @@ export function LandingProtocolsDrawer({
                                 type="button"
                                 disabled={!canOperate || busyKey !== null}
                                 onClick={() => handleServiceOp(kind, 'start')}
-                                className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--ok)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
+                                className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--ok)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
                               >
                                 <Play className="h-3 w-3" strokeWidth={1.75} />
                                 启动
@@ -662,7 +662,7 @@ export function LandingProtocolsDrawer({
                               type="button"
                               disabled={!canOperate || busyKey !== null}
                               onClick={() => handleUpdate(kind)}
-                              className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
+                              className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
                             >
                               更新
                             </button>
@@ -671,7 +671,7 @@ export function LandingProtocolsDrawer({
                                 type="button"
                                 disabled={!canOperate || busyKey !== null}
                                 onClick={handleRenewAnytlsCert}
-                                className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--ok)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
+                                className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--ok)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
                                 title="立即执行 ./ss-rust.sh anytls-renew 检查并按需续期 Let's Encrypt 证书"
                               >
                                 <RefreshCw
@@ -689,7 +689,7 @@ export function LandingProtocolsDrawer({
                                   [kind]: !prev[kind],
                                 }))
                               }
-                              className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
                             >
                               配置导出
                             </button>
@@ -699,7 +699,7 @@ export function LandingProtocolsDrawer({
                               onClick={() =>
                                 setConfirmUninstall({ protocol: kind, label: meta.label })
                               }
-                              className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] px-2 py-1 text-[11.5px] text-[var(--err)] hover:bg-[var(--err-soft)] cursor-pointer disabled:opacity-40"
+                              className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] px-2 py-1 text-[11.5px] text-[var(--err)] hover:bg-[var(--err-soft)] cursor-pointer disabled:opacity-40"
                             >
                               卸载
                             </button>
@@ -719,7 +719,7 @@ export function LandingProtocolsDrawer({
                           }}
                           className={
                             installed
-                              ? 'inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer'
+                              ? 'inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer'
                               : 'rd-btn-primary !py-1 !px-2.5 !text-[12px]'
                           }
                         >
@@ -736,7 +736,7 @@ export function LandingProtocolsDrawer({
                           backgroundColor: 'var(--bg-canvas)',
                           borderColor: 'var(--border)',
                         }}
-                        className="rounded-[3px] border p-3 space-y-3"
+                        className="rounded-[var(--r-sm)] border p-3 space-y-3"
                       >
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                           <div>
@@ -969,7 +969,7 @@ export function LandingProtocolsDrawer({
                                       borderColor: 'var(--border)',
                                       backgroundColor: 'var(--bg-muted)',
                                     }}
-                                    className="sm:col-span-2 rounded-[3px] border p-2.5 space-y-2.5"
+                                    className="sm:col-span-2 rounded-[var(--r-sm)] border p-2.5 space-y-2.5"
                                   >
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
                                       <div>
@@ -1206,7 +1206,7 @@ export function LandingProtocolsDrawer({
                           backgroundColor: 'var(--bg-canvas)',
                           borderColor: 'var(--border)',
                         }}
-                        className="rounded-[3px] border p-3 space-y-2.5"
+                        className="rounded-[var(--r-sm)] border p-3 space-y-2.5"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="text-[12px] font-medium text-[var(--text-primary)]">
@@ -1224,7 +1224,7 @@ export function LandingProtocolsDrawer({
                               type="button"
                               disabled={!canOperate || busyKey !== null}
                               onClick={handleAddWgPeer}
-                              className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
+                              className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
                             >
                               <Plus className="h-3 w-3" strokeWidth={2} />
                               新增 Peer
@@ -1242,7 +1242,7 @@ export function LandingProtocolsDrawer({
                               <div
                                 key={peer.name}
                                 style={{ borderColor: 'var(--border)' }}
-                                className="flex flex-wrap items-center justify-between gap-2 rounded-[2px] border bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px]"
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-xs)] border bg-[var(--bg-surface)] px-2.5 py-1.5 text-[12px]"
                               >
                                 <div className="font-mono">
                                   <span className="font-semibold text-[var(--text-primary)]">
@@ -1262,7 +1262,7 @@ export function LandingProtocolsDrawer({
                                     disabled={!canOperate || busyKey !== null}
                                     onClick={() => handleDelWgPeer(peer.name)}
                                     title={`删除 Peer ${peer.name}`}
-                                    className="rounded-[2px] p-1 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer disabled:opacity-40"
+                                    className="rounded-[var(--r-xs)] p-1 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer disabled:opacity-40"
                                   >
                                     <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                                   </button>
@@ -1281,7 +1281,7 @@ export function LandingProtocolsDrawer({
                           backgroundColor: 'var(--bg-canvas)',
                           borderColor: 'var(--border)',
                         }}
-                        className="rounded-[3px] border p-3 space-y-2.5"
+                        className="rounded-[var(--r-sm)] border p-3 space-y-2.5"
                       >
                         <div className="text-[11.5px] text-[var(--text-muted)]">
                           {node.role === 'overseas_direct'
@@ -1296,7 +1296,7 @@ export function LandingProtocolsDrawer({
                               </span>
                               <CopyButton value={configs.uri} label="复制 URI" />
                             </div>
-                            <pre className="overflow-x-auto rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
+                            <pre className="overflow-x-auto rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
                               {configs.uri}
                             </pre>
                           </div>
@@ -1309,7 +1309,7 @@ export function LandingProtocolsDrawer({
                               </span>
                               <CopyButton value={configs.surge} label="复制 Surge" />
                             </div>
-                            <pre className="overflow-x-auto rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
+                            <pre className="overflow-x-auto rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
                               {configs.surge}
                             </pre>
                           </div>
@@ -1322,7 +1322,7 @@ export function LandingProtocolsDrawer({
                               </span>
                               <CopyButton value={configs.clash} label="复制 Clash" />
                             </div>
-                            <pre className="overflow-x-auto rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
+                            <pre className="overflow-x-auto rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
                               {configs.clash}
                             </pre>
                           </div>
@@ -1335,7 +1335,7 @@ export function LandingProtocolsDrawer({
                               </span>
                               <CopyButton value={configs.singbox} label="复制 JSON" />
                             </div>
-                            <pre className="overflow-x-auto rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
+                            <pre className="overflow-x-auto rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] p-2 font-mono text-[11px] text-[var(--text-primary)]">
                               {configs.singbox}
                             </pre>
                           </div>
@@ -1352,7 +1352,7 @@ export function LandingProtocolsDrawer({
           {lastOutput && (
             <div
               style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-canvas)' }}
-              className="rounded-[3px] border"
+              className="rounded-[var(--r-sm)] border"
             >
               <button
                 type="button"

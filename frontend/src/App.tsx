@@ -1,19 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Compass,
   GitBranch,
-  LogOut,
   Menu,
-  Monitor,
-  Moon,
   Radio,
   Route,
   Send,
   Server,
-  Settings,
-  Sun,
-  X,
 } from 'lucide-react';
 import { api, clearToken, getToken } from './api/client';
 import type {
@@ -33,6 +27,14 @@ import { RuleDrawer } from './components/RuleDrawer';
 import { SettingsDrawer, type ThemeMode } from './components/SettingsDrawer';
 import { SignalRayBackground, type RayMode } from './components/SignalRayBackground';
 import { SiteBrand } from './components/SiteBrand';
+import {
+  ConsoleClock,
+  RackRail,
+  RayToggle,
+  ThemeSegment,
+  splitRate,
+  type RailNavGroup,
+} from './components/shell/ConsoleShell';
 import { ToastItem, ToastViewport } from './components/ui';
 import { formatMbps } from './utils/format';
 import { LoginPage } from './pages/LoginPage';
@@ -53,19 +55,37 @@ type Tab =
   | 'flow'
   | 'telegram';
 
-const NAV_ITEMS: {
-  key: Tab;
-  label: string;
-  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
-}[] = [
-  { key: 'overview', label: '总览', icon: Activity },
-  { key: 'nodes', label: '节点管理', icon: Server },
-  { key: 'rules', label: '专线规则', icon: Route },
-  { key: 'looking_glass', label: 'Looking Glass', icon: Compass },
-  { key: 'topology', label: '链路拓扑', icon: GitBranch },
-  { key: 'flow', label: '实时流量', icon: Radio },
-  { key: 'telegram', label: 'Telegram 通知', icon: Send },
+const NAV_GROUPS: RailNavGroup<Tab>[] = [
+  {
+    id: 'monitor',
+    label: 'Monitor · 监控',
+    items: [
+      { key: 'overview', label: '总览', code: '01', icon: Activity },
+      { key: 'flow', label: '实时流量', code: '02', icon: Radio },
+      { key: 'topology', label: '链路拓扑', code: '03', icon: GitBranch },
+    ],
+  },
+  {
+    id: 'fabric',
+    label: 'Fabric · 资源',
+    items: [
+      { key: 'nodes', label: '节点管理', code: '04', icon: Server },
+      { key: 'rules', label: '专线规则', code: '05', icon: Route },
+    ],
+  },
+  {
+    id: 'tools',
+    label: 'Tools · 工具',
+    items: [
+      { key: 'looking_glass', label: 'Looking Glass', code: '06', icon: Compass },
+      { key: 'telegram', label: 'Telegram 通知', code: '07', icon: Send },
+    ],
+  },
 ];
+
+const NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
+
+const HISTORY_LEN = 40;
 
 const RAY_CYCLE: RayMode[] = ['normal', 'subtle', 'paused'];
 const RAY_LABELS: Record<RayMode, string> = {
@@ -107,6 +127,7 @@ export default function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [liveTraffic, setLiveTraffic] = useState<LiveTrafficResponse | null>(null);
   const [liveMesh, setLiveMesh] = useState<LiveMeshSnapshotResponse | null>(null);
+  const [trafficHistory, setTrafficHistory] = useState<{ down: number; up: number }[]>([]);
   const [loading, setLoading] = useState(false);
 
   const [nodeDrawerOpen, setNodeDrawerOpen] = useState(false);
@@ -213,6 +234,9 @@ export default function App() {
     try {
       const res = await api.liveTraffic();
       setLiveTraffic(res);
+      setTrafficHistory((prev) =>
+        [...prev, { down: res.total_download_bps, up: res.total_upload_bps }].slice(-HISTORY_LEN),
+      );
     } catch {
       // Keep previous sample on transient poll failure
     }
@@ -329,6 +353,14 @@ export default function App() {
     setRayMode(RAY_CYCLE[(idx + 1) % RAY_CYCLE.length]);
   };
 
+  const logout = () => {
+    clearToken();
+    setAuthed(false);
+    setOverview(null);
+    setLiveTraffic(null);
+    setFullscreenFlow(false);
+  };
+
   const renderNavMeta = (key: Tab) => {
     if (key === 'overview' && offlineNodesCount > 0) {
       return (
@@ -336,24 +368,28 @@ export default function App() {
           style={{
             backgroundColor: 'var(--err-soft)',
             color: 'var(--err-soft-fg)',
+            borderColor: 'color-mix(in srgb, var(--err) 30%, transparent)',
           }}
-          className="rounded-[2px] px-1.5 py-0.5 font-mono text-[10.5px] font-medium"
+          className="inline-flex h-[18px] items-center gap-1 rounded-[var(--r-xs)] border px-1.5 font-mono text-[10px] font-medium"
         >
+          <span className="rd-led is-err is-pulse" style={{ width: 5, height: 5 }} />
           {offlineNodesCount} 离线
         </span>
       );
     }
     if (key === 'rules' && overview) {
       return (
-        <span className="font-mono text-[11px] text-[var(--text-muted)]">
+        <span className="font-mono text-[10.5px] tabular text-[var(--text-muted)]">
           {overview.total_rules}
         </span>
       );
     }
     if (key === 'nodes' && overview) {
       return (
-        <span className="font-mono text-[11px] text-[var(--text-muted)]">
-          {overview.online_nodes}/{overview.total_nodes}
+        <span className="font-mono text-[10.5px] tabular text-[var(--text-muted)]">
+          <span className="text-[var(--text-secondary)]">{overview.online_nodes}</span>
+          <span className="text-[var(--text-faint)]">/</span>
+          {overview.total_nodes}
         </span>
       );
     }
@@ -366,7 +402,7 @@ export default function App() {
               backgroundColor: 'var(--ok-soft)',
               color: 'var(--ok-soft-fg)',
             }}
-            className="rounded-[2px] px-1.5 py-0.5 font-mono text-[10px] font-medium"
+            className="inline-flex h-[18px] items-center rounded-[var(--r-xs)] px-1.5 font-mono text-[9.5px] font-medium tabular"
           >
             {formatMbps(total)}
           </span>
@@ -376,249 +412,196 @@ export default function App() {
     return null;
   };
 
-  const sidebarContent = (
-    <div className="flex h-full flex-col justify-between px-3 py-4">
-      <div className="space-y-4">
-        <div className="flex items-center justify-between px-2 lg:hidden">
-          <SiteBrand
-            siteTitle={siteSettings.site_title}
-            logoDataUrl={siteSettings.logo_data_url}
-          />
-          <button
-            type="button"
-            onClick={() => setMobileNavOpen(false)}
-            aria-label="关闭导航"
-            className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] cursor-pointer"
-          >
-            <X className="h-4 w-4" strokeWidth={1.75} />
-          </button>
-        </div>
-
-        <nav className="space-y-1" aria-label="主导航">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => {
-                  setTab(item.key);
-                  setMobileNavOpen(false);
-                }}
-                style={{
-                  backgroundColor: active ? 'var(--bg-surface-solid)' : 'transparent',
-                  borderColor: active ? 'var(--border)' : 'transparent',
-                  borderLeftColor: active ? 'var(--accent)' : 'transparent',
-                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                }}
-                className="flex w-full items-center justify-between rounded-[2px] border border-l-[3px] px-2.5 py-2 text-[13px] font-medium transition-colors hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <span className="flex items-center gap-2.5">
-                  <Icon
-                    className={`h-4 w-4 ${active ? 'text-[var(--accent-text)]' : ''}`}
-                    strokeWidth={1.75}
-                  />
-                  <span>{item.label}</span>
-                </span>
-                <span className="flex items-center gap-1.5">
-                  {renderNavMeta(item.key)}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
-      </div>
-
-      <div
-        style={{ borderColor: 'var(--border)' }}
-        className="space-y-1 border-t pt-3"
-      >
-        <button
-          type="button"
-          onClick={() => {
-            setSettingsOpen(true);
-            setMobileNavOpen(false);
-          }}
-          className="flex w-full items-center gap-2.5 rounded-[3px] px-2.5 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-        >
-          <Settings className="h-4 w-4" strokeWidth={1.75} />
-          <span>系统设置</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            clearToken();
-            setAuthed(false);
-            setOverview(null);
-            setLiveTraffic(null);
-            setFullscreenFlow(false);
-          }}
-          className="flex w-full items-center gap-2.5 rounded-[3px] px-2.5 py-2 text-[13px] font-medium text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
-        >
-          <LogOut className="h-4 w-4" strokeWidth={1.75} />
-          <span>退出登录</span>
-        </button>
-      </div>
-    </div>
-  );
-
   const isFullscreenFlow = tab === 'flow' && fullscreenFlow;
+  const activeNav = NAV_ITEMS.find((item) => item.key === tab) ?? NAV_ITEMS[0];
+  const activeGroup = NAV_GROUPS.find((g) => g.items.some((i) => i.key === tab)) ?? NAV_GROUPS[0];
+  const downBps = liveTraffic?.total_download_bps ?? 0;
+  const upBps = liveTraffic?.total_upload_bps ?? 0;
+  const [downNum, downUnit] = splitRate(downBps);
+  const [upNum, upUnit] = splitRate(upBps);
+  const activeFlow = downBps + upBps > 0;
+  const fleetTone = !overview || overview.total_nodes === 0
+    ? 'is-idle'
+    : offlineNodesCount === 0
+      ? 'is-ok'
+      : offlineNodesCount >= overview.total_nodes
+        ? 'is-err'
+        : 'is-warn';
+
+  const rail = (onClose?: () => void) => (
+    <RackRail
+      groups={NAV_GROUPS}
+      active={tab}
+      onSelect={(key) => {
+        setTab(key);
+        setMobileNavOpen(false);
+      }}
+      renderMeta={renderNavMeta}
+      siteTitle={siteSettings.site_title}
+      logoDataUrl={siteSettings.logo_data_url}
+      samples={trafficHistory}
+      downBps={downBps}
+      upBps={upBps}
+      onOpenSettings={() => {
+        setSettingsOpen(true);
+        setMobileNavOpen(false);
+      }}
+      onLogout={logout}
+      onClose={onClose}
+    />
+  );
 
   return (
     <div className="relative min-h-screen">
       <SignalRayBackground theme={resolvedTheme} mode={rayMode} />
 
-      <div className="relative z-10 flex min-h-screen flex-col">
-        {/* Slim Precision Top Masthead */}
+      <div className="relative z-10 flex min-h-screen">
+        {/* Desktop floating rack rail */}
         {!isFullscreenFlow && (
-          <header
-            style={{
-              backgroundColor: 'var(--bg-sidebar)',
-              borderColor: 'var(--border)',
-            }}
-            className="sticky top-0 z-30 flex h-12 shrink-0 items-center justify-between gap-3 border-b px-4 backdrop-blur-md"
-          >
-            <div className="flex min-w-0 items-center gap-2.5">
-              <button
-                type="button"
-                onClick={() => setMobileNavOpen(true)}
-                aria-label="打开导航"
-                className="lg:hidden rounded-[3px] p-1.5 text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
-              >
-                <Menu className="h-4 w-4" strokeWidth={1.75} />
-              </button>
-              <SiteBrand
-                siteTitle={siteSettings.site_title}
-                logoDataUrl={siteSettings.logo_data_url}
-              />
-            </div>
-
-            <div className="flex items-center gap-2">
-              {(() => {
-                const down = liveTraffic?.total_download_bps ?? 0;
-                const up = liveTraffic?.total_upload_bps ?? 0;
-                const activeFlow = down + up > 0;
-                return (
-                  <button
-                    type="button"
-                    onClick={() => setTab('flow')}
-                    title="查看实时流量详情"
-                    className="hidden sm:inline-flex h-8 items-center gap-2 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 font-mono text-[11.5px] tabular whitespace-nowrap hover:border-[var(--border-strong)] transition-colors cursor-pointer"
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${activeFlow ? 'rd-pulse-dot' : ''}`}
-                      style={{
-                        backgroundColor: activeFlow ? 'var(--ok)' : 'var(--text-muted)',
-                      }}
-                    />
-                    <span
-                      className="font-medium"
-                      style={{
-                        color: down > 0 ? 'var(--ok)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      ↓ {formatMbps(down)}
-                    </span>
-                    <span
-                      className="font-medium"
-                      style={{
-                        color: up > 0 ? 'var(--accent-text)' : 'var(--text-secondary)',
-                      }}
-                    >
-                      ↑ {formatMbps(up)}
-                    </span>
-                  </button>
-                );
-              })()}
-
+          <aside className="hidden w-[256px] shrink-0 lg:block">
+            <div className="sticky top-0 h-screen p-3 pr-0">
               <div
-                style={{
-                  backgroundColor: 'var(--bg-muted)',
-                  borderColor: 'var(--border)',
-                }}
-                className="hidden sm:inline-flex items-center rounded-[4px] border p-0.5 text-[11.5px]"
-                role="group"
-                aria-label="主题切换"
+                className="rd-surface h-full overflow-hidden"
+                style={{ borderRadius: 'var(--r-xl)' }}
               >
-                {(
-                  [
-                    { id: 'light', label: '白天', icon: Sun },
-                    { id: 'system', label: '自动', icon: Monitor },
-                    { id: 'dark', label: '晚上', icon: Moon },
-                  ] as const
-                ).map((item) => {
-                  const Icon = item.icon;
-                  const active = themeMode === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setThemeMode(item.id)}
-                      style={{
-                        backgroundColor: active ? 'var(--bg-surface-solid)' : 'transparent',
-                        color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
-                      }}
-                      className="inline-flex items-center gap-1 rounded-[2px] px-2 py-1 font-medium transition-colors cursor-pointer"
-                    >
-                      <Icon className="h-3 w-3" strokeWidth={1.75} />
-                      <span>{item.label}</span>
-                    </button>
-                  );
-                })}
+                {rail()}
               </div>
-
-              <button
-                type="button"
-                onClick={cycleRayMode}
-                title="切换背景转发射线显示强度"
-                className="hidden md:inline-flex h-8 items-center gap-1.5 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <span
-                  style={{
-                    backgroundColor:
-                      rayMode === 'paused' ? 'var(--text-muted)' : 'var(--accent)',
-                  }}
-                  className="h-1.5 w-1.5 rounded-full"
-                />
-                <span>{RAY_LABELS[rayMode]}</span>
-              </button>
             </div>
-          </header>
+          </aside>
         )}
 
-        <div className="flex flex-1 min-h-0">
-          {/* Desktop sidebar */}
-          {!isFullscreenFlow && (
+        {/* Mobile drawer nav */}
+        {!isFullscreenFlow && mobileNavOpen && (
+          <div className="fixed inset-0 z-50 flex lg:hidden">
+            <div className="fixed inset-0 rd-scrim" onClick={() => setMobileNavOpen(false)} />
             <aside
+              className="relative z-10 m-2 h-[calc(100%-1rem)] w-[272px] overflow-hidden rd-surface"
               style={{
-                backgroundColor: 'var(--bg-sidebar)',
-                borderColor: 'var(--border)',
+                borderRadius: 'var(--r-xl)',
+                backgroundColor: 'var(--bg-surface-solid)',
+                animation: 'rd-fade-in 200ms ease',
               }}
-              className="hidden lg:block w-[212px] shrink-0 border-r backdrop-blur-md"
             >
-              <div className="sticky top-12 h-[calc(100vh-5.25rem)]">{sidebarContent}</div>
+              {rail(() => setMobileNavOpen(false))}
             </aside>
-          )}
+          </div>
+        )}
 
-          {/* Mobile drawer nav */}
-          {!isFullscreenFlow && mobileNavOpen && (
-            <div className="fixed inset-0 z-50 flex lg:hidden">
-              <div
-                className="fixed inset-0 bg-black/45"
-                onClick={() => setMobileNavOpen(false)}
-              />
-              <aside
-                style={{
-                  backgroundColor: 'var(--bg-surface-solid)',
-                  borderColor: 'var(--border)',
-                }}
-                className="relative z-10 h-full w-[240px] border-r"
-              >
-                {sidebarContent}
-              </aside>
-            </div>
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Glass masthead with live telemetry strip */}
+          {!isFullscreenFlow && (
+            <header
+              className="sticky top-0 z-30 flex h-[60px] shrink-0 items-center justify-between gap-3 px-4 sm:px-6 lg:px-8"
+              style={{
+                background:
+                  'linear-gradient(180deg, color-mix(in srgb, var(--bg-canvas) 88%, transparent) 0%, color-mix(in srgb, var(--bg-canvas) 70%, transparent) 100%)',
+                backdropFilter: 'blur(18px) saturate(150%)',
+                WebkitBackdropFilter: 'blur(18px) saturate(150%)',
+              }}
+            >
+              <div className="rd-hairline pointer-events-none absolute inset-x-4 bottom-0 sm:inset-x-6 lg:inset-x-8" />
+
+              <div className="flex min-w-0 items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setMobileNavOpen(true)}
+                  aria-label="打开导航"
+                  className="rd-btn-icon lg:hidden"
+                >
+                  <Menu className="h-4 w-4" strokeWidth={1.75} />
+                </button>
+                <div className="min-w-0 lg:hidden">
+                  <SiteBrand
+                    siteTitle={siteSettings.site_title}
+                    logoDataUrl={siteSettings.logo_data_url}
+                  />
+                </div>
+                {/* Breadcrumb */}
+                <div className="hidden min-w-0 lg:block">
+                  <div className="flex items-center gap-2 font-mono text-[9.5px] font-medium uppercase tracking-[0.16em] text-[var(--text-muted)]">
+                    <span>{activeGroup.label.split(' · ')[0]}</span>
+                    <span className="text-[var(--text-faint)]">/</span>
+                    <span className="text-[var(--text-secondary)]">{activeNav.code}</span>
+                  </div>
+                  <div className="mt-0.5 truncate text-[14px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                    {activeNav.label}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {/* Telemetry readout well */}
+                <button
+                  type="button"
+                  onClick={() => setTab('flow')}
+                  title="查看实时流量详情"
+                  className="rd-well hidden h-9 items-center gap-0 px-1 sm:inline-flex cursor-pointer transition-[border-color] hover:border-[var(--border-strong)]"
+                >
+                  <span className="flex items-center gap-2 px-2.5">
+                    <span className={`rd-led ${activeFlow ? 'is-ok is-pulse' : 'is-idle'}`} />
+                    <span className="font-mono text-[9.5px] tracking-[0.14em] text-[var(--text-muted)]">
+                      LIVE
+                    </span>
+                  </span>
+                  <span className="h-4 w-px bg-[var(--border)]" />
+                  <span className="flex items-baseline gap-1 px-2.5 whitespace-nowrap">
+                    <span className="font-mono text-[10px] text-[var(--text-muted)]">↓</span>
+                    <span
+                      className="rd-metric text-[13px]"
+                      style={{ color: downBps > 0 ? 'var(--ok)' : 'var(--text-secondary)' }}
+                    >
+                      {downNum}
+                    </span>
+                    <span className="rd-metric-unit text-[9.5px]">{downUnit}</span>
+                  </span>
+                  <span className="h-4 w-px bg-[var(--border)]" />
+                  <span className="flex items-baseline gap-1 px-2.5 whitespace-nowrap">
+                    <span className="font-mono text-[10px] text-[var(--text-muted)]">↑</span>
+                    <span
+                      className="rd-metric text-[13px]"
+                      style={{ color: upBps > 0 ? 'var(--accent-text)' : 'var(--text-secondary)' }}
+                    >
+                      {upNum}
+                    </span>
+                    <span className="rd-metric-unit text-[9.5px]">{upUnit}</span>
+                  </span>
+                  {overview && (
+                    <>
+                      <span className="hidden h-4 w-px bg-[var(--border)] md:block" />
+                      <span className="hidden items-center gap-1.5 px-2.5 md:flex">
+                        <span className={`rd-led ${fleetTone}`} style={{ width: 6, height: 6 }} />
+                        <span className="font-mono text-[11.5px] tabular text-[var(--text-secondary)]">
+                          {overview.online_nodes}
+                          <span className="text-[var(--text-faint)]">/{overview.total_nodes}</span>
+                        </span>
+                        <span className="font-mono text-[9.5px] tracking-[0.1em] text-[var(--text-muted)]">
+                          NODES
+                        </span>
+                      </span>
+                    </>
+                  )}
+                  <span className="hidden h-4 w-px bg-[var(--border)] xl:block" />
+                  <span className="hidden px-2.5 xl:inline">
+                    <ConsoleClock />
+                  </span>
+                </button>
+
+                <ThemeSegment
+                  themeMode={themeMode}
+                  onChange={setThemeMode}
+                  showLabels={false}
+                  className="hidden sm:inline-flex"
+                />
+
+                <span className="hidden md:inline-flex">
+                  <RayToggle
+                    rayMode={rayMode}
+                    label={RAY_LABELS[rayMode]}
+                    onCycle={cycleRayMode}
+                  />
+                </span>
+              </div>
+            </header>
           )}
 
           {/* Main area */}
@@ -626,9 +609,10 @@ export default function App() {
             className={
               isFullscreenFlow
                 ? 'w-full min-w-0 flex-1 px-4 py-4 sm:px-6'
-                : 'w-full min-w-0 flex-1 px-4 py-6 sm:px-6 lg:px-8'
+                : 'mx-auto w-full min-w-0 max-w-[1720px] flex-1 px-4 pb-10 pt-6 sm:px-6 lg:px-8 lg:pt-7'
             }
           >
+            <div key={tab} style={{ animation: 'rd-fade-in 260ms ease' }}>
             {tab === 'overview' && (
               <OverviewPage
                 data={overview}
@@ -708,20 +692,22 @@ export default function App() {
               />
             )}
             {tab === 'telegram' && <TelegramPage onNotify={notify} />}
+            </div>
           </main>
-        </div>
 
-        {!isFullscreenFlow && (
-          <footer
-            style={{
-              backgroundColor: 'var(--bg-sidebar)',
-              borderColor: 'var(--border)',
-            }}
-            className="flex h-9 shrink-0 items-center justify-center border-t px-4 text-center text-[12px] tracking-wide text-[var(--text-muted)] backdrop-blur-md"
-          >
-            Agentic Coding by Gemini 4 Orchestra | Designed by Josh Cheng
-          </footer>
-        )}
+          {!isFullscreenFlow && (
+            <footer className="relative mx-auto flex w-full max-w-[1720px] shrink-0 flex-wrap items-center justify-between gap-x-6 gap-y-1 px-4 pb-5 pt-4 sm:px-6 lg:px-8">
+              <div className="rd-hairline absolute inset-x-4 top-0 sm:inset-x-6 lg:inset-x-8" />
+              <span className="flex items-center gap-2 font-mono text-[9.5px] uppercase tracking-[0.16em] text-[var(--text-faint)]">
+                <span className={`rd-led ${fleetTone}`} style={{ width: 5, height: 5 }} />
+                ConduitDeck · Relay Control Plane
+              </span>
+              <span className="text-[11.5px] tracking-wide text-[var(--text-muted)]">
+                Agentic Coding by Gemini 4 Orchestra | Designed by Josh Cheng
+              </span>
+            </footer>
+          )}
+        </div>
       </div>
 
       <NodeDrawer

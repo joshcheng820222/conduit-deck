@@ -336,14 +336,14 @@ export function IxPairsDrawer({
             borderColor: 'var(--border)',
             backgroundColor: 'var(--bg-muted)',
           }}
-          className="flex flex-wrap items-center justify-between gap-2.5 rounded-[3px] border px-3 py-2.5"
+          className="flex flex-wrap items-center justify-between gap-2.5 rounded-[var(--r-sm)] border px-3 py-2.5"
         >
           <div
             style={{
               borderColor: 'var(--border)',
               backgroundColor: 'var(--bg-surface-solid)',
             }}
-            className="inline-flex rounded-[3px] border p-0.5 text-[12px]"
+            className="inline-flex rounded-[var(--r-sm)] border p-0.5 text-[12px]"
           >
             <button
               type="button"
@@ -353,7 +353,7 @@ export function IxPairsDrawer({
                 color:
                   viewMode === 'by_entry' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1 font-medium cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 py-1 font-medium cursor-pointer"
             >
               <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
               按前置入口 ({entryNodes.length})
@@ -366,7 +366,7 @@ export function IxPairsDrawer({
                 color:
                   viewMode === 'by_exit' ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1 font-medium cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 py-1 font-medium cursor-pointer"
             >
               <ArrowLeftRight className="h-3.5 w-3.5" strokeWidth={1.75} />
               按 IX 出口 ({exitNodes.length})
@@ -408,7 +408,7 @@ export function IxPairsDrawer({
               color: 'var(--info-soft-fg)',
               borderColor: 'var(--border)',
             }}
-            className="flex items-start justify-between gap-2 rounded-[3px] border px-3 py-2 text-[12px]"
+            className="flex items-start justify-between gap-2 rounded-[var(--r-sm)] border px-3 py-2 text-[12px]"
           >
             <span>{importNotice}</span>
             <button
@@ -428,7 +428,7 @@ export function IxPairsDrawer({
               backgroundColor: 'var(--warn-soft)',
               color: 'var(--warn-soft-fg)',
             }}
-            className="flex items-start gap-2 rounded-[3px] px-3 py-2 text-[12px]"
+            className="flex items-start gap-2 rounded-[var(--r-sm)] px-3 py-2 text-[12px]"
           >
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.9} />
             <span>
@@ -440,7 +440,7 @@ export function IxPairsDrawer({
         {entryNodes.length === 0 || exitNodes.length === 0 ? (
           <div
             style={{ borderColor: 'var(--border)' }}
-            className="rounded-[3px] border border-dashed p-6 text-center text-[12.5px] text-[var(--text-muted)]"
+            className="rounded-[var(--r-sm)] border border-dashed p-6 text-center text-[12.5px] text-[var(--text-muted)]"
           >
             {entryNodes.length === 0 && exitNodes.length === 0
               ? '还没有前置入口和 IX 出口节点，请先在节点管理中添加。'
@@ -453,7 +453,7 @@ export function IxPairsDrawer({
             {/* Left column: primary nodes */}
             <div
               style={{ borderColor: 'var(--border)' }}
-              className="flex flex-col rounded-[3px] border overflow-hidden"
+              className="flex flex-col rounded-[var(--r-sm)] border overflow-hidden"
             >
               <div
                 style={{
@@ -532,7 +532,7 @@ export function IxPairsDrawer({
             {/* Right column: secondary checkboxes */}
             <div
               style={{ borderColor: 'var(--border)' }}
-              className="flex flex-col rounded-[3px] border overflow-hidden"
+              className="flex flex-col rounded-[var(--r-sm)] border overflow-hidden"
             >
               {selectedNode ? (
                 <>
@@ -558,7 +558,7 @@ export function IxPairsDrawer({
                         <button
                           type="button"
                           onClick={selectAllFiltered}
-                          className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                         >
                           <CheckSquare className="h-3 w-3" />
                           全选
@@ -566,7 +566,7 @@ export function IxPairsDrawer({
                         <button
                           type="button"
                           onClick={clearSelectedNodePairs}
-                          className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                          className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                         >
                           <Square className="h-3 w-3" />
                           清空
@@ -610,7 +610,7 @@ export function IxPairsDrawer({
                                 : 'var(--bg-surface)',
                               borderColor: checked ? 'var(--accent)' : 'var(--border)',
                             }}
-                            className="flex items-start gap-2.5 rounded-[3px] border px-2.5 py-2 transition-colors cursor-pointer"
+                            className="flex items-start gap-2.5 rounded-[var(--r-sm)] border px-2.5 py-2 transition-colors cursor-pointer"
                           >
                             <input
                               type="checkbox"

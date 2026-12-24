@@ -43,7 +43,7 @@ function renderRouteRow(
         borderColor: 'var(--border)',
         backgroundColor: 'var(--bg-canvas)',
       }}
-      className="rounded-[3px] border px-3 py-2.5 space-y-1.5"
+      className="rounded-[var(--r-sm)] border px-3 py-2.5 space-y-1.5"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
@@ -68,7 +68,7 @@ function renderRouteRow(
           <button
             type="button"
             onClick={() => onEditRule(route.rule)}
-            className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            className="rounded-[var(--r-sm)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
             title="编辑规则"
           >
             <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -84,7 +84,7 @@ function renderRouteRow(
             )}
             <ArrowRight className="h-3 w-3 text-[var(--text-muted)]" strokeWidth={1.75} />
             <span
-              className="rounded-[2px] px-1.5 py-0.5 text-[11px]"
+              className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11px]"
               style={{
                 backgroundColor: 'var(--bg-muted)',
                 color: latencyStatusTextColor(hop.latency.status),
@@ -137,7 +137,7 @@ function EdgeInspectorBody({
 
       {/* Metrics grid */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-        <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5">
+        <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5">
           <div className="text-[11px] text-[var(--text-muted)]">最新 RTT</div>
           <div
             className="mt-0.5 font-mono text-[15px] font-semibold tabular"
@@ -146,13 +146,13 @@ function EdgeInspectorBody({
             {formatLatencyMs(lat.lastMs)}
           </div>
         </div>
-        <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5">
+        <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5">
           <div className="text-[11px] text-[var(--text-muted)]">滑动均值 (60s)</div>
           <div className="mt-0.5 font-mono text-[15px] font-semibold tabular text-[var(--text-primary)]">
             {formatLatencyMs(lat.avgMs)}
           </div>
         </div>
-        <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5">
+        <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5">
           <div className="text-[11px] text-[var(--text-muted)]">丢包率</div>
           <div
             className="mt-0.5 font-mono text-[15px] font-semibold tabular"
@@ -168,7 +168,7 @@ function EdgeInspectorBody({
             {lat.samples > 0 ? `${lat.lossPct.toFixed(1)}%` : '—'}
           </div>
         </div>
-        <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5">
+        <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5">
           <div className="text-[11px] text-[var(--text-muted)]">实时带宽 / 样本</div>
           <div className="mt-0.5 font-mono text-[12px] font-medium tabular text-[var(--text-primary)]">
             {hasTraffic
@@ -212,7 +212,7 @@ function EdgeInspectorBody({
         <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
           经过此跳的规则 ({edge.perRuleLatencies.length})
         </h3>
-        <div className="divide-y divide-[var(--border)] rounded-[4px] border border-[var(--border)] bg-[var(--bg-canvas)]">
+        <div className="divide-y divide-[var(--border)] rounded-[var(--r-md)] border border-[var(--border)] bg-[var(--bg-canvas)]">
           {edge.perRuleLatencies.map((item) => (
             <div
               key={item.rule.id}
@@ -299,7 +299,7 @@ function NodeInspectorBody({
           </div>
 
           <div className="grid grid-cols-2 gap-2.5">
-            <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
+            <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
               <div className="text-[11px] text-[var(--text-muted)]">公网 / 内网 IP</div>
               <div className="mt-0.5 font-mono text-[12px] text-[var(--text-primary)] break-all">
                 {nv.public_ip || '—'}
@@ -310,7 +310,7 @@ function NodeInspectorBody({
                 </div>
               )}
             </div>
-            <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
+            <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2">
               <div className="text-[11px] text-[var(--text-muted)]">负载 / 运行</div>
               <div className="mt-0.5 font-mono text-[12px] text-[var(--text-primary)] tabular">
                 CPU {nv.cpu_usage !== null ? `${nv.cpu_usage.toFixed(0)}%` : '—'} · 内存{' '}
@@ -334,7 +334,7 @@ function NodeInspectorBody({
                     ? 'var(--err-soft-fg)'
                     : 'var(--warn-soft-fg)',
               }}
-              className="rounded-[3px] px-3 py-2.5 text-[12px] space-y-1"
+              className="rounded-[var(--r-sm)] px-3 py-2.5 text-[12px] space-y-1"
             >
               <div className="flex items-center gap-1.5 font-semibold">
                 <ShieldAlert className="h-4 w-4 shrink-0" strokeWidth={1.75} />
@@ -347,7 +347,7 @@ function NodeInspectorBody({
           )}
         </>
       ) : (
-        <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5 space-y-1">
+        <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)] px-3 py-2.5 space-y-1">
           <div className="flex items-center justify-between gap-2">
             <span className="font-mono text-[14px] font-semibold text-[var(--text-primary)]">
               {node.title}
@@ -378,7 +378,7 @@ function NodeInspectorBody({
               <h3 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                 入站跳延迟 ({inboundEdges.length})
               </h3>
-              <div className="divide-y divide-[var(--border)] rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)]">
+              <div className="divide-y divide-[var(--border)] rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)]">
                 {inboundEdges.map((e) => {
                   const src = model.nodeById.get(e.sourceId);
                   return (
@@ -414,7 +414,7 @@ function NodeInspectorBody({
               <h3 className="text-[12.5px] font-semibold text-[var(--text-primary)]">
                 出站跳延迟 ({outboundEdges.length})
               </h3>
-              <div className="divide-y divide-[var(--border)] rounded-[3px] border border-[var(--border)] bg-[var(--bg-canvas)]">
+              <div className="divide-y divide-[var(--border)] rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-canvas)]">
                 {outboundEdges.map((e) => {
                   const dst = model.nodeById.get(e.targetId);
                   return (
@@ -453,7 +453,7 @@ function NodeInspectorBody({
           经过本节点的端到端链路 ({relatedRoutes.length})
         </h3>
         {relatedRoutes.length === 0 ? (
-          <div className="rounded-[3px] border border-dashed border-[var(--border)] px-3 py-4 text-center text-[12px] text-[var(--text-muted)]">
+          <div className="rounded-[var(--r-sm)] border border-dashed border-[var(--border)] px-3 py-4 text-center text-[12px] text-[var(--text-muted)]">
             当前筛选范围内无关联规则
           </div>
         ) : (

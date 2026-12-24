@@ -244,7 +244,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
         className={`flex flex-col overflow-hidden border border-[#393939] bg-[#161616] shadow-2xl ${
           fullscreen
             ? 'h-full w-full rounded-none'
-            : 'h-[82vh] w-full max-w-5xl rounded-[4px]'
+            : 'h-[82vh] w-full max-w-5xl rounded-[var(--r-md)]'
         }`}
       >
         {/* Terminal Header */}
@@ -258,7 +258,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
             <span className="truncate text-[13.5px] font-semibold">
               {node.name}
             </span>
-            <span className="hidden sm:inline rounded-[2px] border border-[#393939] bg-[#161616] px-2 py-0.5 font-mono text-[11px] text-[#c6c6c6]">
+            <span className="hidden sm:inline rounded-[var(--r-xs)] border border-[#393939] bg-[#161616] px-2 py-0.5 font-mono text-[11px] text-[#c6c6c6]">
               {node.public_ip || node.private_ip || '无接入 IP'}
             </span>
             <span className="truncate font-mono text-[11.5px] text-[#a8a8a8]">
@@ -270,7 +270,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
             <button
               type="button"
               onClick={() => setConnSeq((s) => s + 1)}
-              className="inline-flex items-center gap-1 rounded-[3px] border border-[#525252] bg-[#161616] px-2.5 py-1 text-[12px] text-[#c6c6c6] hover:bg-[#393939] hover:text-[#ffffff] cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[#525252] bg-[#161616] px-2.5 py-1 text-[12px] text-[#c6c6c6] hover:bg-[#393939] hover:text-[#ffffff] cursor-pointer"
             >
               <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
               重连
@@ -279,7 +279,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
               type="button"
               onClick={() => setFullscreen((prev) => !prev)}
               aria-label={fullscreen ? '还原窗口' : '全屏终端'}
-              className="rounded-[3px] border border-[#525252] bg-[#161616] p-1.5 text-[#c6c6c6] hover:bg-[#393939] hover:text-[#ffffff] cursor-pointer"
+              className="rounded-[var(--r-sm)] border border-[#525252] bg-[#161616] p-1.5 text-[#c6c6c6] hover:bg-[#393939] hover:text-[#ffffff] cursor-pointer"
             >
               {fullscreen ? (
                 <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -291,7 +291,7 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
               type="button"
               onClick={onClose}
               aria-label="关闭终端"
-              className="rounded-[3px] border border-[#525252] bg-[#161616] p-1.5 text-[#c6c6c6] hover:bg-[#da1e28]/25 hover:border-[#fa4d56] hover:text-[#ffb3b8] cursor-pointer"
+              className="rounded-[var(--r-sm)] border border-[#525252] bg-[#161616] p-1.5 text-[#c6c6c6] hover:bg-[#da1e28]/25 hover:border-[#fa4d56] hover:text-[#ffb3b8] cursor-pointer"
             >
               <X className="h-3.5 w-3.5" strokeWidth={1.75} />
             </button>

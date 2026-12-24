@@ -18,14 +18,20 @@ function brandMonogram(title: string): string {
   return trimmed.slice(0, 2).toUpperCase();
 }
 
+/**
+ * Brand plate: a machined badge (logo or engraved monogram) with a power LED,
+ * paired with the site title and an optional mono model line.
+ */
 export function SiteBrand({
   siteTitle,
   logoDataUrl,
   size = 'sm',
+  subtitle,
 }: {
   siteTitle: string;
   logoDataUrl?: string;
-  size?: 'sm' | 'md';
+  size?: 'sm' | 'md' | 'lg';
+  subtitle?: string;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -34,38 +40,78 @@ export function SiteBrand({
   }, [logoDataUrl]);
 
   const title = siteTitle.trim() || 'ConduitDeck';
-  const boxSize = size === 'md' ? 'h-7 w-7' : 'h-6 w-6';
-  const textSize = size === 'md' ? 'text-[16px]' : 'text-[14px]';
   const cleanLogo = (logoDataUrl || '').trim();
 
+  const plate = size === 'lg' ? 44 : size === 'md' ? 34 : 30;
+  const monoSize = size === 'lg' ? 15 : size === 'md' ? 12.5 : 11.5;
+  const titleSize = size === 'lg' ? 'text-[20px]' : size === 'md' ? 'text-[15.5px]' : 'text-[14px]';
+
   return (
-    <div className="flex min-w-0 items-center gap-2.5">
-      {cleanLogo && !imgFailed ? (
-        <img
-          src={cleanLogo}
-          alt={title}
-          onError={() => setImgFailed(true)}
-          className={`${boxSize} shrink-0 rounded-[3px] object-contain border border-[var(--border)] bg-[var(--bg-surface-solid)]`}
-        />
-      ) : (
-        <div
-          aria-hidden="true"
-          style={{
-            backgroundColor: 'var(--accent)',
-            color: 'var(--accent-fg)',
-          }}
-          className={`${boxSize} shrink-0 rounded-[3px] flex items-center justify-center font-mono ${
-            size === 'md' ? 'text-[12px]' : 'text-[11px]'
-          } font-bold tracking-tight leading-none select-none`}
-        >
-          {brandMonogram(title)}
-        </div>
-      )}
-      <span
-        className={`truncate font-semibold tracking-tight text-[var(--text-primary)] ${textSize}`}
+    <div className="flex min-w-0 items-center gap-3">
+      <div
+        className="relative shrink-0"
+        style={{ width: plate, height: plate }}
       >
-        {title}
-      </span>
+        <div
+          aria-hidden={cleanLogo && !imgFailed ? undefined : true}
+          className="absolute inset-0 overflow-hidden rounded-[var(--r-md)]"
+          style={{
+            background: 'var(--key-bg)',
+            boxShadow: 'var(--key-edge)',
+          }}
+        >
+          {cleanLogo && !imgFailed ? (
+            <img
+              src={cleanLogo}
+              alt={title}
+              onError={() => setImgFailed(true)}
+              className="h-full w-full object-contain p-[3px]"
+            />
+          ) : (
+            <span
+              className="flex h-full w-full select-none items-center justify-center font-mono font-semibold leading-none tracking-[-0.04em]"
+              style={{
+                fontSize: monoSize,
+                color: 'var(--key-fg)',
+                textShadow: '0 1px 0 color-mix(in srgb, var(--key-fg) 10%, transparent)',
+              }}
+            >
+              {brandMonogram(title)}
+            </span>
+          )}
+          {/* machined top glint */}
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-1 top-0 h-px"
+            style={{
+              background: 'linear-gradient(90deg, transparent, rgba(255,255,255,0.7), transparent)',
+              opacity: 0.6,
+            }}
+          />
+        </div>
+        {/* power LED */}
+        <span
+          aria-hidden="true"
+          className="rd-led is-ok absolute -bottom-[2px] -right-[2px]"
+          style={{
+            width: 7,
+            height: 7,
+            outline: '2px solid var(--bg-surface-solid)',
+          }}
+        />
+      </div>
+      <div className="min-w-0 leading-tight">
+        <div
+          className={`truncate font-semibold tracking-[-0.022em] text-[var(--text-primary)] ${titleSize}`}
+        >
+          {title}
+        </div>
+        {subtitle && (
+          <div className="mt-[3px] truncate font-mono text-[9.5px] font-medium uppercase tracking-[0.16em] text-[var(--text-muted)]">
+            {subtitle}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

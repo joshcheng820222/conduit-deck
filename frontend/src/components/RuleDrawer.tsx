@@ -117,7 +117,7 @@ function OutboundIpPicker({
               color: value === '' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
               borderColor: value === '' ? 'var(--accent)' : 'var(--border)',
             }}
-            className="rounded-[2px] border px-2 py-0.5 text-[11px] cursor-pointer"
+            className="rounded-[var(--r-xs)] border px-2 py-0.5 text-[11px] cursor-pointer"
           >
             默认路由
           </button>
@@ -133,7 +133,7 @@ function OutboundIpPicker({
                   color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                   borderColor: active ? 'var(--accent)' : 'var(--border)',
                 }}
-                className="rounded-[2px] border px-2 py-0.5 text-[11px] font-mono cursor-pointer"
+                className="rounded-[var(--r-xs)] border px-2 py-0.5 text-[11px] font-mono cursor-pointer"
               >
                 {iface.name}: {iface.ipv4}
               </button>
@@ -196,7 +196,7 @@ function HopEndpointList({
               backgroundColor: 'var(--bg-muted)',
               borderColor: 'var(--border)',
             }}
-            className={`space-y-2.5 rounded-[3px] border p-3 ${
+            className={`space-y-2.5 rounded-[var(--r-sm)] border p-3 ${
               hop.enabled ? '' : 'opacity-70'
             }`}
           >
@@ -228,7 +228,7 @@ function HopEndpointList({
                     type="button"
                     onClick={() => onChange(hops.filter((_, i) => i !== idx))}
                     aria-label="移除该节点"
-                    className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--err)] cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--err)] cursor-pointer"
                   >
                     <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                     移除
@@ -1378,7 +1378,7 @@ export function RuleDrawer({
               color: 'var(--err-soft-fg)',
               borderColor: 'var(--err)',
             }}
-            className="rounded-[3px] border px-3 py-2 text-[13px]"
+            className="rounded-[var(--r-sm)] border px-3 py-2 text-[13px]"
           >
             {error}
           </div>
@@ -1398,7 +1398,7 @@ export function RuleDrawer({
                 borderColor: targetCountry === '' ? 'var(--accent)' : 'var(--border)',
                 color: targetCountry === '' ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
               }}
-              className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+              className="rounded-[var(--r-sm)] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
             >
               全部国家
             </button>
@@ -1414,7 +1414,7 @@ export function RuleDrawer({
                     borderColor: active ? 'var(--accent)' : 'var(--border)',
                     color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                   }}
-                  className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
                 >
                   <CountryFlag code={preset.code} flag={preset.flag} />
                   <span>{preset.name}专线</span>
@@ -1454,7 +1454,7 @@ export function RuleDrawer({
                     borderColor: active ? 'var(--accent)' : 'var(--border)',
                     color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                   }}
-                  className="rounded-[3px] border px-3 py-2 text-left transition-colors cursor-pointer"
+                  className="rounded-[var(--r-sm)] border px-3 py-2 text-left transition-colors cursor-pointer"
                 >
                   <div className="text-[13px] font-medium">{opt.title}</div>
                   <div className="mt-0.5 text-[11.5px] opacity-85">{opt.desc}</div>
@@ -1471,7 +1471,7 @@ export function RuleDrawer({
             borderColor: 'var(--border)',
             borderLeftColor: 'var(--accent)',
           }}
-          className="rounded-[2px] border border-l-[3px] px-3 py-2.5"
+          className="rounded-[var(--r-xs)] border border-l-[3px] px-3 py-2.5"
         >
           <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
             <span>转发链路预览</span>
@@ -1493,7 +1493,7 @@ export function RuleDrawer({
                     backgroundColor: 'var(--bg-surface)',
                     borderColor: 'var(--border)',
                   }}
-                  className="rounded-[2px] border px-2 py-1"
+                  className="rounded-[var(--r-xs)] border px-2 py-1"
                 >
                   <div className="font-medium text-[var(--text-primary)]">
                     {seg.label}
@@ -1515,7 +1515,7 @@ export function RuleDrawer({
               borderLeftColor: 'var(--warn)',
               color: 'var(--warn-soft-fg)',
             }}
-            className="flex items-start gap-2.5 rounded-[2px] border border-l-[3px] px-3 py-2.5 text-[12px]"
+            className="flex items-start gap-2.5 rounded-[var(--r-xs)] border border-l-[3px] px-3 py-2.5 text-[12px]"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={1.75} />
             <div className="space-y-1">
@@ -1566,7 +1566,7 @@ export function RuleDrawer({
         {/* Stage 1: Entry Hops (Parallel Listeners) */}
         <div
           style={{ borderColor: 'var(--border)', borderLeftColor: 'var(--accent)' }}
-          className="space-y-3 rounded-[3px] border border-l-[3px] p-4"
+          className="space-y-3 rounded-[var(--r-sm)] border border-l-[3px] p-4"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1585,7 +1585,7 @@ export function RuleDrawer({
                   backgroundColor: 'var(--accent-soft)',
                   color: 'var(--accent-soft-fg)',
                 }}
-                className="rounded-[2px] px-2 py-0.5 text-[11px] font-mono font-medium"
+                className="rounded-[var(--r-xs)] px-2 py-0.5 text-[11px] font-mono font-medium"
               >
                 {entryHops.length} 节点并行
               </span>
@@ -1632,7 +1632,7 @@ export function RuleDrawer({
               borderColor: 'var(--border)',
               borderLeftColor: skipIxExit ? 'var(--border-strong)' : 'var(--accent)',
             }}
-            className="space-y-3 rounded-[3px] border border-l-[3px] p-4"
+            className="space-y-3 rounded-[var(--r-sm)] border border-l-[3px] p-4"
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
@@ -1652,7 +1652,7 @@ export function RuleDrawer({
                     borderColor: skipIxExit ? 'var(--accent)' : 'var(--border)',
                     color: skipIxExit ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                   }}
-                  className="inline-flex items-center gap-1.5 rounded-[2px] border px-2 py-0.5 text-[11.5px] font-medium cursor-pointer select-none"
+                  className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] border px-2 py-0.5 text-[11.5px] font-medium cursor-pointer select-none"
                 >
                   <input
                     type="checkbox"
@@ -1674,7 +1674,7 @@ export function RuleDrawer({
                   <button
                     type="button"
                     onClick={() => onOpenIxPairs(primaryEntryIdForPairs)}
-                    className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
                   >
                     <Link2 className="h-3 w-3" strokeWidth={1.75} />
                     配置配对
@@ -1686,7 +1686,7 @@ export function RuleDrawer({
                       backgroundColor: 'var(--accent-soft)',
                       color: 'var(--accent-soft-fg)',
                     }}
-                    className="rounded-[2px] px-2 py-0.5 text-[11px] font-mono font-medium"
+                    className="rounded-[var(--r-xs)] px-2 py-0.5 text-[11px] font-mono font-medium"
                   >
                     {exitHops.length} 节点 · {lbStrategyLabel(ixLbStrategy)}
                   </span>
@@ -1700,7 +1700,7 @@ export function RuleDrawer({
                   backgroundColor: 'var(--bg-muted)',
                   borderColor: 'var(--border)',
                 }}
-                className="rounded-[3px] border px-3 py-2 text-[12px] text-[var(--text-secondary)]"
+                className="rounded-[var(--r-sm)] border px-3 py-2 text-[12px] text-[var(--text-secondary)]"
               >
                 已启用 <strong>外部 IX 出口直转</strong>：前置入口将跳过自管 IX 出口节点与配对限制，直接把流量转发到下方填写的外部 IX IP 与端口（支持多个外部 IX 地址做故障转移 / 轮询 / 智能选路）。
               </div>
@@ -1713,7 +1713,7 @@ export function RuleDrawer({
                   backgroundColor: 'var(--warn-soft)',
                   color: 'var(--warn-soft-fg)',
                 }}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] px-3 py-2 text-[12px]"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] px-3 py-2 text-[12px]"
               >
                 <span className="flex items-start gap-1.5">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.9} />
@@ -1727,7 +1727,7 @@ export function RuleDrawer({
                   <button
                     type="button"
                     onClick={() => onOpenIxPairs(primaryEntryIdForPairs)}
-                    className="shrink-0 rounded-[2px] border border-current/25 px-2 py-0.5 text-[11.5px] font-medium hover:bg-black/5 cursor-pointer"
+                    className="shrink-0 rounded-[var(--r-xs)] border border-current/25 px-2 py-0.5 text-[11.5px] font-medium hover:bg-black/5 cursor-pointer"
                   >
                     前往配对
                   </button>
@@ -1750,7 +1750,7 @@ export function RuleDrawer({
                     backgroundColor: 'var(--warn-soft)',
                     color: 'var(--warn-soft-fg)',
                   }}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] px-3 py-2 text-[12px]"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] px-3 py-2 text-[12px]"
                 >
                   <span className="flex items-start gap-1.5">
                     <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.9} />
@@ -1762,7 +1762,7 @@ export function RuleDrawer({
                     <button
                       type="button"
                       onClick={() => onOpenIxPairs(primaryEntryIdForPairs)}
-                      className="shrink-0 rounded-[2px] border border-current/25 px-2 py-0.5 text-[11.5px] font-medium hover:bg-black/5 cursor-pointer"
+                      className="shrink-0 rounded-[var(--r-xs)] border border-current/25 px-2 py-0.5 text-[11.5px] font-medium hover:bg-black/5 cursor-pointer"
                     >
                       去补充配对
                     </button>
@@ -1846,7 +1846,7 @@ export function RuleDrawer({
         {/* Optional Extra Egress Stages (0..=MAX_EXTRA_EGRESS_STAGES) */}
         <div
           style={{ borderColor: egressStages.length > 0 ? 'var(--ok)' : 'var(--border)' }}
-          className="space-y-3 rounded-[3px] border p-4 transition-colors"
+          className="space-y-3 rounded-[var(--r-sm)] border p-4 transition-colors"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1863,7 +1863,7 @@ export function RuleDrawer({
               type="button"
               onClick={handleAddEgressStage}
               disabled={egressStages.length >= MAX_EXTRA_EGRESS_STAGES}
-              className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-muted)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-text)] hover:border-[var(--accent)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
+              className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border border-[var(--border)] bg-[var(--bg-muted)] px-2.5 py-1 text-[12px] font-medium text-[var(--accent-text)] hover:border-[var(--accent)] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
             >
               <Plus className="h-3.5 w-3.5" strokeWidth={2} />
               {egressStages.length < MAX_EXTRA_EGRESS_STAGES
@@ -1908,7 +1908,7 @@ export function RuleDrawer({
                       borderLeftColor: 'var(--ok)',
                       backgroundColor: 'var(--bg-surface)',
                     }}
-                    className="space-y-3 rounded-[3px] border border-l-[3px] p-3.5"
+                    className="space-y-3 rounded-[var(--r-sm)] border border-l-[3px] p-3.5"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -1921,7 +1921,7 @@ export function RuleDrawer({
                               backgroundColor: 'var(--ok-soft)',
                               color: 'var(--ok-soft-fg)',
                             }}
-                            className="rounded-[2px] px-1.5 py-0.5 text-[10.5px] font-mono font-medium"
+                            className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[10.5px] font-mono font-medium"
                           >
                             {stage.nodes.length} 节点 · {lbStrategyLabel(stage.load_balance_strategy)}
                           </span>
@@ -2046,7 +2046,7 @@ export function RuleDrawer({
         {/* Final Targets */}
         <div
           style={{ borderColor: 'var(--border)' }}
-          className="space-y-3 rounded-[3px] border p-4"
+          className="space-y-3 rounded-[var(--r-sm)] border p-4"
         >
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">
@@ -2072,7 +2072,7 @@ export function RuleDrawer({
                 backgroundColor: 'var(--bg-surface)',
                 borderColor: 'var(--border)',
               }}
-              className="rounded-[3px] border p-2.5 space-y-2"
+              className="rounded-[var(--r-sm)] border p-2.5 space-y-2"
             >
               <div className="flex items-center justify-between gap-2 text-[11.5px]">
                 <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
@@ -2089,7 +2089,7 @@ export function RuleDrawer({
                     <div
                       key={ln.id}
                       style={{ borderColor: 'var(--border)' }}
-                      className="flex flex-wrap items-center justify-between gap-2 rounded-[2px] border bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px]"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-xs)] border bg-[var(--bg-canvas)] px-2.5 py-1.5 text-[12px]"
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)] truncate">
@@ -2135,7 +2135,7 @@ export function RuleDrawer({
                                     ? 'var(--accent-soft-fg)'
                                     : 'var(--text-primary)',
                                 }}
-                                className="inline-flex items-center gap-1 rounded-[2px] border px-2 py-0.5 font-mono text-[11px] cursor-pointer hover:opacity-90"
+                                className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border px-2 py-0.5 font-mono text-[11px] cursor-pointer hover:opacity-90"
                               >
                                 <span
                                   className="h-1.5 w-1.5 rounded-full"
@@ -2223,7 +2223,7 @@ export function RuleDrawer({
                           setTargets((prev) => prev.filter((_, i) => i !== idx))
                         }
                         aria-label="移除目标"
-                        className="rounded-[3px] p-2 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--err)] cursor-pointer"
+                        className="rounded-[var(--r-sm)] p-2 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--err)] cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                       </button>
@@ -2341,7 +2341,7 @@ export function RuleDrawer({
                     borderColor: active ? 'var(--accent)' : 'var(--border)',
                     color: active ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                   }}
-                  className="rounded-[3px] border px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer"
+                  className="rounded-[var(--r-sm)] border px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer"
                 >
                   {opt.label}
                 </button>

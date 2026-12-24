@@ -7,9 +7,9 @@ interface StickyActionBarProps {
 }
 
 /**
- * Floating sticky control dock positioned directly below the 48px masthead.
- * Detects when the bar becomes stuck during scroll via an IntersectionObserver
- * sentinel so it elevates into a crisp frosted floating toolbar.
+ * Floating sticky control dock that docks directly beneath the 60px glass
+ * masthead. An IntersectionObserver sentinel detects the stuck state so the
+ * dock lifts into an elevated machined toolbar while scrolling.
  */
 export function StickyActionBar({ children, className = '' }: StickyActionBarProps) {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -23,10 +23,10 @@ export function StickyActionBar({ children, className = '' }: StickyActionBarPro
       (entries) => {
         const entry = entries[0];
         if (!entry) return;
-        setIsStuck(!entry.isIntersecting && entry.boundingClientRect.top < 64);
+        setIsStuck(!entry.isIntersecting && entry.boundingClientRect.top < 76);
       },
       {
-        rootMargin: '-56px 0px 0px 0px',
+        rootMargin: '-68px 0px 0px 0px',
         threshold: [0, 1],
       },
     );
@@ -45,7 +45,7 @@ export function StickyActionBar({ children, className = '' }: StickyActionBarPro
       <div
         data-stuck={isStuck ? 'true' : 'false'}
         style={{ marginTop: -1 }}
-        className={`rd-sticky-dock sticky top-[56px] z-20 ${className}`}
+        className={`rd-sticky-dock sticky top-[68px] z-20 ${className}`}
       >
         {children({ isStuck, scrollToTop })}
       </div>
@@ -103,14 +103,14 @@ export function QuickSearchInput({
   return (
     <div className={`relative ${className}`}>
       <Search
-        className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
+        className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
         strokeWidth={1.75}
       />
       <input
         ref={inputRef}
         type="text"
         aria-label={ariaLabel}
-        className="rd-input h-8 pl-8 pr-7 text-[12.5px]"
+        className="rd-input h-8 pl-8.5 pr-8 text-[12.5px]"
         placeholder={placeholder}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -133,7 +133,7 @@ export function QuickSearchInput({
           }}
           aria-label="清空搜索"
           title="清空搜索 (Esc)"
-          className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-[2px] p-1 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-[var(--r-sm)] p-1 text-[var(--text-muted)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
         >
           <X className="h-3 w-3" strokeWidth={2} />
         </button>
@@ -141,11 +141,7 @@ export function QuickSearchInput({
         enableSlashShortcut && (
           <kbd
             aria-hidden="true"
-            style={{
-              borderColor: 'var(--border)',
-              backgroundColor: 'var(--bg-muted)',
-            }}
-            className="pointer-events-none hidden sm:inline-flex absolute right-2 top-1/2 -translate-y-1/2 items-center justify-center rounded-[2px] border px-1 py-0.2 font-mono text-[10px] leading-tight text-[var(--text-muted)]"
+            className="rd-kbd pointer-events-none hidden sm:inline-flex absolute right-2 top-1/2 -translate-y-1/2"
           >
             /
           </kbd>

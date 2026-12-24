@@ -358,7 +358,7 @@ export function SettingsDrawer({
                 color: 'var(--err-soft-fg)',
                 borderColor: 'var(--err)',
               }}
-              className="rounded-[3px] border px-3 py-2 text-[12.5px]"
+              className="rounded-[var(--r-sm)] border px-3 py-2 text-[12.5px]"
             >
               {brandErr}
             </div>
@@ -366,7 +366,7 @@ export function SettingsDrawer({
 
           <div
             style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-muted)' }}
-            className="flex items-center justify-between rounded-[4px] border px-3.5 py-2.5"
+            className="flex items-center justify-between rounded-[var(--r-md)] border px-3.5 py-2.5"
           >
             <SiteBrand siteTitle={titleInput} logoDataUrl={logoInput} size="md" />
             <span className="text-[11px] font-mono text-[var(--text-muted)]">实时预览</span>
@@ -422,7 +422,7 @@ export function SettingsDrawer({
                   setTitleInput('ConduitDeck');
                   setLogoInput('');
                 }}
-                className="inline-flex h-8 items-center gap-1 rounded-[3px] border border-[var(--border)] px-2.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                className="inline-flex h-8 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] px-2.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
               >
                 <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
                 恢复默认
@@ -464,7 +464,7 @@ export function SettingsDrawer({
             </div>
             <div
               style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-muted)' }}
-              className="grid grid-cols-3 gap-1 rounded-[3px] border p-1"
+              className="grid grid-cols-3 gap-1 rounded-[var(--r-sm)] border p-1"
             >
               {(
                 [
@@ -484,7 +484,7 @@ export function SettingsDrawer({
                       color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       borderColor: active ? 'var(--border)' : 'transparent',
                     }}
-                    className="rounded-[2px] border py-1.5 text-[12px] font-medium transition-colors cursor-pointer"
+                    className="rounded-[var(--r-xs)] border py-1.5 text-[12px] font-medium transition-colors cursor-pointer"
                   >
                     {opt.label}
                   </button>
@@ -499,7 +499,7 @@ export function SettingsDrawer({
             </div>
             <div
               style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-muted)' }}
-              className="grid grid-cols-3 gap-1 rounded-[3px] border p-1"
+              className="grid grid-cols-3 gap-1 rounded-[var(--r-sm)] border p-1"
             >
               {(
                 [
@@ -519,7 +519,7 @@ export function SettingsDrawer({
                       color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       borderColor: active ? 'var(--border)' : 'transparent',
                     }}
-                    className="rounded-[2px] border py-1.5 text-[12px] font-medium transition-colors cursor-pointer"
+                    className="rounded-[var(--r-xs)] border py-1.5 text-[12px] font-medium transition-colors cursor-pointer"
                   >
                     {opt.label}
                   </button>
@@ -576,7 +576,7 @@ export function SettingsDrawer({
                 color: 'var(--err-soft-fg)',
                 borderColor: 'var(--err)',
               }}
-              className="rounded-[3px] border px-3 py-2 text-[12.5px]"
+              className="rounded-[var(--r-sm)] border px-3 py-2 text-[12.5px]"
             >
               {mcpErr}
             </div>
@@ -608,7 +608,7 @@ export function SettingsDrawer({
                 borderColor: 'var(--border)',
                 backgroundColor: 'var(--bg-muted)',
               }}
-              className="space-y-3 rounded-[4px] border p-3.5"
+              className="space-y-3 rounded-[var(--r-md)] border p-3.5"
             >
               <div>
                 <div className="flex items-center justify-between mb-1">
@@ -617,7 +617,7 @@ export function SettingsDrawer({
                   </span>
                   <CopyButton value={mcpEndpointUrl} label="复制 URL" />
                 </div>
-                <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] break-all">
+                <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] break-all">
                   {mcpEndpointUrl}
                 </div>
               </div>
@@ -631,7 +631,7 @@ export function SettingsDrawer({
                     <button
                       type="button"
                       onClick={() => setShowMcpToken((v) => !v)}
-                      className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       {showMcpToken ? (
                         <EyeOff className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -644,7 +644,7 @@ export function SettingsDrawer({
                       type="button"
                       disabled={mcpBusy}
                       onClick={handleRotateMcpToken}
-                      className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
                       <span>重置</span>
@@ -652,7 +652,7 @@ export function SettingsDrawer({
                     <CopyButton value={mcpSettings.api_token} label="复制 Token" />
                   </div>
                 </div>
-                <div className="rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] break-all">
+                <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 py-1.5 font-mono text-[11.5px] text-[var(--text-primary)] break-all">
                   {showMcpToken
                     ? mcpSettings.api_token
                     : `${mcpSettings.api_token.slice(0, 8)}••••••••••••••••${mcpSettings.api_token.slice(-6)}`}
@@ -666,7 +666,7 @@ export function SettingsDrawer({
                   </span>
                   <CopyButton value={mcpConfigSnippet} label="复制 JSON" />
                 </div>
-                <pre className="overflow-x-auto rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
+                <pre className="overflow-x-auto rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5 font-mono text-[11px] leading-relaxed text-[var(--text-primary)]">
                   {mcpConfigSnippet}
                 </pre>
               </div>
@@ -704,7 +704,7 @@ export function SettingsDrawer({
                 color: 'var(--err-soft-fg)',
                 borderColor: 'var(--err)',
               }}
-              className="rounded-[3px] border px-3 py-2 text-[12.5px]"
+              className="rounded-[var(--r-sm)] border px-3 py-2 text-[12.5px]"
             >
               {acmeErr}
             </div>
@@ -774,7 +774,7 @@ export function SettingsDrawer({
               borderColor: 'var(--border)',
               backgroundColor: 'var(--bg-muted)',
             }}
-            className="space-y-2.5 rounded-[3px] border p-3"
+            className="space-y-2.5 rounded-[var(--r-sm)] border p-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="text-[12px] font-medium text-[var(--text-primary)]">
@@ -865,7 +865,7 @@ export function SettingsDrawer({
                 color: 'var(--err-soft-fg)',
                 borderColor: 'var(--err)',
               }}
-              className="rounded-[3px] border px-3 py-2 text-[12.5px]"
+              className="rounded-[var(--r-sm)] border px-3 py-2 text-[12.5px]"
             >
               {pwErr}
             </div>

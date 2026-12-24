@@ -462,7 +462,7 @@ export function TopologyCanvas({
                 backgroundColor: 'var(--bg-surface-solid)',
                 borderColor: 'var(--border)',
               }}
-              className="inline-flex rounded-[4px] border p-0.5 text-[12px]"
+              className="inline-flex rounded-[var(--r-md)] border p-0.5 text-[12px]"
             >
               <button
                 type="button"
@@ -472,7 +472,7 @@ export function TopologyCanvas({
                   color:
                     curveStyle === 'smooth' ? 'var(--text-primary)' : 'var(--text-secondary)',
                 }}
-                className="inline-flex items-center gap-1 rounded-[2px] px-2 py-1 font-medium transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[var(--r-xs)] px-2 py-1 font-medium transition-colors cursor-pointer"
               >
                 <Spline className="h-3.5 w-3.5" strokeWidth={1.75} />
                 平滑曲线
@@ -488,7 +488,7 @@ export function TopologyCanvas({
                       ? 'var(--text-primary)'
                       : 'var(--text-secondary)',
                 }}
-                className="inline-flex items-center gap-1 rounded-[2px] px-2 py-1 font-medium transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-[var(--r-xs)] px-2 py-1 font-medium transition-colors cursor-pointer"
               >
                 <GitCommitHorizontal className="h-3.5 w-3.5" strokeWidth={1.75} />
                 直角折线
@@ -504,7 +504,7 @@ export function TopologyCanvas({
                 borderColor: 'var(--border)',
                 color: showLabels ? 'var(--text-primary)' : 'var(--text-secondary)',
               }}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[3px] border px-2.5 text-[12px] font-medium transition-colors hover:border-[var(--border-strong)] cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-sm)] border px-2.5 text-[12px] font-medium transition-colors hover:border-[var(--border-strong)] cursor-pointer"
             >
               {showLabels ? (
                 <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -527,7 +527,7 @@ export function TopologyCanvas({
                     borderColor: dragMode ? 'var(--accent)' : 'var(--border)',
                     color: dragMode ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
                   }}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-[3px] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-sm)] border px-2.5 text-[12px] font-medium transition-colors cursor-pointer"
                   title="开启后可拖拽节点卡片自定义排版位置"
                 >
                   <Move className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -542,7 +542,7 @@ export function TopologyCanvas({
                       backgroundColor: 'var(--bg-surface-solid)',
                       borderColor: 'var(--border)',
                     }}
-                    className="inline-flex h-8 items-center gap-1 rounded-[3px] border px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    className="inline-flex h-8 items-center gap-1 rounded-[var(--r-sm)] border px-2.5 text-[12px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                     title="清除手动拖拽位置并恢复自动对齐"
                   >
                     <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -559,13 +559,13 @@ export function TopologyCanvas({
                   backgroundColor: 'var(--bg-surface-solid)',
                   borderColor: 'var(--border)',
                 }}
-                className="inline-flex items-center rounded-[4px] border p-0.5 font-mono text-[11.5px]"
+                className="inline-flex items-center rounded-[var(--r-md)] border p-0.5 font-mono text-[11.5px]"
               >
                 <button
                   type="button"
                   onClick={() => zoomAroundCenter(0.88)}
                   aria-label="缩小画布"
-                  className="rounded-[2px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="rounded-[var(--r-xs)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
@@ -573,7 +573,7 @@ export function TopologyCanvas({
                   type="button"
                   onClick={resetToDefaultView}
                   title="重置为 100% 视图"
-                  className="min-w-[44px] rounded-[2px] px-1 py-0.5 text-center tabular text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                  className="min-w-[44px] rounded-[var(--r-xs)] px-1 py-0.5 text-center tabular text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer"
                 >
                   {Math.round(transform.scale * 100)}%
                 </button>
@@ -581,14 +581,14 @@ export function TopologyCanvas({
                   type="button"
                   onClick={() => zoomAroundCenter(1.14)}
                   aria-label="放大画布"
-                  className="rounded-[2px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="rounded-[var(--r-xs)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
                 </button>
                 <button
                   type="button"
                   onClick={fitToView}
-                  className="ml-0.5 inline-flex items-center gap-1 rounded-[2px] px-2 py-0.5 font-sans text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  className="ml-0.5 inline-flex items-center gap-1 rounded-[var(--r-xs)] px-2 py-0.5 font-sans text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                   title="自适应画布视角"
                 >
                   <Crosshair className="h-3 w-3" strokeWidth={1.75} />
@@ -999,7 +999,7 @@ export function TopologyCanvas({
               <button
                 type="button"
                 aria-label="清除聚焦"
-                className="rounded-[3px] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-solid)] cursor-pointer"
+                className="rounded-[var(--r-sm)] p-1 text-[var(--text-secondary)] hover:bg-[var(--bg-surface-solid)] cursor-pointer"
                 onClick={() => {
                   setPinnedFocus(null);
                   onSelect(null);
@@ -1140,7 +1140,7 @@ export function TopologyCanvas({
                               backgroundColor: latencyStatusSoftBg(hop.latency.status),
                               color: latencyStatusSoftFg(hop.latency.status),
                             }}
-                            className="rounded-[2px] px-1.5 py-0.5 text-[11px] font-medium hover:opacity-85 cursor-pointer"
+                            className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11px] font-medium hover:opacity-85 cursor-pointer"
                             title="点击查看此跳延迟历史"
                           >
                             {formatHopPillText(hop.latency)}

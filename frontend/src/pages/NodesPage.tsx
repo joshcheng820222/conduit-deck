@@ -562,7 +562,7 @@ export function NodesPage({
                     borderColor: 'var(--border)',
                     backgroundColor: 'var(--bg-surface-solid)',
                   }}
-                  className="inline-flex h-8 items-center rounded-[3px] border p-0.5 text-[12px]"
+                  className="inline-flex h-8 items-center rounded-[var(--r-sm)] border p-0.5 text-[12px]"
                   role="group"
                   aria-label="节点视图模式切换"
                 >
@@ -576,7 +576,7 @@ export function NodesPage({
                           ? 'var(--text-primary)'
                           : 'var(--text-secondary)',
                     }}
-                    className="inline-flex h-full items-center gap-1.5 rounded-[2px] px-2.5 font-medium transition-colors cursor-pointer"
+                    className="inline-flex h-full items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 font-medium transition-colors cursor-pointer"
                   >
                     <List className="h-3.5 w-3.5" strokeWidth={1.75} />
                     运维列表
@@ -591,7 +591,7 @@ export function NodesPage({
                           ? 'var(--text-primary)'
                           : 'var(--text-secondary)',
                     }}
-                    className="inline-flex h-full items-center gap-1.5 rounded-[2px] px-2.5 font-medium transition-colors cursor-pointer"
+                    className="inline-flex h-full items-center gap-1.5 rounded-[var(--r-xs)] px-2.5 font-medium transition-colors cursor-pointer"
                   >
                     <LayoutGrid className="h-3.5 w-3.5" strokeWidth={1.75} />
                     探针卡片
@@ -614,7 +614,7 @@ export function NodesPage({
                         backgroundColor: 'var(--bg-muted)',
                         color: 'var(--text-secondary)',
                       }}
-                      className="rounded-[2px] px-1.5 py-0 text-[11px] font-mono"
+                      className="rounded-[var(--r-xs)] px-1.5 py-0 text-[11px] font-mono"
                     >
                       {countTotalIxPairs(nodes)}
                     </span>
@@ -639,7 +639,7 @@ export function NodesPage({
                         backgroundColor: 'var(--warn-soft)',
                         color: 'var(--warn-soft-fg)',
                       }}
-                      className="rounded-[2px] px-1.5 py-0 text-[11px] font-mono"
+                      className="rounded-[var(--r-xs)] px-1.5 py-0 text-[11px] font-mono"
                     >
                       {bbrNonOptimalCount}
                     </span>
@@ -674,7 +674,7 @@ export function NodesPage({
                   borderColor: 'var(--border)',
                   backgroundColor: 'var(--bg-surface-solid)',
                 }}
-                className="inline-flex flex-wrap rounded-[3px] border p-0.5"
+                className="inline-flex flex-wrap rounded-[var(--r-sm)] border p-0.5"
               >
                 {(
                   [
@@ -715,7 +715,7 @@ export function NodesPage({
                         backgroundColor: active ? 'var(--bg-muted)' : 'transparent',
                         color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                       }}
-                      className="rounded-[2px] px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                      className="rounded-[var(--r-xs)] px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
                     >
                       {tab.label}
                     </button>
@@ -733,7 +733,7 @@ export function NodesPage({
                   <button
                     type="button"
                     onClick={resetFilters}
-                    className="inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[12px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-[var(--r-xs)] px-1.5 py-0.5 text-[12px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
                   >
                     <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
                     重置筛选
@@ -785,7 +785,7 @@ export function NodesPage({
                       backgroundColor: 'var(--bg-muted)',
                       borderColor: 'var(--border)',
                     }}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-3.5 py-2"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border px-3.5 py-2"
                   >
                     <button
                       type="button"
@@ -809,7 +809,7 @@ export function NodesPage({
                       <button
                         type="button"
                         onClick={() => setRoleFilter(section.role)}
-                        className="rounded-[2px] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                        className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
                       >
                         仅看此类
                       </button>
@@ -992,7 +992,7 @@ export function NodesPage({
                       backgroundColor: 'var(--bg-muted)',
                       borderColor: 'var(--border)',
                     }}
-                    className="grid grid-cols-3 gap-2 rounded-[3px] border px-3 py-2 font-mono text-[11.5px] tabular"
+                    className="grid grid-cols-3 gap-2 rounded-[var(--r-sm)] border px-3 py-2 font-mono text-[11.5px] tabular"
                   >
                     <div>
                       <div className="text-[10.5px] text-[var(--text-muted)]">实时速率</div>
@@ -1043,9 +1043,9 @@ export function NodesPage({
                           {n.online ? `${cpu.toFixed(0)}%` : '—'}
                         </span>
                       </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-[var(--bg-muted)]">
+                      <div className="h-1.5 w-full overflow-hidden rounded-[var(--r-xs)] bg-[var(--bg-muted)]">
                         <div
-                          className="h-full rounded-[2px] transition-all"
+                          className="h-full rounded-[var(--r-xs)] transition-all"
                           style={{
                             width: n.online ? `${Math.max(cpu, 2)}%` : '0%',
                             backgroundColor: usageBarColor(cpu),
@@ -1061,9 +1061,9 @@ export function NodesPage({
                           {n.online ? `${mem.toFixed(0)}%` : '—'}
                         </span>
                       </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-[var(--bg-muted)]">
+                      <div className="h-1.5 w-full overflow-hidden rounded-[var(--r-xs)] bg-[var(--bg-muted)]">
                         <div
-                          className="h-full rounded-[2px] transition-all"
+                          className="h-full rounded-[var(--r-xs)] transition-all"
                           style={{
                             width: n.online ? `${Math.max(mem, 2)}%` : '0%',
                             backgroundColor: usageBarColor(mem),
@@ -1080,7 +1080,7 @@ export function NodesPage({
                         borderColor: 'var(--border)',
                         backgroundColor: 'var(--bg-canvas)',
                       }}
-                      className="rounded-[3px] border px-2.5 py-2 font-mono text-[11px] tabular"
+                      className="rounded-[var(--r-sm)] border px-2.5 py-2 font-mono text-[11px] tabular"
                     >
                       {n.traffic_quota.cycle === 'unlimited' ? (
                         <div className="space-y-1">
@@ -1115,9 +1115,9 @@ export function NodesPage({
                                 : '—'}
                             </span>
                           </div>
-                          <div className="h-1.5 w-full overflow-hidden rounded-[2px] bg-[var(--bg-muted)]">
+                          <div className="h-1.5 w-full overflow-hidden rounded-[var(--r-xs)] bg-[var(--bg-muted)]">
                             <div
-                              className="h-full rounded-[2px] transition-all"
+                              className="h-full rounded-[var(--r-xs)] transition-all"
                               style={{
                                 width: `${Math.min(
                                   100,
@@ -1160,7 +1160,7 @@ export function NodesPage({
                               backgroundColor: 'var(--bg-muted)',
                               borderColor: 'var(--border)',
                             }}
-                            className="inline-flex items-center gap-1 rounded-[2px] border px-1.5 py-0.5 text-[10.5px]"
+                            className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border px-1.5 py-0.5 text-[10.5px]"
                           >
                             <span className="text-[var(--text-muted)]">{iface.name}</span>
                             <span className="text-[var(--text-primary)]">{iface.ipv4}</span>
@@ -1187,7 +1187,7 @@ export function NodesPage({
                       <button
                         type="button"
                         onClick={() => onManageLanding(n)}
-                        className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
                       >
                         <Layers className="h-3 w-3" strokeWidth={1.75} />
                         {n.role === 'overseas_direct' ? '协议管理' : '落地协议'}
@@ -1206,7 +1206,7 @@ export function NodesPage({
                               ? WS_DISCONNECTED_ACTION_TOOLTIP
                               : '打开 Web 反向 PTY 终端'
                       }
-                      className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Terminal className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.75} />
                       终端
@@ -1229,7 +1229,7 @@ export function NodesPage({
                               ? WS_DISCONNECTED_ACTION_TOOLTIP
                               : '一键原地远程升级'
                       }
-                      className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <RefreshCw
                         className={`h-3 w-3 text-[var(--ok)] ${
@@ -1242,7 +1242,7 @@ export function NodesPage({
                     <button
                       type="button"
                       onClick={() => handleCopyCommand(n, 'install')}
-                      className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       {copiedAction?.id === n.id && copiedAction.kind === 'install' ? (
                         <>
@@ -1263,7 +1263,7 @@ export function NodesPage({
                       type="button"
                       onClick={() => onEdit(n)}
                       aria-label={`编辑 ${n.name}`}
-                      className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="rounded-[var(--r-sm)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
                     </button>
@@ -1271,7 +1271,7 @@ export function NodesPage({
                       type="button"
                       onClick={() => setDeleting(n)}
                       aria-label={`删除 ${n.name}`}
-                      className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+                      className="rounded-[var(--r-sm)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
                     >
                       <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                     </button>
@@ -1344,7 +1344,7 @@ export function NodesPage({
                               <button
                                 type="button"
                                 onClick={() => setRoleFilter(section.role)}
-                                className="rounded-[2px] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                                className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
                               >
                                 仅看此类
                               </button>
@@ -1518,7 +1518,7 @@ export function NodesPage({
                                 backgroundColor: 'var(--bg-muted)',
                                 borderColor: 'var(--border)',
                               }}
-                              className="inline-flex items-center gap-1 rounded-[2px] border px-1.5 py-0.5 text-[11.5px] font-mono whitespace-nowrap"
+                              className="inline-flex items-center gap-1 rounded-[var(--r-xs)] border px-1.5 py-0.5 text-[11.5px] font-mono whitespace-nowrap"
                             >
                               <span className="text-[var(--text-muted)]">
                                 {iface.name}
@@ -1624,7 +1624,7 @@ export function NodesPage({
                                 ? '管理该海外直连机上的 ss-rust 多协议服务'
                                 : '管理该节点上的 ss-rust 落地协议'
                             }
-                            className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--accent)] hover:bg-[var(--bg-muted)] cursor-pointer"
                           >
                             <Layers className="h-3 w-3" strokeWidth={1.75} />
                             协议管理
@@ -1649,7 +1649,7 @@ export function NodesPage({
                                   : `按「${roleLabel(n.role)} / ${n.ip_stack === 'ipv6' ? '仅 IPv6' : n.ip_stack === 'dual' ? '双栈' : 'IPv4'}」配置原地远程升级`
                           }
                           aria-label={`远程升级 ${n.name}`}
-                          className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           <RefreshCw
                             className={`h-3 w-3 text-[var(--ok)] ${
@@ -1673,7 +1673,7 @@ export function NodesPage({
                                   : '打开 Web 反向 PTY 终端'
                           }
                           aria-label={`打开终端 ${n.name}`}
-                          className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                         >
                           <Terminal className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.75} />
                           终端
@@ -1700,7 +1700,7 @@ export function NodesPage({
                               onClick={() => handleCopyCommand(n, item.kind)}
                               title={item.title}
                               aria-label={`复制${item.label} ${n.name}`}
-                              className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                             >
                               {copied ? (
                                 <>
@@ -1720,7 +1720,7 @@ export function NodesPage({
                           type="button"
                           onClick={() => onEdit(n)}
                           aria-label={`配置与部署 ${n.name}`}
-                          className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                          className="rounded-[var(--r-sm)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                         >
                           <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
                         </button>
@@ -1728,7 +1728,7 @@ export function NodesPage({
                           type="button"
                           onClick={() => setDeleting(n)}
                           aria-label={`删除 ${n.name}`}
-                          className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
+                          className="rounded-[var(--r-sm)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--err-soft)] hover:text-[var(--err)] cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                         </button>
@@ -1755,7 +1755,7 @@ export function NodesPage({
           aria-label="一键批量 BBR 与 TCP 调优"
         >
           <div
-            className="fixed inset-0 bg-black/45"
+            className="fixed inset-0 rd-scrim"
             onClick={() => !bbrBatchRunning && setBbrBatchOpen(false)}
           />
           <div
@@ -1764,7 +1764,7 @@ export function NodesPage({
               borderColor: 'var(--border)',
               boxShadow: 'var(--shadow-drawer)',
             }}
-            className="relative z-10 flex max-h-[88vh] w-full max-w-4xl flex-col rounded-[4px] border"
+            className="relative z-10 flex max-h-[88vh] w-full max-w-4xl flex-col rounded-[var(--r-md)] border"
           >
             <div
               style={{ borderColor: 'var(--border)' }}
@@ -1784,7 +1784,7 @@ export function NodesPage({
                 disabled={bbrBatchRunning}
                 onClick={() => setBbrBatchOpen(false)}
                 aria-label="关闭弹窗"
-                className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+                className="rounded-[var(--r-sm)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
               >
                 <X className="h-4 w-4" strokeWidth={1.75} />
               </button>
@@ -1825,11 +1825,11 @@ export function NodesPage({
                             ? 'var(--accent-soft-fg)'
                             : 'var(--text-primary)',
                         }}
-                        className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-mono font-medium transition-colors cursor-pointer disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border px-2.5 py-1 text-[12px] font-mono font-medium transition-colors cursor-pointer disabled:opacity-50"
                       >
                         <span>{preset.label}</span>
                         {preset.recommended && (
-                          <span className="rounded-[2px] bg-[var(--accent)] px-1 py-0 text-[10px] font-sans text-white">
+                          <span className="rounded-[var(--r-xs)] bg-[var(--accent)] px-1 py-0 text-[10px] font-sans text-white">
                             推荐
                           </span>
                         )}
@@ -1909,7 +1909,7 @@ export function NodesPage({
                     backgroundColor: 'var(--bg-muted)',
                     borderColor: 'var(--border)',
                   }}
-                  className="inline-flex flex-wrap rounded-[3px] border p-0.5 text-[12px]"
+                  className="inline-flex flex-wrap rounded-[var(--r-sm)] border p-0.5 text-[12px]"
                 >
                   {(
                     [
@@ -1937,7 +1937,7 @@ export function NodesPage({
                             ? 'var(--text-primary)'
                             : 'var(--text-secondary)',
                         }}
-                        className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50"
+                        className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50"
                       >
                         {opt.label}
                       </button>
@@ -1951,7 +1951,7 @@ export function NodesPage({
                     disabled={bbrBatchRunning}
                     checked={bbrBatchOnlyNonOptimal}
                     onChange={(e) => setBbrBatchOnlyNonOptimal(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded-[2px] accent-[var(--accent)]"
+                    className="h-3.5 w-3.5 rounded-[var(--r-xs)] accent-[var(--accent)]"
                   />
                   <span>仅显示未处于 fq + bbr 的节点</span>
                 </label>
@@ -1960,7 +1960,7 @@ export function NodesPage({
               {/* Node table */}
               <div
                 style={{ borderColor: 'var(--border)' }}
-                className="overflow-hidden rounded-[4px] border"
+                className="overflow-hidden rounded-[var(--r-md)] border"
               >
                 {bbrBatchCandidates.length === 0 ? (
                   <div className="px-4 py-8 text-center text-[13px] text-[var(--text-muted)]">
@@ -1996,7 +1996,7 @@ export function NodesPage({
                                   return next;
                                 });
                               }}
-                              className="h-3.5 w-3.5 rounded-[2px] accent-[var(--accent)]"
+                              className="h-3.5 w-3.5 rounded-[var(--r-xs)] accent-[var(--accent)]"
                             />
                             <span className="font-medium text-[var(--text-primary)]">
                               {n.name}
@@ -2094,7 +2094,7 @@ export function NodesPage({
           aria-label="一键远程升级节点"
         >
           <div
-            className="fixed inset-0 bg-black/45"
+            className="fixed inset-0 rd-scrim"
             onClick={() => !batchRunning && setBatchOpen(false)}
           />
           <div
@@ -2103,7 +2103,7 @@ export function NodesPage({
               borderColor: 'var(--border)',
               boxShadow: 'var(--shadow-drawer)',
             }}
-            className="relative z-10 flex max-h-[85vh] w-full max-w-3xl flex-col rounded-[4px] border"
+            className="relative z-10 flex max-h-[85vh] w-full max-w-3xl flex-col rounded-[var(--r-md)] border"
           >
             <div
               style={{ borderColor: 'var(--border)' }}
@@ -2122,7 +2122,7 @@ export function NodesPage({
                 disabled={batchRunning}
                 onClick={() => setBatchOpen(false)}
                 aria-label="关闭弹窗"
-                className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+                className="rounded-[var(--r-sm)] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
               >
                 <X className="h-4 w-4" strokeWidth={1.75} />
               </button>
@@ -2139,7 +2139,7 @@ export function NodesPage({
                       backgroundColor: 'var(--bg-muted)',
                       borderColor: 'var(--border)',
                     }}
-                    className="inline-flex flex-wrap rounded-[3px] border p-0.5 text-[12px]"
+                    className="inline-flex flex-wrap rounded-[var(--r-sm)] border p-0.5 text-[12px]"
                   >
                     {(
                       [
@@ -2167,7 +2167,7 @@ export function NodesPage({
                               ? 'var(--text-primary)'
                               : 'var(--text-secondary)',
                           }}
-                          className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50"
+                          className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50"
                         >
                           {opt.label}
                         </button>
@@ -2185,7 +2185,7 @@ export function NodesPage({
                       backgroundColor: 'var(--bg-muted)',
                       borderColor: 'var(--border)',
                     }}
-                    className="inline-flex flex-wrap rounded-[3px] border p-0.5 text-[12px]"
+                    className="inline-flex flex-wrap rounded-[var(--r-sm)] border p-0.5 text-[12px]"
                   >
                     {(
                       [
@@ -2210,7 +2210,7 @@ export function NodesPage({
                               ? 'var(--text-primary)'
                               : 'var(--text-secondary)',
                           }}
-                          className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50"
+                          className="rounded-[var(--r-xs)] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50"
                         >
                           {opt.label}
                         </button>
@@ -2226,7 +2226,7 @@ export function NodesPage({
                   disabled={batchRunning}
                   checked={batchPendingOnly}
                   onChange={(e) => setBatchPendingOnly(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded-[2px] accent-[var(--accent)]"
+                  className="h-3.5 w-3.5 rounded-[var(--r-xs)] accent-[var(--accent)]"
                 />
                 <span>
                   仅升级低于最新版本的节点（待升至 v{TARGET_NODE_VERSION}：{pendingUpgradeCount} 台）
@@ -2235,7 +2235,7 @@ export function NodesPage({
 
               <div
                 style={{ borderColor: 'var(--border)' }}
-                className="overflow-hidden rounded-[4px] border"
+                className="overflow-hidden rounded-[var(--r-md)] border"
               >
                 {batchTargets.length === 0 ? (
                   <div className="px-4 py-8 text-center text-[13px] text-[var(--text-muted)]">

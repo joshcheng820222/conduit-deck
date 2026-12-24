@@ -279,7 +279,7 @@ export function LookingGlassPage({
                   color: 'var(--err-soft-fg)',
                   borderColor: 'var(--err)',
                 }}
-                className="rounded-[3px] border px-3.5 py-2 text-[13px]"
+                className="rounded-[var(--r-sm)] border px-3.5 py-2 text-[13px]"
               >
                 {error}
               </div>
@@ -407,7 +407,7 @@ export function LookingGlassPage({
                           borderColor: active ? 'var(--accent)' : 'var(--border)',
                           color: active ? 'var(--accent-soft-fg)' : 'var(--text-secondary)',
                         }}
-                        className="rounded-[3px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
+                        className="rounded-[var(--r-sm)] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer"
                       >
                         {tab.label}
                       </button>
@@ -445,11 +445,11 @@ export function LookingGlassPage({
               </div>
 
               {onlineNodes.length === 0 ? (
-                <div className="rounded-[3px] bg-[var(--bg-muted)] px-3.5 py-3 text-[12.5px] text-[var(--text-muted)]">
+                <div className="rounded-[var(--r-sm)] bg-[var(--bg-muted)] px-3.5 py-3 text-[12.5px] text-[var(--text-muted)]">
                   当前没有在线节点，请确认节点服务已启动并与面板保持连接。
                 </div>
               ) : visibleNodes.length === 0 ? (
-                <div className="rounded-[3px] bg-[var(--bg-muted)] px-3.5 py-3 text-[12.5px] text-[var(--text-muted)]">
+                <div className="rounded-[var(--r-sm)] bg-[var(--bg-muted)] px-3.5 py-3 text-[12.5px] text-[var(--text-muted)]">
                   当前角色筛选下暂无在线节点。
                 </div>
               ) : (
@@ -467,7 +467,7 @@ export function LookingGlassPage({
                             : 'var(--bg-surface-solid)',
                           borderColor: checked ? 'var(--accent)' : 'var(--border)',
                         }}
-                        className="flex items-center justify-between gap-2 rounded-[3px] border px-3 py-2 text-left transition-colors cursor-pointer"
+                        className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] border px-3 py-2 text-left transition-colors cursor-pointer"
                       >
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
@@ -607,7 +607,7 @@ export function LookingGlassPage({
                                 backgroundColor: 'var(--bg-muted)',
                                 borderColor: 'var(--border)',
                               }}
-                              className="inline-flex items-center gap-1.5 rounded-[2px] border px-2 py-0.5"
+                              className="inline-flex items-center gap-1.5 rounded-[var(--r-xs)] border px-2 py-0.5"
                             >
                               {item.interface_name && (
                                 <span className="text-[var(--text-muted)]">
@@ -637,9 +637,9 @@ export function LookingGlassPage({
                               <div style={{ color: latTextColor }} className="font-semibold">
                                 {lat} ms
                               </div>
-                              <div className="h-1.5 w-32 overflow-hidden rounded-[2px] bg-[var(--bg-muted)]">
+                              <div className="h-1.5 w-32 overflow-hidden rounded-[var(--r-xs)] bg-[var(--bg-muted)]">
                                 <div
-                                  className="h-full rounded-[2px] transition-all"
+                                  className="h-full rounded-[var(--r-xs)] transition-all"
                                   style={{
                                     width: `${barPct}%`,
                                     backgroundColor: latColor,
@@ -670,7 +670,7 @@ export function LookingGlassPage({
                           <button
                             type="button"
                             onClick={() => handleBuildRule(item, response.target)}
-                            className="inline-flex items-center gap-1 rounded-[3px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent-text)] transition-colors cursor-pointer"
+                            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2.5 py-1 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent-text)] transition-colors cursor-pointer"
                           >
                             <span>以此建规则</span>
                             <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />

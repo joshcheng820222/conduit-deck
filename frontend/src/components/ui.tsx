@@ -1,8 +1,13 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Copy, X } from 'lucide-react';
+import { AlertTriangle, Check, CheckCircle2, Copy, X } from 'lucide-react';
 import type { HealthLevel } from '../api/types';
 
 export type BadgeTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'err' | 'info';
+
+/* --------------------------------------------------------------------------
+   Badge — a compact anodised status tag. Tinted tones carry a hairline ring
+   in their own hue so they read as machined inserts, not flat stickers.
+   -------------------------------------------------------------------------- */
 
 const BADGE_STYLES: Record<BadgeTone, React.CSSProperties> = {
   neutral: {
@@ -13,27 +18,27 @@ const BADGE_STYLES: Record<BadgeTone, React.CSSProperties> = {
   accent: {
     backgroundColor: 'var(--accent-soft)',
     color: 'var(--accent-soft-fg)',
-    borderColor: 'transparent',
+    borderColor: 'color-mix(in srgb, var(--accent) 26%, transparent)',
   },
   ok: {
     backgroundColor: 'var(--ok-soft)',
     color: 'var(--ok-soft-fg)',
-    borderColor: 'transparent',
+    borderColor: 'color-mix(in srgb, var(--ok) 26%, transparent)',
   },
   warn: {
     backgroundColor: 'var(--warn-soft)',
     color: 'var(--warn-soft-fg)',
-    borderColor: 'transparent',
+    borderColor: 'color-mix(in srgb, var(--warn) 28%, transparent)',
   },
   err: {
     backgroundColor: 'var(--err-soft)',
     color: 'var(--err-soft-fg)',
-    borderColor: 'transparent',
+    borderColor: 'color-mix(in srgb, var(--err) 28%, transparent)',
   },
   info: {
     backgroundColor: 'var(--info-soft)',
     color: 'var(--info-soft-fg)',
-    borderColor: 'transparent',
+    borderColor: 'color-mix(in srgb, var(--info) 26%, transparent)',
   },
 };
 
@@ -52,21 +57,47 @@ export function Badge({
     <span
       style={BADGE_STYLES[tone]}
       title={title}
-      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11.5px] font-medium rounded-[2px] border leading-tight whitespace-nowrap ${className}`}
+      className={`inline-flex h-[20px] items-center gap-1 rounded-[var(--r-sm)] border px-1.5 text-[11px] font-medium leading-none tracking-[0.005em] whitespace-nowrap ${className}`}
     >
       {children}
     </span>
   );
 }
 
+/* --------------------------------------------------------------------------
+   Status LED — the one shared luminous indicator.
+   -------------------------------------------------------------------------- */
+
+export type LedTone = 'ok' | 'warn' | 'err' | 'accent' | 'idle';
+
+export function StatusLed({
+  tone,
+  pulse = false,
+  className = '',
+  title,
+}: {
+  tone: LedTone;
+  pulse?: boolean;
+  className?: string;
+  title?: string;
+}) {
+  return (
+    <span
+      aria-hidden={title ? undefined : true}
+      title={title}
+      className={`rd-led is-${tone} ${pulse ? 'is-pulse' : ''} ${className}`}
+    />
+  );
+}
+
 const HEALTH_DOT_META: Record<
   HealthLevel | 'pending',
-  { color: string; label: string; pulse?: boolean }
+  { tone: LedTone; label: string; pulse?: boolean }
 > = {
-  ok: { color: 'var(--ok)', label: '正常' },
-  warn: { color: 'var(--warn)', label: '警戒' },
-  crit: { color: 'var(--err)', label: '异常', pulse: true },
-  pending: { color: 'var(--border-strong)', label: '待测' },
+  ok: { tone: 'ok', label: '正常' },
+  warn: { tone: 'warn', label: '警戒' },
+  crit: { tone: 'err', label: '异常', pulse: true },
+  pending: { tone: 'idle', label: '待测' },
 };
 
 export function HealthIndicator({
@@ -91,17 +122,85 @@ export function HealthIndicator({
               ? 'var(--text-primary)'
               : state === 'warn'
                 ? 'var(--warn-soft-fg)'
-                : meta.color,
+                : 'var(--err)',
       }}
     >
-      <span
-        className={`h-2 w-2 shrink-0 rounded-full ${meta.pulse ? 'rd-pulse-dot' : ''}`}
-        style={{ backgroundColor: meta.color }}
-      />
+      <StatusLed tone={meta.tone} pulse={meta.pulse} />
       <span>{labelOverride ?? meta.label}</span>
     </span>
   );
 }
+
+/* --------------------------------------------------------------------------
+   Page header — kicker + title + subtitle + right-aligned actions.
+   -------------------------------------------------------------------------- */
+
+export function PageHeader({
+  kicker,
+  title,
+  subtitle,
+  actions,
+  meta,
+}: {
+  kicker?: React.ReactNode;
+  title: React.ReactNode;
+  subtitle?: React.ReactNode;
+  actions?: React.ReactNode;
+  meta?: React.ReactNode;
+}) {
+  return (
+    <header className="flex flex-wrap items-end justify-between gap-x-6 gap-y-4">
+      <div className="min-w-0">
+        {kicker && <div className="rd-kicker mb-2.5">{kicker}</div>}
+        <h1 className="rd-page-title">{title}</h1>
+        {subtitle && <p className="rd-page-sub mt-1.5 max-w-2xl">{subtitle}</p>}
+        {meta && <div className="mt-3 flex flex-wrap items-center gap-2">{meta}</div>}
+      </div>
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
+    </header>
+  );
+}
+
+/* --------------------------------------------------------------------------
+   Panel header — a section label row used at the top of cards.
+   -------------------------------------------------------------------------- */
+
+export function PanelHeader({
+  kicker,
+  title,
+  icon,
+  actions,
+  className = '',
+}: {
+  kicker?: React.ReactNode;
+  title: React.ReactNode;
+  icon?: React.ReactNode;
+  actions?: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={`flex items-center justify-between gap-3 ${className}`}>
+      <div className="flex min-w-0 items-center gap-2.5">
+        {icon && (
+          <span className="rd-well flex h-7 w-7 shrink-0 items-center justify-center text-[var(--text-secondary)]">
+            {icon}
+          </span>
+        )}
+        <div className="min-w-0">
+          {kicker && <div className="rd-kicker mb-0.5 text-[9.5px]">{kicker}</div>}
+          <h2 className="truncate text-[14px] font-semibold tracking-[-0.01em] text-[var(--text-primary)]">
+            {title}
+          </h2>
+        </div>
+      </div>
+      {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
+    </div>
+  );
+}
+
+/* --------------------------------------------------------------------------
+   Drawer — a full-height machined side module.
+   -------------------------------------------------------------------------- */
 
 export function Drawer({
   open,
@@ -136,28 +235,20 @@ export function Drawer({
       aria-modal="true"
       aria-label={title}
     >
-      <div
-        className="fixed inset-0 bg-black/35 transition-opacity"
-        onClick={onClose}
-      />
-      <div
-        style={{
-          backgroundColor: 'var(--bg-surface-solid)',
-          borderColor: 'var(--border)',
-          boxShadow: 'var(--shadow-drawer)',
-        }}
-        className="rd-drawer-enter relative z-10 flex h-full w-full max-w-xl flex-col border-l"
-      >
-        <div
-          style={{ borderColor: 'var(--border)' }}
-          className="flex items-start justify-between gap-4 border-b px-6 py-4"
-        >
+      <div className="fixed inset-0 rd-scrim" onClick={onClose} />
+      <div className="rd-drawer rd-drawer-enter relative z-10 flex h-full w-full max-w-xl flex-col">
+        {/* Drawer masthead */}
+        <div className="relative flex items-start justify-between gap-4 px-6 pb-4 pt-5">
           <div className="min-w-0">
-            <h2 className="text-[16px] font-semibold tracking-tight text-[var(--text-primary)]">
+            <div className="rd-kicker mb-1.5 text-[9.5px]">
+              <span className="rd-led is-accent" style={{ width: 5, height: 5 }} />
+              Module
+            </div>
+            <h2 className="truncate text-[17px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
               {title}
             </h2>
             {subtitle && (
-              <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
+              <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
                 {subtitle}
               </p>
             )}
@@ -166,10 +257,12 @@ export function Drawer({
             type="button"
             onClick={onClose}
             aria-label="关闭抽屉"
-            className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            title="关闭 (Esc)"
+            className="rd-btn-icon -mr-1.5 -mt-0.5"
           >
             <X className="h-4 w-4" strokeWidth={1.75} />
           </button>
+          <div className="rd-hairline absolute inset-x-0 bottom-0" />
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
@@ -178,7 +271,7 @@ export function Drawer({
           <div
             style={{
               borderColor: 'var(--border)',
-              backgroundColor: 'var(--bg-surface-solid)',
+              background: 'color-mix(in srgb, var(--bg-surface-solid) 94%, var(--bg-canvas))',
             }}
             className="flex items-center justify-end gap-2.5 border-t px-6 py-3.5"
           >
@@ -227,22 +320,30 @@ export function ConfirmDialog({
       aria-modal="true"
       aria-label={title}
     >
-      <div className="fixed inset-0 bg-black/40" onClick={onCancel} />
-      <div
-        style={{
-          backgroundColor: 'var(--bg-surface-solid)',
-          borderColor: 'var(--border)',
-          boxShadow: 'var(--shadow-dialog)',
-        }}
-        className="relative z-10 w-full max-w-md rounded-[4px] border p-5"
-      >
-        <h3 className="text-[15px] font-semibold text-[var(--text-primary)]">
-          {title}
-        </h3>
-        <p className="mt-2 text-[13px] leading-relaxed text-[var(--text-secondary)]">
-          {description}
-        </p>
-        <div className="mt-5 flex justify-end gap-2.5">
+      <div className="fixed inset-0 rd-scrim" onClick={onCancel} />
+      <div className="rd-dialog relative z-10 w-full max-w-md overflow-hidden">
+        <div className="flex gap-4 p-5">
+          <div
+            style={{
+              color: danger ? 'var(--err)' : 'var(--accent-text)',
+            }}
+            className="rd-well flex h-10 w-10 shrink-0 items-center justify-center"
+          >
+            <AlertTriangle className="h-[18px] w-[18px]" strokeWidth={1.75} />
+          </div>
+          <div className="min-w-0 pt-0.5">
+            <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+              {title}
+            </h3>
+            <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+              {description}
+            </p>
+          </div>
+        </div>
+        <div
+          style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-muted)' }}
+          className="flex justify-end gap-2.5 border-t px-5 py-3"
+        >
           <button
             type="button"
             className="rd-btn-secondary"
@@ -290,7 +391,7 @@ export function CopyButton({
     <button
       type="button"
       onClick={handleCopy}
-      className={`inline-flex items-center gap-1 rounded-[3px] px-2 py-1 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] transition-colors cursor-pointer ${className}`}
+      className={`inline-flex h-7 items-center gap-1.5 rounded-[var(--r-sm)] border border-transparent px-2 text-[12px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer ${className}`}
     >
       {copied ? (
         <>
@@ -310,14 +411,29 @@ export function CopyButton({
 export function TableSkeleton({ rows = 4, cols = 5 }: { rows?: number; cols?: number }) {
   return (
     <div className="rd-surface overflow-hidden">
-      <div className="divide-y divide-[var(--border)]">
+      <div
+        style={{ borderColor: 'var(--border)', backgroundColor: 'var(--bg-muted)' }}
+        className="flex items-center gap-4 border-b px-4 py-2.5"
+      >
+        {Array.from({ length: cols }).map((_, c) => (
+          <div
+            key={c}
+            className="h-2 rounded-full bg-[var(--border)]"
+            style={{ width: c === 0 ? '14%' : '10%' }}
+          />
+        ))}
+      </div>
+      <div className="divide-y divide-[var(--border-hairline)]">
         {Array.from({ length: rows }).map((_, r) => (
-          <div key={r} className="flex items-center gap-4 px-4 py-3.5">
+          <div key={r} className="flex items-center gap-4 px-4 py-4">
             {Array.from({ length: cols }).map((_, c) => (
               <div
                 key={c}
-                className="h-3.5 rounded-[2px] bg-[var(--bg-muted)] animate-pulse"
-                style={{ width: c === 0 ? '20%' : c === cols - 1 ? '12%' : '18%' }}
+                className="h-3 rounded-full bg-[var(--bg-muted)] animate-pulse"
+                style={{
+                  width: c === 0 ? '20%' : c === cols - 1 ? '12%' : '18%',
+                  animationDelay: `${(r * cols + c) * 60}ms`,
+                }}
               />
             ))}
           </div>
@@ -339,17 +455,30 @@ export function EmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="rd-surface flex flex-col items-center justify-center px-6 py-12 text-center">
-      <div className="flex h-10 w-10 items-center justify-center rounded-[4px] bg-[var(--bg-muted)] text-[var(--text-secondary)]">
+    <div className="rd-surface relative flex flex-col items-center justify-center overflow-hidden px-6 py-14 text-center">
+      {/* faint blueprint grid */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 opacity-60"
+        style={{
+          backgroundImage:
+            'linear-gradient(var(--border-hairline) 1px, transparent 1px), linear-gradient(90deg, var(--border-hairline) 1px, transparent 1px)',
+          backgroundSize: '24px 24px',
+          maskImage: 'radial-gradient(closest-side, #000 20%, transparent 100%)',
+          WebkitMaskImage: 'radial-gradient(closest-side, #000 20%, transparent 100%)',
+        }}
+      />
+      <div className="rd-well relative flex h-12 w-12 items-center justify-center text-[var(--text-secondary)]">
         {icon}
+        <span className="rd-led is-idle absolute -right-0.5 -top-0.5" style={{ width: 6, height: 6 }} />
       </div>
-      <h3 className="mt-3 text-[14.5px] font-semibold text-[var(--text-primary)]">
+      <h3 className="relative mt-4 text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
         {title}
       </h3>
-      <p className="mt-1 max-w-md text-[13px] text-[var(--text-secondary)]">
+      <p className="relative mt-1.5 max-w-md text-[13px] leading-relaxed text-[var(--text-secondary)]">
         {description}
       </p>
-      {action && <div className="mt-4">{action}</div>}
+      {action && <div className="relative mt-5">{action}</div>}
     </div>
   );
 }
@@ -363,19 +492,41 @@ export interface ToastItem {
 export function ToastViewport({ items }: { items: ToastItem[] }) {
   if (items.length === 0) return null;
   return (
-    <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2">
+    <div
+      className="pointer-events-none fixed bottom-5 right-5 z-[60] flex flex-col items-end gap-2"
+      role="status"
+      aria-live="polite"
+    >
       {items.map((item) => (
         <div
           key={item.id}
           style={{
-            backgroundColor: item.tone === 'ok' ? 'var(--bg-surface-solid)' : 'var(--err-soft)',
-            borderColor: item.tone === 'ok' ? 'var(--border-strong)' : 'var(--err)',
-            color: item.tone === 'ok' ? 'var(--text-primary)' : 'var(--err-soft-fg)',
-            boxShadow: 'var(--shadow-dialog)',
+            borderColor:
+              item.tone === 'ok'
+                ? 'color-mix(in srgb, var(--ok) 30%, var(--border-strong))'
+                : 'color-mix(in srgb, var(--err) 45%, var(--border-strong))',
           }}
-          className="rounded-[3px] border px-3.5 py-2 text-[13px] font-medium"
+          className="rd-toast pointer-events-auto"
         >
-          {item.text}
+          <span
+            style={{
+              color: item.tone === 'ok' ? 'var(--ok)' : 'var(--err)',
+              backgroundColor: item.tone === 'ok' ? 'var(--ok-soft)' : 'var(--err-soft)',
+            }}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--r-sm)]"
+          >
+            {item.tone === 'ok' ? (
+              <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2} />
+            ) : (
+              <AlertTriangle className="h-3.5 w-3.5" strokeWidth={2} />
+            )}
+          </span>
+          <span
+            style={{ color: item.tone === 'ok' ? 'var(--text-primary)' : 'var(--err-soft-fg)' }}
+            className="min-w-0 leading-snug"
+          >
+            {item.text}
+          </span>
         </div>
       ))}
     </div>
