@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
-import { AlertTriangle, Globe, Layers, RefreshCw, Shield, Terminal } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Gauge, Globe, Layers, Link2, RefreshCw, Search, Shield, Terminal } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  AcmeSettingsView,
   BlockedProtocol,
   CreateNodePayload,
   IpStack,
@@ -10,6 +11,8 @@ import type {
   NodeRole,
   NodeView,
   ProxyProtocol,
+  TcpBufferProfile,
+  TcpTuningConfig,
   TrafficCountMode,
   TrafficQuotaCycle,
 } from '../api/types';
@@ -20,8 +23,13 @@ import {
   countryTextFlag,
   defaultCountryForRole,
   normalizeCountryCode,
+  resolveNodeCountry,
 } from '../utils/country';
 import { CountryFlag } from './CountryFlag';
+import {
+  ACME_DNS_PROVIDER_LIST,
+  isAcmeCertMode,
+} from '../utils/acmeProviders';
 import {
   LANDING_PROTOCOL_META,
   LANDING_PROTOCOL_ORDER,
@@ -44,10 +52,23 @@ import {
   roleSupportsLandingProtocols,
 } from '../utils/format';
 import { parseSemverSupportsBlockedProtocols } from '../utils/ruleHops';
+import {
+  TCP_BUFFER_PROFILE_OPTIONS,
+  TCP_QDISC_OPTIONS,
+  TCP_TUNING_PRESETS,
+  buildCcSelectOptions,
+  defaultTcpTuningForRole,
+  formatTcpBufferBytes,
+  formatTcpStateBadge,
+  nodeSupportsTcpTuning,
+  recommendedBufferProfileForRole,
+} from '../utils/tcpTuning';
 
 interface NodeDrawerProps {
   open: boolean;
   editing: NodeView | null;
+  allNodes?: NodeView[];
+  acmeSettings?: AcmeSettingsView | null;
   onClose: () => void;
   onSaved: (node: NodeView) => void;
   onOpenLanding?: (node: NodeView) => void;
@@ -110,6 +131,8 @@ function unitInputToBytes(raw: string, unit: 'GB' | 'TB'): number | null {
 export function NodeDrawer({
   open,
   editing,
+  allNodes = [],
+  acmeSettings = null,
   onClose,
   onSaved,
   onOpenLanding,
@@ -139,6 +162,17 @@ export function NodeDrawer({
   const [blockedProtocols, setBlockedProtocols] = useState<BlockedProtocol[]>(
     DEFAULT_BLOCKED_PROTOCOLS,
   );
+  const [pairedIxNodeIds, setPairedIxNodeIds] = useState<number[]>([]);
+  const [pairSearch, setPairSearch] = useState('');
+  const [tcpTuning, setTcpTuning] = useState<TcpTuningConfig>(() =>
+    defaultTcpTuningForRole('entry'),
+  );
+  const [bufferProfileTouched, setBufferProfileTouched] = useState(false);
+  const [applyingTcp, setApplyingTcp] = useState(false);
+  const [tcpFeedback, setTcpFeedback] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   const [trafficQuotaCycle, setTrafficQuotaCycle] = useState<TrafficQuotaCycle>('unlimited');
   const [trafficLimitInput, setTrafficLimitInput] = useState('1000');
@@ -196,6 +230,21 @@ export function NodeDrawer({
             : normalizeBlockedProtocols(editing.blocked_protocols)
           : [...DEFAULT_BLOCKED_PROTOCOLS],
       );
+      setPairedIxNodeIds([...(editing.paired_ix_node_ids ?? [])]);
+      setPairSearch('');
+      if (editing.tcp_tuning) {
+        setTcpTuning({
+          qdisc: editing.tcp_tuning.qdisc || 'fq',
+          congestion_control: editing.tcp_tuning.congestion_control || 'bbr',
+          buffer_profile: (editing.tcp_tuning.buffer_profile ||
+            recommendedBufferProfileForRole(editing.role)) as TcpBufferProfile,
+        });
+        setBufferProfileTouched(true);
+      } else {
+        setTcpTuning(defaultTcpTuningForRole(editing.role));
+        setBufferProfileTouched(false);
+      }
+      setTcpFeedback(null);
       const cycle = editing.traffic_quota_cycle || 'unlimited';
       setTrafficQuotaCycle(cycle);
       const limitFmt = bytesToUnitInput(editing.traffic_limit_bytes);
@@ -217,6 +266,11 @@ export function NodeDrawer({
       setCountryTouched(false);
       setLandingDesired([]);
       setExpandedDesired({});
+      setPairedIxNodeIds([]);
+      setPairSearch('');
+      setTcpTuning(defaultTcpTuningForRole('entry'));
+      setBufferProfileTouched(false);
+      setTcpFeedback(null);
       setIpStack('ipv4');
       setPublicIp('');
       setPrivateIp('');
@@ -261,13 +315,99 @@ export function NodeDrawer({
     } else if (nextRole === 'entry' && !country.trim()) {
       setCountry('CN');
     }
+    if (nextRole !== role) {
+      if (editing && nextRole === editing.role) {
+        setPairedIxNodeIds([...(editing.paired_ix_node_ids ?? [])]);
+      } else {
+        setPairedIxNodeIds([]);
+      }
+      setPairSearch('');
+    }
+    if (!bufferProfileTouched && tcpTuning.buffer_profile !== 'keep') {
+      setTcpTuning((prev) => ({
+        ...prev,
+        buffer_profile: recommendedBufferProfileForRole(nextRole),
+      }));
+    }
     setRole(nextRole);
+  };
+
+  const handleApplyTcpNow = async () => {
+    const target = editing ?? localNode;
+    if (!target || applyingTcp) return;
+    setApplyingTcp(true);
+    setTcpFeedback(null);
+    try {
+      const res = await api.applyNodeTcpTuning(target.id, tcpTuning);
+      setTcpFeedback({
+        tone: res.ok ? 'ok' : 'err',
+        text: res.message || (res.ok ? '已应用成功' : '应用失败'),
+      });
+      const updatedNode: NodeView = {
+        ...target,
+        tcp_tuning: { ...tcpTuning },
+        tcp_state: res.tcp_state ?? target.tcp_state,
+      };
+      setLocalNode(updatedNode);
+      onSaved(updatedNode);
+      onNotify(res.ok ? 'ok' : 'err', res.message || (res.ok ? 'TCP 调优已生效' : 'TCP 调优失败'));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '下发 TCP 调优失败';
+      setTcpFeedback({ tone: 'err', text: msg });
+      onNotify('err', msg);
+    } finally {
+      setApplyingTcp(false);
+    }
+  };
+
+  const pairCandidates = useMemo(() => {
+    if (role !== 'entry' && role !== 'exit') return [];
+    const targetRole: NodeRole = role === 'entry' ? 'exit' : 'entry';
+    const selfId = editing?.id ?? localNode?.id ?? -1;
+    const q = pairSearch.trim().toLowerCase();
+    return allNodes
+      .filter((n) => n.role === targetRole && n.id !== selfId)
+      .filter((n) => {
+        if (!q) return true;
+        const hay = `${n.name} ${n.public_ip} ${n.private_ip} ${n.region} ${n.line_tag}`.toLowerCase();
+        return q.split(/\s+/).every((tok) => hay.includes(tok));
+      })
+      .sort((a, b) => a.id - b.id);
+  }, [allNodes, role, editing, localNode, pairSearch]);
+
+  const togglePairedIxNode = (targetId: number) => {
+    setPairedIxNodeIds((prev) =>
+      prev.includes(targetId)
+        ? prev.filter((id) => id !== targetId)
+        : [...prev, targetId].sort((a, b) => a - b),
+    );
   };
 
   const toggleDesiredProtocol = (proto: LandingProtocolKind) => {
     setLandingDesired((prev) => {
       if (prev.some((s) => s.protocol === proto)) {
         return prev.filter((s) => s.protocol !== proto);
+      }
+      if (proto === 'anytls') {
+        const defaultDns = acmeSettings?.provider || 'dns_cf';
+        const defaultSni = acmeSettings?.default_sni?.trim() || '';
+        const hasGlobalAcme = Boolean(
+          defaultSni && acmeSettings?.configured_providers?.includes(defaultDns),
+        );
+        return [
+          ...prev,
+          {
+            protocol: proto,
+            ...(defaultSni ? { sni: defaultSni } : {}),
+            ...(hasGlobalAcme
+              ? {
+                  anytls_cert_mode: defaultDns === 'dns_cf' ? 'acme-cf' : 'acme-dns',
+                  anytls_acme_dns: defaultDns,
+                  anytls_acme_wildcard: Boolean(acmeSettings?.default_wildcard),
+                }
+              : { anytls_cert_mode: 'self-signed' }),
+          },
+        ];
       }
       return [...prev, { protocol: proto }];
     });
@@ -388,6 +528,10 @@ export function NodeDrawer({
         ? normalizeBlockedProtocols(blockedProtocols)
         : [],
       landing_desired_protocols: roleSupportsLandingProtocols(role) ? landingDesired : [],
+      tcp_tuning: tcpTuning,
+      ...(role === 'entry' || role === 'exit'
+        ? { paired_ix_node_ids: pairedIxNodeIds }
+        : {}),
       ...(initialUsedBytes !== undefined ? { initial_used_bytes: initialUsedBytes } : {}),
       ...(setUsedBytes !== undefined ? { set_used_bytes: setUsedBytes } : {}),
     };
@@ -793,21 +937,90 @@ export function NodeDrawer({
                               </div>
                             )}
                             {kind === 'anytls' && (
-                              <div>
-                                <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
-                                  伪装 SNI（可选）
-                                </label>
-                                <input
-                                  className="rd-input font-mono !py-1 !text-[12px]"
-                                  placeholder="www.bing.com"
-                                  value={spec.sni ?? ''}
-                                  onChange={(e) =>
-                                    updateDesiredSpec(kind, {
-                                      sni: e.target.value.trim() || null,
-                                    })
-                                  }
-                                />
-                              </div>
+                              <>
+                                <div>
+                                  <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                    证书模式
+                                  </label>
+                                  <select
+                                    className="rd-input !py-1 !text-[12px]"
+                                    value={
+                                      isAcmeCertMode(spec.anytls_cert_mode)
+                                        ? 'acme'
+                                        : 'self-signed'
+                                    }
+                                    onChange={(e) => {
+                                      const useAcme = e.target.value === 'acme';
+                                      const defDns = acmeSettings?.provider || 'dns_cf';
+                                      updateDesiredSpec(kind, {
+                                        anytls_cert_mode: useAcme
+                                          ? defDns === 'dns_cf'
+                                            ? 'acme-cf'
+                                            : 'acme-dns'
+                                          : 'self-signed',
+                                        anytls_acme_dns: useAcme
+                                          ? spec.anytls_acme_dns || defDns
+                                          : null,
+                                        anytls_acme_wildcard: useAcme
+                                          ? (spec.anytls_acme_wildcard ??
+                                            Boolean(acmeSettings?.default_wildcard))
+                                          : null,
+                                        ...(useAcme && !spec.sni && acmeSettings?.default_sni
+                                          ? { sni: acmeSettings.default_sni }
+                                          : {}),
+                                      });
+                                    }}
+                                  >
+                                    <option value="self-signed">自签证书</option>
+                                    <option value="acme">ACME 自动证书（复用系统凭据）</option>
+                                  </select>
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                    {isAcmeCertMode(spec.anytls_cert_mode)
+                                      ? '证书域名 / SNI（可单机定制）'
+                                      : '伪装 SNI（可选）'}
+                                  </label>
+                                  <input
+                                    className="rd-input font-mono !py-1 !text-[12px]"
+                                    placeholder={acmeSettings?.default_sni || 'www.bing.com'}
+                                    value={spec.sni ?? ''}
+                                    onChange={(e) =>
+                                      updateDesiredSpec(kind, {
+                                        sni: e.target.value.trim() || null,
+                                      })
+                                    }
+                                  />
+                                </div>
+                                {isAcmeCertMode(spec.anytls_cert_mode) && (
+                                  <div>
+                                    <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                      DNS 托管商
+                                    </label>
+                                    <select
+                                      className="rd-input !py-1 !text-[12px]"
+                                      value={spec.anytls_acme_dns || acmeSettings?.provider || 'dns_cf'}
+                                      onChange={(e) => {
+                                        const prov = e.target.value;
+                                        updateDesiredSpec(kind, {
+                                          anytls_acme_dns: prov,
+                                          anytls_cert_mode:
+                                            prov === 'dns_cf' ? 'acme-cf' : 'acme-dns',
+                                        });
+                                      }}
+                                    >
+                                      {ACME_DNS_PROVIDER_LIST.map((p) => (
+                                        <option key={p.id} value={p.id}>
+                                          {p.shortLabel}
+                                          {acmeSettings?.configured_providers?.includes(p.id)
+                                            ? ' ✓'
+                                            : ''}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                )}
+                              </>
                             )}
                             {kind === 'socks' && (
                               <div>
@@ -1042,6 +1255,145 @@ export function NodeDrawer({
               />
             </div>
           </div>
+
+          {/* IX Entry <-> Exit Pairing Section */}
+          {(role === 'entry' || role === 'exit') && (
+            <div
+              style={{
+                borderColor:
+                  pairedIxNodeIds.length > 0 ? 'var(--accent)' : 'var(--border)',
+                backgroundColor: 'var(--bg-canvas)',
+              }}
+              className="rounded-[3px] border p-3.5 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Link2
+                    className="h-4 w-4 shrink-0 text-[var(--accent)]"
+                    strokeWidth={1.75}
+                  />
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      {role === 'entry' ? '配对联通的 IX 出口节点' : '配对允许连入的前置入口节点'}
+                    </div>
+                    <div className="text-[11.5px] text-[var(--text-muted)]">
+                      {role === 'entry'
+                        ? '严格模式：新建 IX 专线规则选择本入口时，仅展示下方已勾选的 IX 出口'
+                        : '勾选可直连到本 IX 出口的前置入口，双向同步生效'}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Badge tone={pairedIxNodeIds.length > 0 ? 'accent' : 'warn'}>
+                    已配对 {pairedIxNodeIds.length} 台
+                  </Badge>
+                  {pairCandidates.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPairedIxNodeIds((prev) =>
+                            Array.from(
+                              new Set([...prev, ...pairCandidates.map((n) => n.id)]),
+                            ).sort((a, b) => a - b),
+                          )
+                        }
+                        className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPairedIxNodeIds([])}
+                        className="rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        清空
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {allNodes.filter((n) => n.role === (role === 'entry' ? 'exit' : 'entry')).length ===
+              0 ? (
+                <p className="text-[12px] text-[var(--text-muted)]">
+                  {role === 'entry'
+                    ? '当前还没有「IX 出口」节点，可先保存本节点，待添加 IX 出口后再在「IX 配对管理」中关联。'
+                    : '当前还没有「前置入口」节点，可先保存本节点，待添加前置入口后再在「IX 配对管理」中关联。'}
+                </p>
+              ) : (
+                <>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-muted)]" />
+                    <input
+                      className="rd-input !h-8 !pl-8 !text-[12px]"
+                      placeholder={
+                        role === 'entry'
+                          ? '按名称、IP 或地区搜索 IX 出口…'
+                          : '按名称、IP 或地区搜索前置入口…'
+                      }
+                      value={pairSearch}
+                      onChange={(e) => setPairSearch(e.target.value)}
+                    />
+                  </div>
+                  <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pr-0.5">
+                    {pairCandidates.length === 0 ? (
+                      <div className="col-span-full py-3 text-center text-[12px] text-[var(--text-muted)]">
+                        无匹配节点
+                      </div>
+                    ) : (
+                      pairCandidates.map((cand) => {
+                        const checked = pairedIxNodeIds.includes(cand.id);
+                        const cCode = resolveNodeCountry(cand);
+                        const addr =
+                          role === 'entry'
+                            ? cand.private_ip || cand.public_ip
+                            : cand.public_ip || cand.private_ip;
+                        return (
+                          <label
+                            key={cand.id}
+                            style={{
+                              backgroundColor: checked
+                                ? 'var(--accent-soft)'
+                                : 'var(--bg-surface)',
+                              borderColor: checked ? 'var(--accent)' : 'var(--border)',
+                            }}
+                            className="flex items-start gap-2 rounded-[3px] border px-2.5 py-1.5 cursor-pointer transition-colors"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => togglePairedIxNode(cand.id)}
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                            />
+                            <span className="min-w-0 flex-1">
+                              <span className="flex items-center gap-1.5">
+                                <span
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                  style={{
+                                    backgroundColor: cand.online
+                                      ? 'var(--ok)'
+                                      : 'var(--border-strong)',
+                                  }}
+                                />
+                                {cCode && <CountryFlag code={cCode} className="text-[11px]" />}
+                                <span className="truncate text-[12px] font-medium text-[var(--text-primary)]">
+                                  {cand.name}
+                                </span>
+                              </span>
+                              <span className="block truncate font-mono text-[10.5px] text-[var(--text-muted)]">
+                                {addr || `#${cand.id}`}
+                              </span>
+                            </span>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          )}
 
           {/* Traffic Quota & Billing Cycle */}
           <div
@@ -1289,6 +1641,308 @@ export function NodeDrawer({
               </div>
             )}
           </div>
+
+          {/* TCP Congestion Control (BBR / Qdisc) & Buffer Tuning */}
+          {(() => {
+            const liveTcp = activeNode?.tcp_state ?? null;
+            const liveBadge = formatTcpStateBadge(liveTcp);
+            const recommendedProfile = recommendedBufferProfileForRole(role);
+            const ccOptions = buildCcSelectOptions(
+              liveTcp?.available_cc,
+              tcpTuning.congestion_control,
+            );
+            const canApplyNow = Boolean(
+              activeNode &&
+                activeNode.online &&
+                activeNode.ws_connected !== false &&
+                !disableTerminal &&
+                !activeNode.terminal_disabled &&
+                nodeSupportsTcpTuning(activeNode.node_version),
+            );
+            const activePreset = TCP_TUNING_PRESETS.find(
+              (p) =>
+                p.qdisc === tcpTuning.qdisc &&
+                p.congestion_control === tcpTuning.congestion_control,
+            );
+
+            return (
+              <div
+                style={{
+                  borderColor:
+                    tcpTuning.qdisc === 'fq' && tcpTuning.congestion_control === 'bbr'
+                      ? 'var(--accent)'
+                      : 'var(--border)',
+                  backgroundColor: 'var(--bg-canvas)',
+                }}
+                className="rounded-[3px] border p-3.5 space-y-3"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <Gauge
+                      className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]"
+                      strokeWidth={1.75}
+                    />
+                    <div>
+                      <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        TCP 拥塞控制与缓冲调优（BBR / Qdisc）
+                      </div>
+                      <div className="text-[11.5px] text-[var(--text-muted)]">
+                        默认自动选中 <code className="font-mono">fq + bbr</code> 并按节点角色推荐缓冲窗口；写入独立{' '}
+                        <code className="font-mono">/etc/sysctl.d/99-conduit-deck-tcp.conf</code> 安全持久化
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {liveBadge ? (
+                      <Badge tone={liveBadge.tone} className="font-mono">
+                        当前: {liveBadge.label}
+                      </Badge>
+                    ) : activeNode ? (
+                      <Badge tone="neutral">未上报内核状态</Badge>
+                    ) : null}
+                    {activeNode && (
+                      <button
+                        type="button"
+                        disabled={!canApplyNow || applyingTcp}
+                        onClick={handleApplyTcpNow}
+                        title={
+                          !activeNode.online
+                            ? '节点离线，保存后上线会自动应用'
+                            : disableTerminal || activeNode.terminal_disabled
+                              ? '节点已启用 DISABLE_TERMINAL 安全隔离，禁止远程调优'
+                              : !nodeSupportsTcpTuning(activeNode.node_version)
+                                ? '节点版本低于 v1.7.0，请先一键远程升级节点端'
+                                : '保存配置并立即下发到该节点生效'
+                        }
+                        className="rd-btn-secondary !py-1 !px-2.5 !text-[12px]"
+                      >
+                        <RefreshCw
+                          className={`h-3 w-3 ${applyingTcp ? 'animate-spin' : ''}`}
+                          strokeWidth={1.75}
+                        />
+                        {applyingTcp ? '应用中...' : '立即应用到节点'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {liveTcp && (
+                  <div
+                    style={{
+                      backgroundColor: 'var(--bg-surface)',
+                      borderColor: 'var(--border)',
+                    }}
+                    className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-[3px] border px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-secondary)]"
+                  >
+                    <span>
+                      内核: <strong className="text-[var(--text-primary)]">{liveTcp.kernel_version || '—'}</strong>
+                    </span>
+                    <span>
+                      缓冲上限: <strong className="text-[var(--text-primary)]">rmem {formatTcpBufferBytes(liveTcp.rmem_max)} / wmem {formatTcpBufferBytes(liveTcp.wmem_max)}</strong>
+                    </span>
+                    {liveTcp.available_cc.length > 0 && (
+                      <span>
+                        可用算法: <strong className="text-[var(--text-primary)]">{liveTcp.available_cc.join(', ')}</strong>
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <div className="mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                    快捷拥塞组合预设
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {TCP_TUNING_PRESETS.map((preset) => {
+                      const active = activePreset?.id === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() =>
+                            setTcpTuning((prev) => ({
+                              ...prev,
+                              qdisc: preset.qdisc,
+                              congestion_control: preset.congestion_control,
+                              buffer_profile:
+                                preset.id === 'keep'
+                                  ? 'keep'
+                                  : prev.buffer_profile === 'keep'
+                                    ? recommendedProfile
+                                    : prev.buffer_profile,
+                            }))
+                          }
+                          title={preset.hint}
+                          style={{
+                            backgroundColor: active
+                              ? 'var(--accent-soft)'
+                              : 'var(--bg-surface)',
+                            borderColor: active ? 'var(--accent)' : 'var(--border)',
+                            color: active
+                              ? 'var(--accent-soft-fg)'
+                              : 'var(--text-primary)',
+                          }}
+                          className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-mono font-medium transition-colors cursor-pointer"
+                        >
+                          <span>{preset.label}</span>
+                          {preset.recommended && (
+                            <span className="rounded-[2px] bg-[var(--accent)] px-1 py-0 text-[10px] font-sans text-white">
+                              推荐
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                      队列调度器（default_qdisc）
+                    </label>
+                    <select
+                      className="rd-input font-mono text-[12.5px]"
+                      value={tcpTuning.qdisc}
+                      onChange={(e) =>
+                        setTcpTuning((prev) => ({ ...prev, qdisc: e.target.value }))
+                      }
+                    >
+                      {TCP_QDISC_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                      拥塞控制算法（tcp_congestion_control）
+                    </label>
+                    <select
+                      className="rd-input font-mono text-[12.5px]"
+                      value={tcpTuning.congestion_control}
+                      onChange={(e) =>
+                        setTcpTuning((prev) => ({
+                          ...prev,
+                          congestion_control: e.target.value,
+                        }))
+                      }
+                    >
+                      {ccOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-medium text-[var(--text-secondary)]">
+                      TCP 缓冲窗口预设（rmem / wmem / mtu_probing）
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      当前角色推荐：{recommendedProfile === 'high_bdp' ? '跨洋高 BDP (32 MB)' : '中转均衡 (16 MB)'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {TCP_BUFFER_PROFILE_OPTIONS.map((opt) => {
+                      const active = tcpTuning.buffer_profile === opt.value;
+                      const isRec = opt.value === recommendedProfile;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            setBufferProfileTouched(true);
+                            setTcpTuning((prev) => ({
+                              ...prev,
+                              buffer_profile: opt.value,
+                            }));
+                          }}
+                          style={{
+                            backgroundColor: active
+                              ? 'var(--accent-soft)'
+                              : 'var(--bg-surface)',
+                            borderColor: active ? 'var(--accent)' : 'var(--border)',
+                            color: active
+                              ? 'var(--accent-soft-fg)'
+                              : 'var(--text-primary)',
+                          }}
+                          className="rounded-[3px] border px-2.5 py-2 text-left transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[12.5px] font-medium">
+                              {opt.label}{' '}
+                              <span className="font-mono text-[11px] opacity-85">
+                                {opt.sizeTag}
+                              </span>
+                            </span>
+                            {isRec && (
+                              <Badge tone="ok" className="!text-[10px] !px-1.5 !py-0">
+                                推荐
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="mt-0.5 text-[11px] opacity-80 leading-snug">
+                            {opt.hint}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {tcpFeedback && (
+                  <div
+                    style={{
+                      backgroundColor:
+                        tcpFeedback.tone === 'ok' ? 'var(--ok-soft)' : 'var(--err-soft)',
+                      color:
+                        tcpFeedback.tone === 'ok'
+                          ? 'var(--ok-soft-fg)'
+                          : 'var(--err-soft-fg)',
+                      borderColor:
+                        tcpFeedback.tone === 'ok' ? 'var(--ok)' : 'var(--err)',
+                    }}
+                    className="rounded-[3px] border px-2.5 py-1.5 text-[12px]"
+                  >
+                    {tcpFeedback.text}
+                  </div>
+                )}
+
+                {activeNode &&
+                  activeNode.online &&
+                  !nodeSupportsTcpTuning(activeNode.node_version) && (
+                    <div
+                      style={{
+                        backgroundColor: 'var(--warn-soft)',
+                        borderColor: 'var(--warn)',
+                        color: 'var(--warn-soft-fg)',
+                      }}
+                      className="flex items-start gap-2 rounded-[3px] border px-2.5 py-2 text-[11.5px]"
+                    >
+                      <AlertTriangle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                        strokeWidth={1.75}
+                      />
+                      <span>
+                        节点当前版本为{' '}
+                        <code className="font-mono">
+                          {activeNode.node_version
+                            ? `v${activeNode.node_version.replace(/^[vV]/, '')}`
+                            : '未知'}
+                        </code>
+                        （低于 <code className="font-mono">v1.7.0</code>），配置会先保存，待到「节点管理 → 一键远程升级」后即可自动生效并上报实时 BBR 状态。
+                      </span>
+                    </div>
+                  )}
+              </div>
+            );
+          })()}
 
           {/* PO Intranet Control-Plane Proxy Settings */}
           <div

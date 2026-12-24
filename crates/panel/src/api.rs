@@ -14,23 +14,27 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use conduit_deck_shared::base64::{decode as base64_decode, encode as base64_encode};
 use conduit_deck_shared::models::{
-    BlockedProtocol, ForwardRule, IpStack, LandingProtocolDeploySpec, LandingProtocolKind,
-    LandingProtocolSummary, LoadBalanceStrategy, Node, NodeRole, Protocol, RuleHopEndpoint,
-    RuleHopStage, RuleMode, RuleTarget, MAX_EXTRA_EGRESS_STAGES, normalize_country_code,
-    normalize_node_country, validate_landing_deploy_spec, validate_wg_peer_name,
+    acme_provider_env_keys, acme_provider_required_keys, is_acme_cert_mode,
+    is_supported_acme_dns_provider, normalize_country_code, normalize_node_country,
+    validate_landing_deploy_spec, validate_sni, validate_tcp_tuning, validate_wg_peer_name,
+    BlockedProtocol, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
+    LandingProtocolKind, LandingProtocolSummary, LoadBalanceStrategy, Node, NodeRole, Protocol,
+    RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, TcpTuningConfig, TcpTuningResult,
+    MAX_EXTRA_EGRESS_STAGES,
 };
 use conduit_deck_shared::protocol::{
-    BatchCreateRulesRequest, BatchCreateRulesResponse, BatchDiagnoseRequest, BatchRuleAction,
-    BatchRuleOperationRequest, BatchRuleOperationResponse, ChangePasswordRequest,
-    CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec, LandingAction,
-    LandingActionResult, LandingDeployBatchRequest, LandingDeployJobStatus,
+    AcmeSettingsView, BatchCreateRulesRequest, BatchCreateRulesResponse, BatchDiagnoseRequest,
+    BatchRuleAction, BatchRuleOperationRequest, BatchRuleOperationResponse, ChangePasswordRequest,
+    CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec, IxPairsResponse,
+    LandingAction, LandingActionResult, LandingDeployBatchRequest, LandingDeployJobStatus,
     LandingNodeStateResponse, LandingServiceControlRequest, LandingUninstallRequest,
-    LandingUpdateRequest, LandingWgPeerRequest, LatencyHistoryResponse, LiveTrafficResponse,
-    LoginRequest, LoginResponse, LookingGlassRequest, LookingGlassResponse, LookingGlassResultItem,
+    LandingUpdateRequest, LandingWgPeerRequest, LatencyHistoryResponse, LiveMeshSnapshotResponse,
+    LiveTrafficResponse, LoginRequest, LoginResponse, LookingGlassRequest, LookingGlassResponse,
+    LookingGlassResultItem,
     McpSettingsView, NodeConfigResponse, NodeStatusReport, NodeView, OverviewResponse,
-    SiteSettingsView, TelegramSettingsView, TestTelegramRequest, UpdateMcpSettingsRequest,
-    UpdateNodeRequest, UpdateRuleRequest, UpdateSiteSettingsRequest, UpdateTelegramSettingsRequest,
-    WsNodeMessage, WsServerMessage,
+    SiteSettingsView, TelegramSettingsView, TestTelegramRequest, UpdateAcmeSettingsRequest,
+    UpdateIxPairsRequest, UpdateMcpSettingsRequest, UpdateNodeRequest, UpdateRuleRequest,
+    UpdateSiteSettingsRequest, UpdateTelegramSettingsRequest, WsNodeMessage, WsServerMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -42,9 +46,9 @@ use crate::auth;
 use crate::compiler::{
     auto_assign_port, check_port_available, compile_node_listeners_for_version, egress_hop_host,
     format_host_port, ix_hop_host, node_supports_landing, node_supports_smart_lb,
-    validate_optional_ipv4,
+    node_supports_tcp_tuning, validate_optional_ipv4,
 };
-use crate::db::{normalize_opt_ip, Db, TelegramSettingsRecord};
+use crate::db::{normalize_opt_ip, AcmeSettingsRecord, Db, TelegramSettingsRecord};
 use crate::hub::WsHub;
 use crate::notifier::{
     mask_bot_token, normalize_report_times, parse_report_time, resolve_effective_report_times,
@@ -135,9 +139,26 @@ impl AppState {
         let node_version = self.db.get_node_version(node_id).await?.unwrap_or_default();
         let listeners =
             compile_node_listeners_for_version(node_id, &node_version, &nodes, &rules);
+        let mut peer_set = HashSet::new();
+        for n in &nodes {
+            if n.id == node_id {
+                continue;
+            }
+            let pub_ip = n.public_ip.trim();
+            if !pub_ip.is_empty() {
+                peer_set.insert(pub_ip.to_string());
+            }
+            let priv_ip = n.private_ip.trim();
+            if !priv_ip.is_empty() {
+                peer_set.insert(priv_ip.to_string());
+            }
+        }
+        let mut peer_ips: Vec<String> = peer_set.into_iter().collect();
+        peer_ips.sort();
         Ok(NodeConfigResponse {
             revision: self.current_revision(),
             listeners,
+            peer_ips,
         })
     }
 }
@@ -264,10 +285,15 @@ pub fn build_router(
         .route("/auth/password", post(change_password))
         .route("/overview", get(overview))
         .route("/traffic/live", get(live_traffic))
+        .route("/traffic/mesh", get(live_mesh_snapshot))
         .route("/latency/history", get(latency_history))
         .route(
             "/settings/site",
             get(get_site_settings).put(update_site_settings),
+        )
+        .route(
+            "/settings/acme",
+            get(get_acme_settings).put(update_acme_settings),
         )
         .route(
             "/settings/mcp",
@@ -288,15 +314,18 @@ pub fn build_router(
             post(send_telegram_report_now),
         )
         .route("/nodes", get(list_nodes).post(create_node))
+        .route("/ix-pairs", get(list_ix_pairs).put(update_ix_pairs))
         .route("/nodes/{id}", axum::routing::put(update_node).delete(delete_node))
         .route("/nodes/{id}/rotate-token", post(rotate_node_token))
         .route("/nodes/{id}/upgrade", post(upgrade_node))
+        .route("/nodes/{id}/tcp-tuning", post(apply_node_tcp_tuning))
         .route("/nodes/{id}/terminal", get(node_terminal_ws))
         .route("/nodes/{id}/landing", get(get_node_landing))
         .route("/nodes/{id}/landing/deploy", post(deploy_node_landing))
         .route("/nodes/{id}/landing/service", post(control_node_landing_service))
         .route("/nodes/{id}/landing/uninstall", post(uninstall_node_landing))
         .route("/nodes/{id}/landing/update", post(update_node_landing))
+        .route("/nodes/{id}/landing/anytls/renew", post(renew_node_anytls_cert))
         .route("/nodes/{id}/landing/wg/peers", post(add_node_landing_wg_peer))
         .route(
             "/nodes/{id}/landing/wg/peers/{name}",
@@ -532,6 +561,15 @@ async fn live_traffic(
     Json(state.telemetry.snapshot().await)
 }
 
+async fn live_mesh_snapshot(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<LiveMeshSnapshotResponse>, AppError> {
+    let mut nodes = state.db.list_node_views().await?;
+    attach_node_live_state(&state, &mut nodes).await;
+    Ok(Json(state.telemetry.build_mesh_snapshot(&nodes).await))
+}
+
 #[derive(Debug, Deserialize)]
 struct LatencyHistoryQuery {
     window_secs: Option<u64>,
@@ -624,6 +662,126 @@ async fn get_mcp_settings(
     State(state): State<AppState>,
 ) -> Result<Json<McpSettingsView>, AppError> {
     Ok(Json(state.db.get_mcp_settings().await?))
+}
+
+fn mask_secret_value(val: &str) -> String {
+    let chars: Vec<char> = val.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}••••{tail}")
+}
+
+fn build_acme_settings_view(rec: &AcmeSettingsRecord) -> AcmeSettingsView {
+    let mut configured_providers = Vec::new();
+    let mut masked_credentials: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for (prov, kv) in &rec.credentials {
+        if !is_supported_acme_dns_provider(prov) {
+            continue;
+        }
+        let mut masked_kv = HashMap::new();
+        for (k, v) in kv {
+            if !v.trim().is_empty() {
+                masked_kv.insert(k.clone(), mask_secret_value(v.trim()));
+            }
+        }
+        if !masked_kv.is_empty() {
+            let req_keys = acme_provider_required_keys(prov);
+            if !req_keys.is_empty()
+                && req_keys
+                    .iter()
+                    .all(|rk| kv.get(*rk).is_some_and(|v| !v.trim().is_empty()))
+            {
+                configured_providers.push(prov.clone());
+            }
+            masked_credentials.insert(prov.clone(), masked_kv);
+        }
+    }
+    configured_providers.sort();
+    AcmeSettingsView {
+        provider: rec.provider.clone(),
+        default_sni: rec.default_sni.clone(),
+        default_wildcard: rec.default_wildcard,
+        configured_providers,
+        masked_credentials,
+    }
+}
+
+async fn get_acme_settings(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<AcmeSettingsView>, AppError> {
+    let rec = state.db.get_acme_settings().await?;
+    Ok(Json(build_acme_settings_view(&rec)))
+}
+
+async fn update_acme_settings(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<UpdateAcmeSettingsRequest>,
+) -> Result<Json<AcmeSettingsView>, AppError> {
+    let mut rec = state.db.get_acme_settings().await?;
+
+    if let Some(ref p) = req.provider {
+        let clean = p.trim();
+        if !is_supported_acme_dns_provider(clean) {
+            return Err(AppError::bad_request(format!(
+                "不支持的 DNS 托管商: '{clean}'"
+            )));
+        }
+        rec.provider = clean.to_string();
+    }
+
+    if let Some(ref sni_raw) = req.default_sni {
+        let clean = sni_raw.trim();
+        if clean.is_empty() {
+            rec.default_sni.clear();
+        } else {
+            validate_sni(clean).map_err(AppError::bad_request)?;
+            rec.default_sni = clean.to_string();
+        }
+    }
+
+    if let Some(wc) = req.default_wildcard {
+        rec.default_wildcard = wc;
+    }
+
+    let active_provider = rec.provider.clone();
+    if req.clear_provider_credentials {
+        rec.credentials.remove(&active_provider);
+    } else if let Some(ref creds) = req.credentials {
+        let allowed_keys = acme_provider_env_keys(&active_provider);
+        let entry = rec.credentials.entry(active_provider.clone()).or_default();
+        for (k, v) in creds {
+            if !allowed_keys.contains(&k.as_str()) {
+                return Err(AppError::bad_request(format!(
+                    "托管商 {active_provider} 不支持凭据字段 '{k}'"
+                )));
+            }
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.chars().any(char::is_whitespace) || trimmed.chars().any(char::is_control) {
+                return Err(AppError::bad_request(format!(
+                    "凭据字段 '{k}' 不能包含空白或控制字符"
+                )));
+            }
+            entry.insert(k.clone(), trimmed.to_string());
+        }
+        entry.retain(|_, v| !v.trim().is_empty());
+        if entry.is_empty() {
+            rec.credentials.remove(&active_provider);
+        }
+    }
+
+    state.db.upsert_acme_settings(&rec).await?;
+    Ok(Json(build_acme_settings_view(&rec)))
 }
 
 async fn update_mcp_settings(
@@ -954,6 +1112,101 @@ fn validate_and_normalize_node_quota(fields: QuotaFields<'_>) -> Result<(), AppE
     }
 }
 
+fn strip_landing_spec_secrets(specs: &mut [LandingProtocolDeploySpec]) {
+    for spec in specs {
+        spec.anytls_acme_env = None;
+    }
+}
+
+async fn resolve_landing_deploy_with_acme(
+    state: &AppState,
+    raw_spec: &LandingProtocolDeploySpec,
+) -> Result<(LandingProtocolDeploySpec, HashMap<String, String>), AppError> {
+    let mut spec = raw_spec.clone();
+    let mut acme_env = HashMap::new();
+
+    if spec.protocol != LandingProtocolKind::Anytls {
+        spec.anytls_acme_env = None;
+        return Ok((spec, acme_env));
+    }
+
+    let mode_raw = spec
+        .anytls_cert_mode
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("self-signed");
+    if !is_acme_cert_mode(mode_raw) {
+        spec.anytls_acme_env = None;
+        return Ok((spec, acme_env));
+    }
+
+    let settings = state.db.get_acme_settings().await?;
+    let dns_provider = spec
+        .anytls_acme_dns
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&settings.provider)
+        .to_string();
+    if !is_supported_acme_dns_provider(&dns_provider) {
+        return Err(AppError::bad_request(format!(
+            "不支持的 ACME DNS 托管商: '{dns_provider}'"
+        )));
+    }
+
+    let resolved_sni = spec
+        .sni
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| settings.default_sni.trim().to_string());
+    if resolved_sni.is_empty() || resolved_sni.eq_ignore_ascii_case("www.bing.com") {
+        return Err(AppError::bad_request(
+            "ACME 自动证书模式必须指定自有域名（可在「系统设置 → ACME 证书」配置默认 SNI，或在当前节点单独填写）",
+        ));
+    }
+    validate_sni(&resolved_sni).map_err(AppError::bad_request)?;
+
+    let resolved_wildcard = spec
+        .anytls_acme_wildcard
+        .unwrap_or(settings.default_wildcard);
+    let allowed_keys = acme_provider_env_keys(&dns_provider);
+
+    if let Some(saved_kv) = settings.credentials.get(&dns_provider) {
+        for (k, v) in saved_kv {
+            if allowed_keys.contains(&k.as_str()) && !v.trim().is_empty() {
+                acme_env.insert(k.clone(), v.trim().to_string());
+            }
+        }
+    }
+    if let Some(override_kv) = spec.anytls_acme_env.take() {
+        for (k, v) in override_kv {
+            if !allowed_keys.contains(&k.as_str()) {
+                return Err(AppError::bad_request(format!(
+                    "托管商 {dns_provider} 不支持凭据字段 '{k}'"
+                )));
+            }
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                acme_env.insert(k, trimmed.to_string());
+            }
+        }
+    }
+
+    spec.sni = Some(resolved_sni);
+    spec.anytls_cert_mode = Some(if dns_provider == "dns_cf" {
+        "acme-cf".to_string()
+    } else {
+        "acme-dns".to_string()
+    });
+    spec.anytls_acme_dns = Some(dns_provider);
+    spec.anytls_acme_wildcard = Some(resolved_wildcard);
+    spec.anytls_acme_env = None;
+
+    Ok((spec, acme_env))
+}
+
 fn validate_landing_specs(specs: &[LandingProtocolDeploySpec]) -> Result<(), AppError> {
     let mut seen = HashSet::new();
     for spec in specs {
@@ -1000,11 +1253,33 @@ async fn create_node(
     ));
     if req.role.supports_landing_protocols() {
         validate_landing_specs(&req.landing_desired_protocols)?;
+        strip_landing_spec_secrets(&mut req.landing_desired_protocols);
     } else {
         req.landing_desired_protocols.clear();
     }
+    let resolved_tcp_tuning = match req.tcp_tuning.as_ref() {
+        Some(cfg) => validate_tcp_tuning(cfg).map_err(AppError::bad_request)?,
+        None => TcpTuningConfig::default_for_role(req.role),
+    };
+    req.tcp_tuning = Some(resolved_tcp_tuning);
+    let validated_paired_ids = if let Some(ref target_ids) = req.paired_ix_node_ids {
+        if matches!(req.role, NodeRole::Entry | NodeRole::Exit) {
+            let all_nodes = state.db.list_nodes().await?;
+            Some(validate_node_paired_ix_ids(&all_nodes, None, req.role, target_ids)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let token = uuid::Uuid::new_v4().to_string();
     let node = state.db.create_node(&req, &token).await?;
+    if let Some(ref paired_ids) = validated_paired_ids {
+        state
+            .db
+            .set_node_ix_pairs(node.id, node.role, paired_ids)
+            .await?;
+    }
     if let Some(init) = req.initial_used_bytes.filter(|&v| v > 0) {
         state.db.set_node_cycle_used_bytes(&node, init).await?;
     }
@@ -1120,7 +1395,14 @@ async fn update_node(
         node.landing_desired_protocols.clear();
     } else if let Some(ref specs) = req.landing_desired_protocols {
         validate_landing_specs(specs)?;
-        node.landing_desired_protocols = specs.clone();
+        let mut clean = specs.clone();
+        strip_landing_spec_secrets(&mut clean);
+        node.landing_desired_protocols = clean;
+    }
+    let tcp_tuning_submitted = req.tcp_tuning.is_some();
+    if let Some(ref cfg) = req.tcp_tuning {
+        let validated = validate_tcp_tuning(cfg).map_err(AppError::bad_request)?;
+        node.tcp_tuning = Some(validated);
     }
 
     validate_and_normalize_node_proxy(ProxyFields {
@@ -1138,7 +1420,38 @@ async fn update_node(
         reset_month: &mut node.traffic_reset_month,
     })?;
 
+    let validated_paired_ids = if let Some(ref target_ids) = req.paired_ix_node_ids {
+        if matches!(node.role, NodeRole::Entry | NodeRole::Exit) {
+            let all_nodes = state.db.list_nodes().await?;
+            Some(validate_node_paired_ix_ids(
+                &all_nodes,
+                Some(node.id),
+                node.role,
+                target_ids,
+            )?)
+        } else {
+            Some(Vec::new())
+        }
+    } else {
+        None
+    };
+
     state.db.update_node_record(&node).await?;
+    if let Some(ref paired_ids) = validated_paired_ids {
+        state
+            .db
+            .clear_invalid_ix_pairs_for_node(node.id, node.role)
+            .await?;
+        state
+            .db
+            .set_node_ix_pairs(node.id, node.role, paired_ids)
+            .await?;
+    } else if prev_role != node.role {
+        state
+            .db
+            .clear_invalid_ix_pairs_for_node(node.id, node.role)
+            .await?;
+    }
     if let Some(desired_used) = req.set_used_bytes {
         state
             .db
@@ -1184,7 +1497,79 @@ async fn update_node(
     {
         maybe_spawn_auto_deploy_landing(state.clone(), view.node.clone());
     }
+    if tcp_tuning_submitted {
+        if let Some(ref tuning) = view.node.tcp_tuning {
+            let needs_apply = match view.runtime.tcp_state.as_ref() {
+                Some(live) => !live.matches_config(tuning) || tuning.is_keep(),
+                None => true,
+            };
+            if needs_apply
+                && view.runtime.ws_connected
+                && !view.runtime.terminal_disabled
+                && !view.node.disable_terminal
+                && view
+                    .runtime
+                    .node_version
+                    .as_deref()
+                    .is_some_and(node_supports_tcp_tuning)
+            {
+                if let Ok(res) = state
+                    .hub
+                    .request_tcp_tuning(view.node.id, tuning.clone(), Duration::from_secs(15))
+                    .await
+                {
+                    if let Some(ref live_tcp) = res.tcp_state {
+                        let _ = state.db.update_node_tcp_state(view.node.id, live_tcp).await;
+                        view.runtime.tcp_state = Some(live_tcp.clone());
+                    }
+                }
+            }
+        }
+    }
     Ok(Json(view))
+}
+
+async fn apply_node_tcp_tuning(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<TcpTuningConfig>,
+) -> Result<Json<TcpTuningResult>, AppError> {
+    let Some(node) = state.db.get_node(id).await? else {
+        return Err(AppError::not_found("节点不存在"));
+    };
+    let validated = validate_tcp_tuning(&req).map_err(AppError::bad_request)?;
+    state.db.update_node_tcp_tuning(id, &validated).await?;
+
+    if node.disable_terminal || state.db.is_node_runtime_terminal_disabled(id).await? {
+        return Err(AppError::forbidden(
+            "该节点已启用 DISABLE_TERMINAL 安全隔离，配置已保存但禁止远程执行调优",
+        ));
+    }
+    if !state.hub.is_node_connected(id).await {
+        return Err(AppError::conflict(
+            "节点当前未在线或控制通道未连接，期望配置已保存，待节点上线后会自动应用",
+        ));
+    }
+    let version = state.db.get_node_version(id).await?.unwrap_or_default();
+    if !node_supports_tcp_tuning(&version) {
+        return Err(AppError::conflict(format!(
+            "节点当前版本 ({}) 低于 v1.7.0，请先点击「一键远程升级」后再下发 BBR 调优",
+            if version.is_empty() { "未知" } else { &version }
+        )));
+    }
+
+    let result = state
+        .hub
+        .request_tcp_tuning(id, validated, Duration::from_secs(20))
+        .await
+        .map_err(AppError::conflict)?;
+
+    if let Some(ref tcp_state) = result.tcp_state {
+        let _ = state.db.update_node_tcp_state(id, tcp_state).await;
+    }
+
+    Ok(Json(result))
 }
 
 async fn delete_node(
@@ -1202,6 +1587,100 @@ async fn delete_node(
         return Err(AppError::not_found("节点不存在"));
     }
     Ok(Json(json!({ "ok": true })))
+}
+
+fn validate_node_paired_ix_ids(
+    nodes: &[Node],
+    self_id: Option<i64>,
+    self_role: NodeRole,
+    target_ids: &[i64],
+) -> Result<Vec<i64>, AppError> {
+    let expected_role = match self_role {
+        NodeRole::Entry => NodeRole::Exit,
+        NodeRole::Exit => NodeRole::Entry,
+        _ => return Ok(Vec::new()),
+    };
+    let node_map: HashMap<i64, &Node> = nodes.iter().map(|n| (n.id, n)).collect();
+    let mut out = Vec::with_capacity(target_ids.len());
+    for &tid in target_ids {
+        if self_id == Some(tid) {
+            return Err(AppError::bad_request("节点不能与自身配对"));
+        }
+        let Some(target) = node_map.get(&tid) else {
+            return Err(AppError::bad_request(format!("配对的目标节点 #{tid} 不存在")));
+        };
+        if target.role != expected_role {
+            let expected_label = if expected_role == NodeRole::Exit {
+                "IX 出口"
+            } else {
+                "前置入口"
+            };
+            return Err(AppError::bad_request(format!(
+                "节点「{}」(#{tid}) 不是{expected_label}节点，无法配对",
+                target.name
+            )));
+        }
+        out.push(tid);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+pub(crate) async fn replace_ix_pairs_internal(
+    state: &AppState,
+    pairs: &[IxNodePair],
+) -> Result<Vec<IxNodePair>, AppError> {
+    let nodes = state.db.list_nodes().await?;
+    let node_map: HashMap<i64, &Node> = nodes.iter().map(|n| (n.id, n)).collect();
+    for pair in pairs {
+        if pair.entry_node_id == pair.exit_node_id {
+            return Err(AppError::bad_request("前置入口与 IX 出口不能为同一节点"));
+        }
+        let Some(entry) = node_map.get(&pair.entry_node_id) else {
+            return Err(AppError::bad_request(format!(
+                "前置入口节点 #{} 不存在",
+                pair.entry_node_id
+            )));
+        };
+        if entry.role != NodeRole::Entry {
+            return Err(AppError::bad_request(format!(
+                "节点「{}」(#{}) 不是前置入口节点",
+                entry.name, entry.id
+            )));
+        }
+        let Some(exit) = node_map.get(&pair.exit_node_id) else {
+            return Err(AppError::bad_request(format!(
+                "IX 出口节点 #{} 不存在",
+                pair.exit_node_id
+            )));
+        };
+        if exit.role != NodeRole::Exit {
+            return Err(AppError::bad_request(format!(
+                "节点「{}」(#{}) 不是 IX 出口节点",
+                exit.name, exit.id
+            )));
+        }
+    }
+    let saved = state.db.replace_all_ix_pairs(pairs).await?;
+    Ok(saved)
+}
+
+async fn list_ix_pairs(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<IxPairsResponse>, AppError> {
+    let pairs = state.db.list_ix_pairs().await?;
+    Ok(Json(IxPairsResponse { pairs }))
+}
+
+async fn update_ix_pairs(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<UpdateIxPairsRequest>,
+) -> Result<Json<IxPairsResponse>, AppError> {
+    let pairs = replace_ix_pairs_internal(&state, &req.pairs).await?;
+    Ok(Json(IxPairsResponse { pairs }))
 }
 
 async fn rotate_node_token(
@@ -1421,14 +1900,27 @@ async fn run_landing_deploy_sequence(
             continue;
         }
 
+        let (resolved_spec, acme_env) = match resolve_landing_deploy_with_acme(state, spec).await {
+            Ok(v) => v,
+            Err(err) => {
+                output_buf.push_str(&format!("[{}] 参数校验失败: {}\n", spec.protocol.as_str(), err.message));
+                job.failed.push(format!("{}: {}", spec.protocol.as_str(), err.message));
+                job.last_output = output_buf.clone();
+                job.updated_at = Some(chrono::Utc::now().to_rfc3339());
+                state.landing_jobs.write().await.insert(node.id, job.clone());
+                continue;
+            }
+        };
+
         let res = state
             .hub
             .request_landing_action(
                 node.id,
                 LandingAction::Deploy {
-                    spec: spec.clone(),
+                    spec: resolved_spec,
                     public_ipv4: public_ipv4.clone(),
                     public_ipv6: public_ipv6.clone(),
+                    acme_env,
                 },
                 Duration::from_secs(300),
             )
@@ -1636,7 +2128,7 @@ async fn deploy_node_landing(
     validate_landing_specs(&specs)?;
 
     if specs.len() == 1 {
-        let spec = specs[0].clone();
+        let (spec, acme_env) = resolve_landing_deploy_with_acme(&state, &specs[0]).await?;
         let (public_ipv4, public_ipv6) = landing_public_ips(&node);
         let res = state
             .hub
@@ -1646,6 +2138,7 @@ async fn deploy_node_landing(
                     spec,
                     public_ipv4,
                     public_ipv6,
+                    acme_env,
                 },
                 Duration::from_secs(300),
             )
@@ -1723,6 +2216,30 @@ async fn uninstall_node_landing(
         .db
         .update_node_landing_summaries(node.id, &res.summaries)
         .await;
+    Ok(Json(res))
+}
+
+async fn renew_node_anytls_cert(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<LandingActionResult>, AppError> {
+    let node = ensure_landing_rpc_ready(&state, id).await?;
+    let res = state
+        .hub
+        .request_landing_action(
+            node.id,
+            LandingAction::RenewAnytlsCert,
+            Duration::from_secs(180),
+        )
+        .await
+        .map_err(AppError::conflict)?;
+    if !res.summaries.is_empty() {
+        let _ = state
+            .db
+            .update_node_landing_summaries(node.id, &res.summaries)
+            .await;
+    }
     Ok(Json(res))
 }
 
@@ -2037,7 +2554,11 @@ async fn upgrade_node(
                 shell_closed = Some(reason);
                 break;
             }
-            Ok(Some(WsNodeMessage::DiagResult { .. } | WsNodeMessage::LandingResult { .. })) => {}
+            Ok(Some(
+                WsNodeMessage::DiagResult { .. }
+                | WsNodeMessage::LandingResult { .. }
+                | WsNodeMessage::TcpTuningResult { .. },
+            )) => {}
             Ok(None) => {
                 shell_closed = Some("控制通道已关闭".to_string());
                 break;
@@ -2105,7 +2626,11 @@ async fn upgrade_node(
                 }
                 break;
             }
-            Ok(Some(WsNodeMessage::DiagResult { .. } | WsNodeMessage::LandingResult { .. })) => {}
+            Ok(Some(
+                WsNodeMessage::DiagResult { .. }
+                | WsNodeMessage::LandingResult { .. }
+                | WsNodeMessage::TcpTuningResult { .. },
+            )) => {}
             Ok(None) | Err(_) => break,
         }
     }
@@ -3925,6 +4450,51 @@ async fn node_report(
     {
         maybe_spawn_auto_deploy_landing(state.clone(), node.clone());
     }
+    if let (Some(desired_tcp), Some(live_tcp)) =
+        (node.tcp_tuning.as_ref(), report.tcp_state.as_ref())
+    {
+        if !desired_tcp.is_keep()
+            && !live_tcp.matches_config(desired_tcp)
+            && !report.terminal_disabled
+            && !node.disable_terminal
+            && node_supports_tcp_tuning(&report.node_version)
+            && state.hub.is_node_connected(node.id).await
+            && state
+                .hub
+                .should_auto_apply_tcp_tuning(node.id, desired_tcp)
+                .await
+        {
+            let state_clone = state.clone();
+            let node_id = node.id;
+            let tuning = desired_tcp.clone();
+            tokio::spawn(async move {
+                match state_clone
+                    .hub
+                    .request_tcp_tuning(node_id, tuning, Duration::from_secs(20))
+                    .await
+                {
+                    Ok(res) => {
+                        if let Some(ref updated_state) = res.tcp_state {
+                            let _ = state_clone
+                                .db
+                                .update_node_tcp_state(node_id, updated_state)
+                                .await;
+                        }
+                        if !res.ok {
+                            tracing::warn!(
+                                "auto-apply TCP tuning on node {} failed: {}",
+                                node_id,
+                                res.message
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("auto-apply TCP tuning RPC on node {} failed: {}", node_id, e);
+                    }
+                }
+            });
+        }
+    }
     let applied = state.db.apply_traffic(node.id, &report.traffic).await?;
     let (rx_delta, tx_delta, source) = match (report.nic_rx_delta, report.nic_tx_delta) {
         (Some(rx), Some(tx)) => (rx, tx, "nic"),
@@ -3978,6 +4548,12 @@ async fn node_report(
         state
             .telemetry
             .record_node_security_health(node.id, health)
+            .await;
+    }
+    if let Some(flow) = report.flow_snapshot.clone() {
+        state
+            .telemetry
+            .record_node_flow_snapshot(node.id, flow)
             .await;
     }
     if !report.rule_latencies.is_empty() {
@@ -4277,7 +4853,9 @@ async fn handle_admin_terminal_ws(
                         let _ = sender.send(Message::Text(text.into())).await;
                         break;
                     }
-                    WsNodeMessage::DiagResult { .. } | WsNodeMessage::LandingResult { .. } => {}
+                    WsNodeMessage::DiagResult { .. }
+                    | WsNodeMessage::LandingResult { .. }
+                    | WsNodeMessage::TcpTuningResult { .. } => {}
                 }
             }
             _ = ping_tick.tick() => {
@@ -4416,6 +4994,8 @@ mod tests {
                     initial_used_bytes: None,
                     blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
                 },
                 "tok-v6",
             )
@@ -4464,6 +5044,7 @@ mod tests {
             traffic_reset_month: 1,
             blocked_protocols: Vec::new(),
             landing_desired_protocols: Vec::new(),
+            tcp_tuning: None,
             created_at: String::new(),
         };
 
@@ -4577,6 +5158,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
 
         let entry1 = db.create_node(&mk_node("Entry-1", NodeRole::Entry, "1.1.1.1", "10.0.0.1", "20000-20005"), "t1").await.unwrap();
@@ -4785,6 +5368,8 @@ mod tests {
                     initial_used_bytes: None,
                     blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
                 },
                 "tok-q",
             )
@@ -5023,6 +5608,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
 
         let entry = db
@@ -5138,6 +5725,8 @@ mod tests {
             nic_rx_delta: None,
             nic_tx_delta: None,
             landing_protocols: Vec::new(),
+            tcp_state: None,
+            flow_snapshot: None,
         };
 
         let _ = node_report(
@@ -5300,6 +5889,8 @@ mod tests {
                 initial_used_bytes: None,
                 blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
             }
         };
 
@@ -5546,6 +6137,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", ""), "te1").await.unwrap();
@@ -5710,6 +6303,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", ""), "te1").await.unwrap();
@@ -5791,6 +6386,8 @@ mod tests {
             nic_rx_delta: None,
             nic_tx_delta: None,
             landing_protocols: Vec::new(),
+            tcp_state: None,
+            flow_snapshot: None,
         };
 
         for (node, up, down, target, rtt) in [
@@ -5892,6 +6489,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", "10.0.0.1"), "te1").await.unwrap();
@@ -6056,6 +6655,8 @@ mod tests {
                     initial_used_bytes: None,
                     blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
                 },
                 "tok-smart",
             )
@@ -6117,6 +6718,8 @@ mod tests {
             nic_rx_delta: None,
             nic_tx_delta: None,
             landing_protocols: Vec::new(),
+            tcp_state: None,
+            flow_snapshot: None,
         };
 
         // 1.2.0 node report -> downgraded to Failover, no ConfigChanged notification.
@@ -6233,6 +6836,8 @@ mod tests {
                     initial_used_bytes: None,
                     blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
                 },
                 token,
             )
@@ -6434,6 +7039,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
 
         // 1. OverseasDirect defaults to empty blocked_protocols and counts under entry_nodes
@@ -6612,6 +7219,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
 
         // 1. Entry defaults to CN when country omitted; Landing defaults to "" when omitted.
@@ -6635,6 +7244,10 @@ mod tests {
             psk: Some("snell-psk-test-123".into()),
             snell_version: Some(6),
             sni: None,
+            anytls_cert_mode: None,
+            anytls_acme_dns: None,
+            anytls_acme_wildcard: None,
+            anytls_acme_env: None,
             wg_peer_name: None,
             wg_mtu: None,
         }];
@@ -6782,6 +7395,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
 
         let (_, Json(entry_view)) = create_node(
@@ -6828,6 +7443,8 @@ mod tests {
                     transport: Protocol::TcpUdp,
                     detail: "ss".into(),
                 }],
+                tcp_state: None,
+            flow_snapshot: None,
             }
         };
 
@@ -6970,6 +7587,10 @@ mod tests {
             psk: None,
             snell_version: None,
             sni: None,
+            anytls_cert_mode: None,
+            anytls_acme_dns: None,
+            anytls_acme_wildcard: None,
+            anytls_acme_env: None,
             wg_peer_name: None,
             wg_mtu: None,
         };
@@ -6982,6 +7603,10 @@ mod tests {
             psk: Some("od-snell-psk-123".into()),
             snell_version: Some(6),
             sni: None,
+            anytls_cert_mode: None,
+            anytls_acme_dns: None,
+            anytls_acme_wildcard: None,
+            anytls_acme_env: None,
             wg_peer_name: None,
             wg_mtu: None,
         };
@@ -7014,6 +7639,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: vec![ss_spec.clone(), snell_spec.clone()],
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
         let (_, Json(od_view)) = create_node(AdminAuth, State(state.clone()), Json(create_req))
             .await
@@ -7115,6 +7742,8 @@ mod tests {
                     transport: Protocol::TcpUdp,
                     detail: "ss".into(),
                 }],
+                tcp_state: None,
+            flow_snapshot: None,
             }),
         )
         .await
@@ -7138,5 +7767,393 @@ mod tests {
             .unwrap();
         assert_eq!(od_after.traffic_quota.used_bytes, 200_000);
         assert_eq!(od_after.runtime.active_connections, 5);
+    }
+
+    #[tokio::test]
+    async fn ix_pairs_api_validates_roles_and_syncs_via_node_endpoints() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("missing/ss-rust.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        let mk_req = |name: &str, role: NodeRole, paired: Option<Vec<i64>>| CreateNodeRequest {
+            name: name.into(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: "1.2.3.4".into(),
+            private_ip: String::new(),
+            region: String::new(),
+            country: None,
+            line_tag: String::new(),
+            port_range: "10000-60000".into(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: conduit_deck_shared::models::TrafficQuotaCycle::Unlimited,
+            traffic_limit_bytes: None,
+            traffic_count_mode: conduit_deck_shared::models::TrafficCountMode::Bidirectional,
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+            blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: paired,
+            tcp_tuning: None,
+        };
+
+        let (_, Json(exit1)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("IX-HK-1", NodeRole::Exit, None)),
+        )
+        .await
+        .unwrap();
+        let (_, Json(exit2)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("IX-JP-2", NodeRole::Exit, None)),
+        )
+        .await
+        .unwrap();
+        let (_, Json(relay)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("Relay-1", NodeRole::Relay, None)),
+        )
+        .await
+        .unwrap();
+
+        // Creating an entry node with valid paired exit returns paired_ix_node_ids immediately
+        let (_, Json(entry1)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("Entry-SZ", NodeRole::Entry, Some(vec![exit1.node.id]))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(entry1.paired_ix_node_ids, vec![exit1.node.id]);
+
+        // Invalid role pair is rejected
+        let bad = update_ix_pairs(
+            AdminAuth,
+            State(state.clone()),
+            Json(UpdateIxPairsRequest {
+                pairs: vec![IxNodePair {
+                    entry_node_id: entry1.node.id,
+                    exit_node_id: relay.node.id,
+                }],
+            }),
+        )
+        .await;
+        assert!(bad.is_err());
+
+        // Valid batch update replaces all pairs
+        let Json(updated) = update_ix_pairs(
+            AdminAuth,
+            State(state.clone()),
+            Json(UpdateIxPairsRequest {
+                pairs: vec![IxNodePair {
+                    entry_node_id: entry1.node.id,
+                    exit_node_id: exit2.node.id,
+                }],
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            updated.pairs,
+            vec![IxNodePair {
+                entry_node_id: entry1.node.id,
+                exit_node_id: exit2.node.id,
+            }]
+        );
+
+        // Changing role away from Entry clears its pairs
+        let Json(changed) = update_node(
+            AdminAuth,
+            State(state.clone()),
+            Path(entry1.node.id),
+            Json(UpdateNodeRequest {
+                role: Some(NodeRole::Relay),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(changed.paired_ix_node_ids.is_empty());
+        let Json(after_clear) = list_ix_pairs(AdminAuth, State(state.clone())).await.unwrap();
+        assert!(after_clear.pairs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn acme_settings_masks_secrets_and_resolves_anytls_deploy_defaults_and_overrides() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("missing/ss-rust.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        // 1. Save Cloudflare credentials + default SNI
+        let mut cf_creds = HashMap::new();
+        cf_creds.insert("CF_Token".to_string(), "cf_super_secret_token_9876".to_string());
+        cf_creds.insert("CF_Zone_ID".to_string(), "0123456789abcdef0123456789abcdef".to_string());
+        let Json(view1) = update_acme_settings(
+            AdminAuth,
+            State(state.clone()),
+            Json(UpdateAcmeSettingsRequest {
+                provider: Some("dns_cf".to_string()),
+                default_sni: Some("example.com".to_string()),
+                default_wildcard: Some(true),
+                credentials: Some(cf_creds),
+                clear_provider_credentials: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view1.provider, "dns_cf");
+        assert_eq!(view1.default_sni, "example.com");
+        assert!(view1.default_wildcard);
+        assert_eq!(view1.configured_providers, vec!["dns_cf".to_string()]);
+        let masked_cf = view1.masked_credentials.get("dns_cf").unwrap();
+        assert!(!masked_cf.get("CF_Token").unwrap().contains("super_secret"));
+        assert!(masked_cf.get("CF_Token").unwrap().starts_with("cf_s"));
+
+        // 2. Also configure Aliyun DNS credentials without losing CF credentials
+        let mut ali_creds = HashMap::new();
+        ali_creds.insert("Ali_Key".to_string(), "LTAI5tAliyunKey1234".to_string());
+        ali_creds.insert("Ali_Secret".to_string(), "AliyunSecretValue5678".to_string());
+        let Json(view2) = update_acme_settings(
+            AdminAuth,
+            State(state.clone()),
+            Json(UpdateAcmeSettingsRequest {
+                provider: Some("dns_ali".to_string()),
+                default_sni: None,
+                default_wildcard: None,
+                credentials: Some(ali_creds),
+                clear_provider_credentials: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(view2.provider, "dns_ali");
+        assert_eq!(view2.default_sni, "example.com");
+        assert_eq!(
+            view2.configured_providers,
+            vec!["dns_ali".to_string(), "dns_cf".to_string()]
+        );
+
+        // 3. Resolving an ACME deploy spec with empty SNI uses default_sni + active provider creds
+        let spec_default = LandingProtocolDeploySpec {
+            protocol: LandingProtocolKind::Anytls,
+            port: Some(8443),
+            ss_cipher: None,
+            password: None,
+            username: None,
+            psk: None,
+            snell_version: None,
+            sni: None,
+            anytls_cert_mode: Some("acme".to_string()),
+            anytls_acme_dns: None,
+            anytls_acme_wildcard: None,
+            anytls_acme_env: None,
+            wg_peer_name: None,
+            wg_mtu: None,
+        };
+        let (resolved, env) = resolve_landing_deploy_with_acme(&state, &spec_default)
+            .await
+            .unwrap();
+        assert_eq!(resolved.sni.as_deref(), Some("example.com"));
+        assert_eq!(resolved.anytls_cert_mode.as_deref(), Some("acme-dns"));
+        assert_eq!(resolved.anytls_acme_dns.as_deref(), Some("dns_ali"));
+        assert_eq!(resolved.anytls_acme_wildcard, Some(true));
+        assert_eq!(env.get("Ali_Key").map(String::as_str), Some("LTAI5tAliyunKey1234"));
+        assert_eq!(env.get("Ali_Secret").map(String::as_str), Some("AliyunSecretValue5678"));
+
+        // 4. Per-node custom SNI & provider override works cleanly
+        let spec_custom = LandingProtocolDeploySpec {
+            sni: Some("hk1.example.com".to_string()),
+            anytls_acme_dns: Some("dns_cf".to_string()),
+            anytls_acme_wildcard: Some(false),
+            ..spec_default
+        };
+        let (resolved_cf, env_cf) = resolve_landing_deploy_with_acme(&state, &spec_custom)
+            .await
+            .unwrap();
+        assert_eq!(resolved_cf.sni.as_deref(), Some("hk1.example.com"));
+        assert_eq!(resolved_cf.anytls_cert_mode.as_deref(), Some("acme-cf"));
+        assert_eq!(resolved_cf.anytls_acme_dns.as_deref(), Some("dns_cf"));
+        assert_eq!(resolved_cf.anytls_acme_wildcard, Some(false));
+        assert_eq!(
+            env_cf.get("CF_Token").map(String::as_str),
+            Some("cf_super_secret_token_9876")
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_tuning_defaults_by_role_persists_live_state_and_validates() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("missing/ss-rust.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        let mk_req = |name: &str, role: NodeRole, tcp: Option<TcpTuningConfig>| CreateNodeRequest {
+            name: name.into(),
+            role,
+            ip_stack: IpStack::Ipv4,
+            public_ip: "203.0.113.10".into(),
+            private_ip: String::new(),
+            region: "HK".into(),
+            country: Some("HK".into()),
+            line_tag: String::new(),
+            port_range: "10000-60000".into(),
+            remark: String::new(),
+            is_po_intranet: false,
+            proxy_protocol: String::new(),
+            proxy_host: String::new(),
+            proxy_port: None,
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            disable_terminal: false,
+            traffic_quota_cycle: conduit_deck_shared::models::TrafficQuotaCycle::Unlimited,
+            traffic_limit_bytes: None,
+            traffic_count_mode: conduit_deck_shared::models::TrafficCountMode::Bidirectional,
+            traffic_reset_day: 1,
+            traffic_reset_month: 1,
+            initial_used_bytes: None,
+            blocked_protocols: None,
+            landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: tcp,
+        };
+
+        // Entry node defaults to fq + bbr + balanced (16MB)
+        let (_, Json(entry_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("Entry-BBR", NodeRole::Entry, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            entry_view.node.tcp_tuning,
+            Some(TcpTuningConfig {
+                qdisc: "fq".into(),
+                congestion_control: "bbr".into(),
+                buffer_profile: "balanced".into(),
+            })
+        );
+
+        // Landing node defaults to fq + bbr + high_bdp (32MB)
+        let (_, Json(landing_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req("Landing-BBR", NodeRole::Landing, None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            landing_view.node.tcp_tuning,
+            Some(TcpTuningConfig {
+                qdisc: "fq".into(),
+                congestion_control: "bbr".into(),
+                buffer_profile: "high_bdp".into(),
+            })
+        );
+
+        // Invalid qdisc is rejected
+        let bad = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(mk_req(
+                "Bad-BBR",
+                NodeRole::Relay,
+                Some(TcpTuningConfig {
+                    qdisc: "rm -rf /".into(),
+                    congestion_control: "bbr".into(),
+                    buffer_profile: "balanced".into(),
+                }),
+            )),
+        )
+        .await;
+        assert!(bad.is_err());
+
+        // Node report persists tcp_state and returns it in list_nodes
+        let live_state = conduit_deck_shared::models::NodeTcpState {
+            qdisc: "fq".into(),
+            congestion_control: "bbr".into(),
+            available_cc: vec!["reno".into(), "cubic".into(), "bbr".into()],
+            kernel_version: "6.8.0-generic".into(),
+            rmem_max: Some(16_777_216),
+            wmem_max: Some(16_777_216),
+            bbr_v3: false,
+        };
+        assert!(live_state.matches_config(entry_view.node.tcp_tuning.as_ref().unwrap()));
+        assert!(!live_state.matches_config(landing_view.node.tcp_tuning.as_ref().unwrap()));
+
+        let _ = node_report(
+            NodeAuth(entry_view.node.clone()),
+            State(state.clone()),
+            Json(NodeStatusReport {
+                node_version: "1.7.0".into(),
+                cpu_usage: 2.0,
+                mem_usage: 15.0,
+                active_connections: 1,
+                uptime_secs: 300,
+                interfaces: vec![],
+                listener_errors: vec![],
+                traffic: vec![],
+                occupied_tcp_ports: vec![],
+                occupied_udp_ports: vec![],
+                rule_latencies: vec![],
+                security_health: None,
+                terminal_disabled: false,
+                applied_revision: Some(1),
+                nic_rx_delta: None,
+                nic_tx_delta: None,
+                landing_protocols: vec![],
+                tcp_state: Some(live_state.clone()),
+            flow_snapshot: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let nodes = list_nodes(AdminAuth, State(state.clone())).await.unwrap().0;
+        let found = nodes.iter().find(|n| n.node.id == entry_view.node.id).unwrap();
+        assert_eq!(found.runtime.tcp_state, Some(live_state));
     }
 }

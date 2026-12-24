@@ -21,6 +21,7 @@ import type {
 import { protocolLabel, roleBadgeTone, roleLabel } from '../utils/format';
 import { normalizeCountryCode, resolveNodeCountry } from '../utils/country';
 import { CountryLabel } from '../components/CountryFlag';
+import { getPairedEntryIdsForExit, getPairedExitIdsForEntry } from '../utils/ixPairs';
 import { Badge, EmptyState } from '../components/ui';
 
 interface LookingGlassPageProps {
@@ -161,10 +162,14 @@ export function LookingGlassPage({
 
   const handleBuildRule = (item: LookingGlassResultItem, normalizedTarget: string) => {
     const parsed = parseHostPort(normalizedTarget);
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
     const entryNodes = nodes.filter((n) => n.role === 'entry');
     const exitNodes = nodes.filter((n) => n.role === 'exit');
     const relayNodes = nodes.filter(
       (n) => n.role === 'relay' || n.role === 'overseas_direct',
+    );
+    const firstPairedEntry = entryNodes.find(
+      (n) => getPairedExitIdsForEntry(nodeMap, n.id).size > 0,
     );
     const hasIxPair = entryNodes.length > 0 && exitNodes.length > 0;
 
@@ -179,8 +184,12 @@ export function LookingGlassPage({
     };
 
     if (item.node_role === 'exit') {
+      const pairedEntries = getPairedEntryIdsForExit(nodeMap, item.node_id);
       prefill.mode = 'ix_chain';
-      prefill.entry_node_id = entryNodes.find((n) => n.id !== item.node_id)?.id ?? 0;
+      prefill.entry_node_id =
+        entryNodes.find((n) => n.id !== item.node_id && pairedEntries.has(n.id))?.id ??
+        entryNodes.find((n) => n.id !== item.node_id)?.id ??
+        0;
       prefill.exit_node_id = item.node_id;
       prefill.exit_outbound_ip = bindIp;
       prefill.rule_group = 'dedicated_only';
@@ -189,13 +198,16 @@ export function LookingGlassPage({
       prefill.egress_node_id = item.node_id;
       prefill.egress_outbound_ip = bindIp;
       prefill.mode = hasIxPair ? 'ix_chain' : 'direct';
-      prefill.entry_node_id = hasIxPair
-        ? (entryNodes[0]?.id ?? 0)
+      const chosenEntryId = hasIxPair
+        ? (firstPairedEntry?.id ?? entryNodes[0]?.id ?? 0)
         : (relayNodes.find((n) => n.id !== item.node_id)?.id ?? 0);
+      prefill.entry_node_id = chosenEntryId;
       if (hasIxPair) {
+        const pairedExits = getPairedExitIdsForEntry(nodeMap, chosenEntryId);
         prefill.exit_node_id =
-          exitNodes.find((n) => n.id !== item.node_id && n.id !== prefill.entry_node_id)
-            ?.id ?? 0;
+          exitNodes.find(
+            (n) => n.id !== item.node_id && n.id !== chosenEntryId && pairedExits.has(n.id),
+          )?.id ?? 0;
       }
       prefill.rule_group = 'with_landing';
       const itemCountry = normalizeCountryCode(item.node_country || item.node_region);
@@ -210,7 +222,9 @@ export function LookingGlassPage({
       prefill.entry_node_id = item.node_id;
       prefill.entry_outbound_ip = bindIp;
       if (exitNodes.length > 0) {
-        prefill.exit_node_id = exitNodes.find((n) => n.id !== item.node_id)?.id ?? 0;
+        const pairedExits = getPairedExitIdsForEntry(nodeMap, item.node_id);
+        prefill.exit_node_id =
+          exitNodes.find((n) => n.id !== item.node_id && pairedExits.has(n.id))?.id ?? 0;
       }
       prefill.rule_group = 'dedicated_only';
     }

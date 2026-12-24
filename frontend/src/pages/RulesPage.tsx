@@ -99,6 +99,7 @@ interface RulesPageProps {
   loading: boolean;
   onCreate: (targetCountry?: string) => void;
   onEdit: (rule: ForwardRule) => void;
+  onManageIxPairs?: (focusNodeId?: number | null) => void;
   onChanged: () => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
@@ -573,6 +574,7 @@ export function RulesPage({
   loading,
   onCreate,
   onEdit,
+  onManageIxPairs,
   onChanged,
   onNotify,
 }: RulesPageProps) {
@@ -1576,8 +1578,18 @@ export function RulesPage({
                               )}
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                              <Badge tone={rule.mode === 'ix_chain' ? 'accent' : 'neutral'}>
-                                {ruleTopologyBadgeLabel(rule)}
+                              <Badge
+                                tone={
+                                  rule.mode === 'ix_chain'
+                                    ? 'accent'
+                                    : getEntryHops(rule).some(
+                                          (h) => nodeMap.get(h.node_id)?.role === 'entry',
+                                        )
+                                      ? 'info'
+                                      : 'neutral'
+                                }
+                              >
+                                {ruleTopologyBadgeLabel(rule, nodeMap)}
                               </Badge>
                               <Badge tone="neutral">{ruleGroupLabel(rule.rule_group)}</Badge>
                               {destCountry && (
@@ -1955,6 +1967,7 @@ export function RulesPage({
         nodes={nodes}
         onClose={() => setImportOpen(false)}
         onCreated={onChanged}
+        onOpenIxPairs={onManageIxPairs}
         onNotify={onNotify}
       />
 

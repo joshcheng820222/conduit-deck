@@ -17,13 +17,16 @@ import {
 } from 'lucide-react';
 import { api, clearToken, getToken } from './api/client';
 import type {
+  AcmeSettingsView,
   ForwardRule,
+  LiveMeshSnapshotResponse,
   LiveTrafficResponse,
   NodeView,
   OverviewResponse,
   RulePrefill,
   SiteSettingsView,
 } from './api/types';
+import { IxPairsDrawer } from './components/IxPairsDrawer';
 import { LandingProtocolsDrawer } from './components/LandingProtocolsDrawer';
 import { NodeDrawer } from './components/NodeDrawer';
 import { RuleDrawer } from './components/RuleDrawer';
@@ -96,17 +99,21 @@ export default function App() {
     site_title: 'ConduitDeck',
     logo_data_url: '',
   });
+  const [acmeSettings, setAcmeSettings] = useState<AcmeSettingsView | null>(null);
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [fullscreenFlow, setFullscreenFlow] = useState(false);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [liveTraffic, setLiveTraffic] = useState<LiveTrafficResponse | null>(null);
+  const [liveMesh, setLiveMesh] = useState<LiveMeshSnapshotResponse | null>(null);
   const [loading, setLoading] = useState(false);
 
   const [nodeDrawerOpen, setNodeDrawerOpen] = useState(false);
   const [editingNode, setEditingNode] = useState<NodeView | null>(null);
   const [landingNodeId, setLandingNodeId] = useState<number | null>(null);
+  const [ixPairsDrawerOpen, setIxPairsDrawerOpen] = useState(false);
+  const [ixPairsFocusNodeId, setIxPairsFocusNodeId] = useState<number | null>(null);
 
   const [ruleDrawerOpen, setRuleDrawerOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<ForwardRule | null>(null);
@@ -211,9 +218,25 @@ export default function App() {
     }
   }, []);
 
+  const fetchLiveMesh = useCallback(async () => {
+    if (!getToken()) return;
+    try {
+      const res = await api.liveMesh();
+      setLiveMesh(res);
+    } catch {
+      // Keep previous sample on transient poll failure
+    }
+  }, []);
+
   useEffect(() => {
     if (!authed) return;
     fetchOverview();
+    api
+      .getAcmeSettings()
+      .then((res) => setAcmeSettings(res))
+      .catch(() => {
+        // Ignore transient failure; SettingsDrawer will retry on open
+      });
     const timer = setInterval(() => {
       fetchOverview(true);
     }, 5000);
@@ -230,19 +253,28 @@ export default function App() {
   }, [authed, fetchLiveTraffic]);
 
   useEffect(() => {
+    if (!authed || tab !== 'flow') return;
+    fetchLiveMesh();
+    const timer = setInterval(() => {
+      fetchLiveMesh();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [authed, tab, fetchLiveMesh]);
+
+  useEffect(() => {
     if (tab !== 'flow' && fullscreenFlow) {
       setFullscreenFlow(false);
     }
   }, [tab, fullscreenFlow]);
 
   useEffect(() => {
-    if (!fullscreenFlow || nodeDrawerOpen || ruleDrawerOpen || settingsOpen) return;
+    if (!fullscreenFlow || nodeDrawerOpen || ruleDrawerOpen || settingsOpen || ixPairsDrawerOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setFullscreenFlow(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [fullscreenFlow, nodeDrawerOpen, ruleDrawerOpen, settingsOpen]);
+  }, [fullscreenFlow, nodeDrawerOpen, ruleDrawerOpen, settingsOpen, ixPairsDrawerOpen]);
 
   if (!authed) {
     return (
@@ -324,6 +356,22 @@ export default function App() {
           {overview.online_nodes}/{overview.total_nodes}
         </span>
       );
+    }
+    if (key === 'flow' && liveTraffic) {
+      const total = liveTraffic.total_download_bps + liveTraffic.total_upload_bps;
+      if (total > 0) {
+        return (
+          <span
+            style={{
+              backgroundColor: 'var(--ok-soft)',
+              color: 'var(--ok-soft-fg)',
+            }}
+            className="rounded-[2px] px-1.5 py-0.5 font-mono text-[10px] font-medium"
+          >
+            {formatMbps(total)}
+          </span>
+        );
+      }
     }
     return null;
   };
@@ -601,6 +649,10 @@ export default function App() {
                 loading={loading}
                 onCreate={(targetCountry) => openCreateRule(targetCountry)}
                 onEdit={openEditRule}
+                onManageIxPairs={(focusId = null) => {
+                  setIxPairsFocusNodeId(focusId);
+                  setIxPairsDrawerOpen(true);
+                }}
                 onChanged={() => fetchOverview(true)}
                 onNotify={notify}
               />
@@ -613,6 +665,10 @@ export default function App() {
                 onCreate={openCreateNode}
                 onEdit={openEditNode}
                 onManageLanding={(node) => setLandingNodeId(node.id)}
+                onManageIxPairs={(focusId = null) => {
+                  setIxPairsFocusNodeId(focusId);
+                  setIxPairsDrawerOpen(true);
+                }}
                 onChanged={() => fetchOverview(true)}
                 onNotify={notify}
               />
@@ -642,11 +698,13 @@ export default function App() {
                 rules={rules}
                 hopLatencies={overview?.hop_latencies ?? []}
                 live={liveTraffic}
+                mesh={liveMesh}
                 fullscreen={fullscreenFlow}
                 onToggleFullscreen={() => setFullscreenFlow((prev) => !prev)}
                 onEditNode={openEditNode}
                 onEditRule={openEditRule}
                 onCreateRule={() => openCreateRule()}
+                onNavigateNodes={() => setTab('nodes')}
               />
             )}
             {tab === 'telegram' && <TelegramPage onNotify={notify} />}
@@ -669,6 +727,8 @@ export default function App() {
       <NodeDrawer
         open={nodeDrawerOpen}
         editing={editingNode}
+        allNodes={nodes}
+        acmeSettings={acmeSettings}
         onClose={() => setNodeDrawerOpen(false)}
         onSaved={() => fetchOverview(true)}
         onOpenLanding={(node) => {
@@ -681,6 +741,8 @@ export default function App() {
       <LandingProtocolsDrawer
         open={landingNodeId !== null}
         node={landingNodeId !== null ? nodes.find((n) => n.id === landingNodeId) ?? null : null}
+        acmeSettings={acmeSettings}
+        onOpenSettings={() => setSettingsOpen(true)}
         onClose={() => setLandingNodeId(null)}
         onChanged={() => fetchOverview(true)}
         onNotify={notify}
@@ -693,6 +755,20 @@ export default function App() {
         nodes={nodes}
         onClose={() => setRuleDrawerOpen(false)}
         onSaved={() => fetchOverview(true)}
+        onOpenIxPairs={(focusId = null) => {
+          setIxPairsFocusNodeId(focusId);
+          setIxPairsDrawerOpen(true);
+        }}
+        onNotify={notify}
+      />
+
+      <IxPairsDrawer
+        open={ixPairsDrawerOpen}
+        nodes={nodes}
+        rules={rules}
+        focusNodeId={ixPairsFocusNodeId}
+        onClose={() => setIxPairsDrawerOpen(false)}
+        onSaved={() => fetchOverview(true)}
         onNotify={notify}
       />
 
@@ -701,6 +777,8 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         siteSettings={siteSettings}
         onSavedSiteSettings={setSiteSettings}
+        acmeSettings={acmeSettings}
+        onSavedAcmeSettings={setAcmeSettings}
         themeMode={themeMode}
         onChangeThemeMode={setThemeMode}
         rayMode={rayMode}

@@ -1,4 +1,5 @@
 import type { LandingProtocolDetail, LandingProtocolKind, Protocol } from '../api/types';
+import { isAcmeCertMode } from './acmeProviders';
 
 export interface LandingProtocolMeta {
   kind: LandingProtocolKind;
@@ -140,6 +141,8 @@ export function buildLandingClientConfigs(
     serverHost: string;
     serverPort: number;
     tag: string;
+    /** When true (direct node share), ACME-backed AnyTLS uses its verified domain SNI as primary server host. */
+    preferSniAsHost?: boolean;
   },
 ): LandingClientConfigs {
   const host = opts.serverHost.trim();
@@ -238,27 +241,33 @@ export function buildLandingClientConfigs(
     case 'anytls': {
       const password = detail.password || '';
       const sni = detail.sni || 'www.bing.com';
-      const customCert = detail.cert_mode === 'custom';
-      const skipVerify = !customCert;
-      const fp = detail.cert_sha256 || '';
+      const isAcme = isAcmeCertMode(detail.cert_mode);
+      const caVerified = detail.cert_mode === 'custom' || isAcme;
+      const skipVerify = !caVerified;
+      const effectiveHost =
+        opts.preferSniAsHost && isAcme && sni && sni !== 'www.bing.com' ? sni : host;
+      const effectiveUriHost = formatHostForUri(effectiveHost);
+      // Only pin leaf certificate SHA-256 for self-signed certs; CA / ACME certs
+      // rely on system CA validation so automatic renewal stays zero-downtime.
+      const fp = !caVerified ? detail.cert_sha256 || '' : '';
       const surgeParts = [
         `${tag} = anytls`,
-        host,
+        effectiveHost,
         String(port),
         `password=${password}`,
         `sni=${sni}`,
       ];
       if (fp) {
         surgeParts.push(`server-cert-fingerprint-sha256=${fp}`);
-      } else if (skipVerify) {
-        surgeParts.push('skip-cert-verify=true');
+      } else {
+        surgeParts.push(`skip-cert-verify=${skipVerify}`);
       }
       surgeParts.push('reuse=true');
 
       const clashLines = [
         `- name: "${escapeYaml(tag)}"`,
         `  type: anytls`,
-        `  server: ${host}`,
+        `  server: ${effectiveHost}`,
         `  port: ${port}`,
         `  password: "${escapeYaml(password)}"`,
         `  sni: "${escapeYaml(sni)}"`,
@@ -269,14 +278,14 @@ export function buildLandingClientConfigs(
       }
 
       return {
-        uri: `anytls://${encodeURIComponent(password)}@${uriHost}:${port}/?sni=${encodeURIComponent(sni)}&insecure=${skipVerify ? 1 : 0}#${encodeURIComponent(tag)}`,
+        uri: `anytls://${encodeURIComponent(password)}@${effectiveUriHost}:${port}/?sni=${encodeURIComponent(sni)}&insecure=${skipVerify ? 1 : 0}#${encodeURIComponent(tag)}`,
         surge: surgeParts.join(', '),
         clash: clashLines.join('\n'),
         singbox: JSON.stringify(
           {
             type: 'anytls',
             tag,
-            server: host,
+            server: effectiveHost,
             server_port: port,
             password,
             tls: {

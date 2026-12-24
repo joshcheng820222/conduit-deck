@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use conduit_deck_shared::models::{
-    validate_landing_deploy_spec, validate_wg_peer_name, LandingProtocolDetail,
+    is_acme_cert_mode, validate_landing_deploy_spec, validate_wg_peer_name, LandingProtocolDetail,
     LandingProtocolKind, LandingProtocolSummary, LandingWgPeerInfo, Protocol,
 };
 use conduit_deck_shared::protocol::{
@@ -17,7 +17,7 @@ use crate::client::ControlClient;
 use crate::metrics::collect_occupied_ports;
 
 const MAX_OUTPUT_BYTES: usize = 32 * 1024;
-const SCRIPT_TIMEOUT_SECS: u64 = 150;
+const SCRIPT_TIMEOUT_SECS: u64 = 270;
 
 #[derive(Debug, Clone)]
 pub struct SsRustPaths {
@@ -336,6 +336,11 @@ fn inspect_details_sync(
             sni: None,
             cert_mode: None,
             cert_sha256: None,
+            acme_dns: None,
+            acme_wildcard: None,
+            cert_issuer: None,
+            cert_expires_at: None,
+            acme_renew_timer_active: None,
             wg_backend: None,
             wg_mtu: None,
             wg_server_pub: None,
@@ -407,6 +412,11 @@ fn inspect_details_sync(
             sni: None,
             cert_mode: None,
             cert_sha256: None,
+            acme_dns: None,
+            acme_wildcard: None,
+            cert_issuer: None,
+            cert_expires_at: None,
+            acme_renew_timer_active: None,
             wg_backend: None,
             wg_mtu: None,
             wg_server_pub: None,
@@ -458,6 +468,11 @@ fn inspect_details_sync(
             sni: None,
             cert_mode: None,
             cert_sha256: None,
+            acme_dns: None,
+            acme_wildcard: None,
+            cert_issuer: None,
+            cert_expires_at: None,
+            acme_renew_timer_active: None,
             wg_backend: None,
             wg_mtu: None,
             wg_server_pub: None,
@@ -472,6 +487,8 @@ fn inspect_details_sync(
         let mut password = None;
         let mut sni = None;
         let mut cert_mode = None;
+        let mut acme_dns = None;
+        let mut acme_wildcard = None;
         if installed {
             if let Ok(raw) = std::fs::read_to_string(paths.anytls_cfg()) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -511,12 +528,24 @@ fn inspect_details_sync(
                         } else {
                             cert_mode = Some("self-signed".to_string());
                         }
+                        if let Some(d) = meta.get("ACME_DNS").filter(|s| !s.is_empty()) {
+                            acme_dns = Some(d.clone());
+                        } else if cert_mode.as_deref() == Some("acme-cf") {
+                            acme_dns = Some("dns_cf".to_string());
+                        }
+                        if let Some(w) = meta.get("ACME_WILDCARD").filter(|s| !s.is_empty()) {
+                            acme_wildcard = Some(w == "1" || w.eq_ignore_ascii_case("true"));
+                        }
                     }
                 }
             }
         }
         let running = installed && is_running("ss-rust-anytls.service", port, false, false);
-        let detail = sni.clone().unwrap_or_default();
+        let detail = match (sni.as_deref(), cert_mode.as_deref()) {
+            (Some(s), Some(m)) if is_acme_cert_mode(m) => format!("{s} · ACME"),
+            (Some(s), _) => s.to_string(),
+            _ => String::new(),
+        };
         out.push(LandingProtocolDetail {
             protocol: LandingProtocolKind::Anytls,
             installed,
@@ -533,6 +562,11 @@ fn inspect_details_sync(
             sni,
             cert_mode,
             cert_sha256: None,
+            acme_dns,
+            acme_wildcard,
+            cert_issuer: None,
+            cert_expires_at: None,
+            acme_renew_timer_active: None,
             wg_backend: None,
             wg_mtu: None,
             wg_server_pub: None,
@@ -593,6 +627,11 @@ fn inspect_details_sync(
             sni: None,
             cert_mode: None,
             cert_sha256: None,
+            acme_dns: None,
+            acme_wildcard: None,
+            cert_issuer: None,
+            cert_expires_at: None,
+            acme_renew_timer_active: None,
             wg_backend: installed.then_some(backend),
             wg_mtu,
             wg_server_pub,
@@ -656,7 +695,18 @@ async fn check_systemd_active(unit: &'static str) -> Option<bool> {
     Some(stdout.trim() == "active")
 }
 
-async fn read_anytls_cert_sha256(paths: &SsRustPaths) -> Option<String> {
+struct AnytlsCertInfo {
+    sha256: Option<String>,
+    issuer: Option<String>,
+    expires_at: Option<String>,
+}
+
+async fn read_anytls_cert_info(paths: &SsRustPaths) -> AnytlsCertInfo {
+    let mut info = AnytlsCertInfo {
+        sha256: None,
+        issuer: None,
+        expires_at: None,
+    };
     let mut crt_path = paths.anytls_crt();
     if let Ok(raw) = std::fs::read_to_string(paths.anytls_cfg()) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -674,9 +724,9 @@ async fn read_anytls_cert_sha256(paths: &SsRustPaths) -> Option<String> {
         }
     }
     if !crt_path.is_file() {
-        return None;
+        return info;
     }
-    let out = tokio::time::timeout(
+    let Ok(Ok(out)) = tokio::time::timeout(
         Duration::from_secs(5),
         Command::new("openssl")
             .arg("x509")
@@ -685,27 +735,46 @@ async fn read_anytls_cert_sha256(paths: &SsRustPaths) -> Option<String> {
             .arg("-noout")
             .arg("-fingerprint")
             .arg("-sha256")
+            .arg("-issuer")
+            .arg("-enddate")
             .stdin(Stdio::null())
             .output(),
     )
     .await
-    .ok()?
-    .ok()?;
+    else {
+        return info;
+    };
     if !out.status.success() {
-        return None;
+        return info;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let hex_part = stdout.split('=').nth(1)?.trim();
-    let fp: String = hex_part
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if fp.len() == 64 {
-        Some(fp)
-    } else {
-        None
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("sha256 Fingerprint=")
+            .or_else(|| trimmed.strip_prefix("SHA256 Fingerprint="))
+        {
+            let fp: String = rest
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if fp.len() == 64 {
+                info.sha256 = Some(fp);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("issuer=") {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                info.issuer = Some(clean.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("notAfter=") {
+            let clean = rest.trim();
+            if !clean.is_empty() {
+                info.expires_at = Some(clean.to_string());
+            }
+        }
     }
+    info
 }
 
 pub async fn inspect_landing_protocols_at(paths: &SsRustPaths) -> Vec<LandingProtocolDetail> {
@@ -739,7 +808,27 @@ pub async fn inspect_landing_protocols_at(paths: &SsRustPaths) -> Vec<LandingPro
         }
         match d.protocol {
             LandingProtocolKind::Anytls => {
-                d.cert_sha256 = read_anytls_cert_sha256(paths).await;
+                let cert_info = read_anytls_cert_info(paths).await;
+                let is_ca_verified = d
+                    .cert_mode
+                    .as_deref()
+                    .is_some_and(|m| m == "custom" || is_acme_cert_mode(m));
+                // Do not expose leaf cert SHA-256 fingerprint for CA-verified / ACME certs
+                // so clients never pin a rotating leaf cert.
+                d.cert_sha256 = if is_ca_verified {
+                    None
+                } else {
+                    cert_info.sha256
+                };
+                d.cert_issuer = cert_info.issuer;
+                d.cert_expires_at = cert_info.expires_at;
+                if d.cert_mode.as_deref().is_some_and(is_acme_cert_mode) {
+                    d.acme_renew_timer_active = if paths.skip_systemd {
+                        Some(paths.unit_dir.join("ss-rust-anytls-renew.timer").is_file())
+                    } else {
+                        check_systemd_active("ss-rust-anytls-renew.timer").await
+                    };
+                }
             }
             LandingProtocolKind::Wg => {
                 d.wg_peers = read_wg_peers(paths);
@@ -833,6 +922,7 @@ async fn run_ss_rust_script(
     args: Vec<String>,
     public_ipv4: Option<&str>,
     public_ipv6: Option<&str>,
+    extra_envs: &HashMap<String, String>,
 ) -> Result<(bool, Option<i32>, String), String> {
     let mut cmd = Command::new("bash");
     cmd.arg(script_path);
@@ -849,6 +939,11 @@ async fn run_ss_rust_script(
     }
     if let Some(ip6) = public_ipv6.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.env("SS_RUST_PUBLIC_IPV6", ip6);
+    }
+    for (k, v) in extra_envs {
+        if !k.trim().is_empty() && !v.is_empty() {
+            cmd.env(k, v);
+        }
     }
     if let Some(ref proxy) = client.cfg.control_proxy {
         let url = proxy.reqwest_url();
@@ -872,7 +967,12 @@ async fn run_ss_rust_script(
                 combined.push(b'\n');
             }
             combined.extend_from_slice(&out.stderr);
-            let cleaned = strip_ansi_and_truncate(&combined);
+            let mut cleaned = strip_ansi_and_truncate(&combined);
+            for secret in extra_envs.values() {
+                if secret.len() >= 6 {
+                    cleaned = cleaned.replace(secret, "[REDACTED]");
+                }
+            }
             Ok((out.status.success(), out.status.code(), cleaned))
         }
         Ok(Err(e)) => Err(format!("等待 ss-rust.sh 执行失败: {e}")),
@@ -1017,6 +1117,7 @@ pub async fn execute_landing_action(
             spec,
             public_ipv4,
             public_ipv6,
+            acme_env,
         } => {
             if let Err(err) = validate_landing_deploy_spec(&spec) {
                 let details = inspect_landing_protocols_at(&paths).await;
@@ -1102,17 +1203,42 @@ pub async fn execute_landing_action(
                     spec.psk.unwrap_or_default(),
                     spec.snell_version.unwrap_or(6).to_string(),
                 ],
-                LandingProtocolKind::Anytls => vec![
-                    "anytls".to_string(),
-                    port_arg,
-                    spec.password.unwrap_or_default(),
-                    spec.sni
+                LandingProtocolKind::Anytls => {
+                    let mut v = vec![
+                        "anytls".to_string(),
+                        port_arg,
+                        spec.password.unwrap_or_default(),
+                        spec.sni
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("www.bing.com")
+                            .to_string(),
+                    ];
+                    if spec
+                        .anytls_cert_mode
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("www.bing.com")
-                        .to_string(),
-                ],
+                        .is_some_and(is_acme_cert_mode)
+                    {
+                        let provider = spec
+                            .anytls_acme_dns
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("dns_cf");
+                        if provider == "dns_cf" {
+                            v.push("--acme-cf".to_string());
+                        } else {
+                            v.push("--acme-dns".to_string());
+                            v.push(provider.to_string());
+                        }
+                        if spec.anytls_acme_wildcard.unwrap_or(false) {
+                            v.push("--wildcard".to_string());
+                        }
+                    }
+                    v
+                }
                 LandingProtocolKind::Wg => vec![
                     "wg".to_string(),
                     port_arg,
@@ -1132,6 +1258,7 @@ pub async fn execute_landing_action(
                 args,
                 ip4.as_deref(),
                 ip6.as_deref(),
+                &acme_env,
             )
             .await
             {
@@ -1188,7 +1315,8 @@ pub async fn execute_landing_action(
             };
             let target = protocol.map(|p| p.as_str()).unwrap_or("all").to_string();
             let args = vec!["uninstall".to_string(), target.clone()];
-            match run_ss_rust_script(client, &script_path, args, None, None).await {
+            let empty_env = HashMap::new();
+            match run_ss_rust_script(client, &script_path, args, None, None, &empty_env).await {
                 Ok((ok, code, output)) => {
                     let details = inspect_landing_protocols_at(&paths).await;
                     let summaries = summaries_from_details(&details);
@@ -1244,7 +1372,8 @@ pub async fn execute_landing_action(
             if force {
                 args.push("--force".to_string());
             }
-            match run_ss_rust_script(client, &script_path, args, None, None).await {
+            let empty_env = HashMap::new();
+            match run_ss_rust_script(client, &script_path, args, None, None, &empty_env).await {
                 Ok((ok, code, output)) => {
                     let details = inspect_landing_protocols_at(&paths).await;
                     let summaries = summaries_from_details(&details);
@@ -1255,6 +1384,56 @@ pub async fn execute_landing_action(
                         format!("{label} 更新检查与升级完成")
                     } else {
                         format!("{label} 更新失败")
+                    };
+                    LandingActionResult {
+                        ok,
+                        exit_code: code,
+                        message,
+                        output,
+                        protocols: details,
+                        summaries,
+                    }
+                }
+                Err(err) => {
+                    let details = inspect_landing_protocols_at(&paths).await;
+                    let summaries = summaries_from_details(&details);
+                    LandingActionResult {
+                        ok: false,
+                        exit_code: None,
+                        message: err,
+                        output: String::new(),
+                        protocols: details,
+                        summaries,
+                    }
+                }
+            }
+        }
+        LandingAction::RenewAnytlsCert => {
+            let script_path = match ensure_ss_rust_script(client, cache_path).await {
+                Ok(p) => p,
+                Err(err) => {
+                    let details = inspect_landing_protocols_at(&paths).await;
+                    let summaries = summaries_from_details(&details);
+                    return LandingActionResult {
+                        ok: false,
+                        exit_code: None,
+                        message: err,
+                        output: String::new(),
+                        protocols: details,
+                        summaries,
+                    };
+                }
+            };
+            let args = vec!["anytls-renew".to_string()];
+            let empty_env = HashMap::new();
+            match run_ss_rust_script(client, &script_path, args, None, None, &empty_env).await {
+                Ok((ok, code, output)) => {
+                    let details = inspect_landing_protocols_at(&paths).await;
+                    let summaries = summaries_from_details(&details);
+                    let message = if ok {
+                        "AnyTLS 证书检查/续期完成".to_string()
+                    } else {
+                        "AnyTLS 证书续期失败".to_string()
                     };
                     LandingActionResult {
                         ok,
@@ -1334,7 +1513,10 @@ pub async fn execute_landing_action(
             if let Some(name) = peer_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 args.push(name.to_string());
             }
-            match run_ss_rust_script(client, &script_path, args, ip4.as_deref(), None).await {
+            let empty_env = HashMap::new();
+            match run_ss_rust_script(client, &script_path, args, ip4.as_deref(), None, &empty_env)
+                .await
+            {
                 Ok((ok, code, output)) => {
                     let details = inspect_landing_protocols_at(&paths).await;
                     let summaries = summaries_from_details(&details);
@@ -1396,7 +1578,8 @@ pub async fn execute_landing_action(
                 }
             };
             let args = vec!["wg-del".to_string(), trimmed.clone()];
-            match run_ss_rust_script(client, &script_path, args, None, None).await {
+            let empty_env = HashMap::new();
+            match run_ss_rust_script(client, &script_path, args, None, None, &empty_env).await {
                 Ok((ok, code, output)) => {
                     let details = inspect_landing_protocols_at(&paths).await;
                     let summaries = summaries_from_details(&details);

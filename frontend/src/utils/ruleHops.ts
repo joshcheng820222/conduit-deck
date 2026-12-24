@@ -206,13 +206,28 @@ export function lbStrategyLabel(strategy: LoadBalanceStrategy | undefined): stri
   }
 }
 
-export function ruleTopologyBadgeLabel(rule: ForwardRule): string {
+export function isExternalIxRule(
+  rule: ForwardRule,
+  nodeMap?: Map<number, NodeView>,
+): boolean {
+  if (rule.mode !== 'direct' || !nodeMap) return false;
+  return getEntryHops(rule).some((h) => nodeMap.get(h.node_id)?.role === 'entry');
+}
+
+export function ruleTopologyBadgeLabel(
+  rule: ForwardRule,
+  nodeMap?: Map<number, NodeView>,
+): string {
   const egressCount = getEgressStages(rule).length;
   const entryCount = getEntryHops(rule).length;
   const multiEntryPrefix = entryCount > 1 ? `${entryCount}入口 · ` : '';
   if (rule.mode === 'ix_chain') {
     if (egressCount === 0) return `${multiEntryPrefix}IX 专线`;
     return `${multiEntryPrefix}IX ${2 + egressCount}跳`;
+  }
+  if (isExternalIxRule(rule, nodeMap)) {
+    if (egressCount === 0) return `${multiEntryPrefix}IX 外部出口`;
+    return `${multiEntryPrefix}IX 外部 ${1 + egressCount}跳`;
   }
   if (egressCount === 0) return `${multiEntryPrefix}直连`;
   return `${multiEntryPrefix}直连 ${1 + egressCount}跳`;

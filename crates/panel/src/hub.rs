@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use conduit_deck_shared::models::{TcpTuningConfig, TcpTuningResult};
 use conduit_deck_shared::protocol::{
     DiagTargetResult, DiagTargetSpec, LandingAction, LandingActionResult, WsNodeMessage,
     WsServerMessage,
@@ -15,6 +16,8 @@ pub struct WsHub {
     term_sessions: Arc<RwLock<HashMap<String, (i64, mpsc::UnboundedSender<WsNodeMessage>)>>>,
     diag_waiters: Arc<RwLock<HashMap<String, (i64, oneshot::Sender<Vec<DiagTargetResult>>)>>>,
     landing_waiters: Arc<RwLock<HashMap<String, (i64, oneshot::Sender<LandingActionResult>)>>>,
+    tcp_tuning_waiters: Arc<RwLock<HashMap<String, (i64, oneshot::Sender<TcpTuningResult>)>>>,
+    tcp_auto_apply_guard: Arc<RwLock<HashMap<i64, (TcpTuningConfig, Instant)>>>,
     next_conn_id: Arc<AtomicU64>,
 }
 
@@ -81,6 +84,15 @@ impl WsHub {
                 .collect();
             for k in l_keys {
                 l_waiters.remove(&k);
+            }
+
+            let mut t_waiters = self.tcp_tuning_waiters.write().await;
+            let t_keys: Vec<String> = t_waiters
+                .iter()
+                .filter_map(|(rid, (nid, _))| (*nid == node_id).then_some(rid.clone()))
+                .collect();
+            for k in t_keys {
+                t_waiters.remove(&k);
             }
         }
     }
@@ -156,6 +168,11 @@ impl WsHub {
             }
             WsNodeMessage::LandingResult { request_id, result } => {
                 if let Some((_, tx)) = self.landing_waiters.write().await.remove(&request_id) {
+                    let _ = tx.send(result);
+                }
+            }
+            WsNodeMessage::TcpTuningResult { request_id, result } => {
+                if let Some((_, tx)) = self.tcp_tuning_waiters.write().await.remove(&request_id) {
                     let _ = tx.send(result);
                 }
             }
@@ -248,6 +265,62 @@ impl WsHub {
             Err(_) => {
                 self.landing_waiters.write().await.remove(&request_id);
                 Err("节点响应落地操作超时（若节点版本低于 v1.5.0，请先到节点管理点击「一键远程升级」）".to_string())
+            }
+        }
+    }
+
+    pub async fn should_auto_apply_tcp_tuning(
+        &self,
+        node_id: i64,
+        cfg: &TcpTuningConfig,
+    ) -> bool {
+        let mut guard = self.tcp_auto_apply_guard.write().await;
+        let now = Instant::now();
+        if let Some((prev_cfg, last_try)) = guard.get(&node_id) {
+            if prev_cfg == cfg && now.duration_since(*last_try) < Duration::from_secs(300) {
+                return false;
+            }
+        }
+        guard.insert(node_id, (cfg.clone(), now));
+        true
+    }
+
+    pub async fn request_tcp_tuning(
+        &self,
+        node_id: i64,
+        tuning: TcpTuningConfig,
+        timeout: Duration,
+    ) -> Result<TcpTuningResult, String> {
+        if !self.is_node_connected(node_id).await {
+            return Err("节点未在线或控制通道未连接".to_string());
+        }
+        let request_id = format!("tcp-{}-{}", node_id, uuid::Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+        self.tcp_tuning_waiters
+            .write()
+            .await
+            .insert(request_id.clone(), (node_id, tx));
+
+        let sent = self
+            .send_to_node(
+                node_id,
+                WsServerMessage::ApplyTcpTuning {
+                    request_id: request_id.clone(),
+                    tuning,
+                },
+            )
+            .await;
+        if !sent {
+            self.tcp_tuning_waiters.write().await.remove(&request_id);
+            return Err("控制通道发送 TCP 调优指令失败".to_string());
+        }
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => Ok(res),
+            Ok(Err(_)) => Err("节点执行 TCP 调优过程中断开了连接".to_string()),
+            Err(_) => {
+                self.tcp_tuning_waiters.write().await.remove(&request_id);
+                Err("节点响应 TCP 调优超时（若节点版本低于 v1.7.0，请先到节点管理点击「一键远程升级」）".to_string())
             }
         }
     }

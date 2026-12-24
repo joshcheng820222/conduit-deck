@@ -1,10 +1,15 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpDown,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
+  Gauge,
   Layers,
   LayoutGrid,
+  Link2,
   List,
   Lock,
   Pencil,
@@ -24,6 +29,8 @@ import type {
   NodeLiveRate,
   NodeRole,
   NodeView,
+  TcpBufferProfile,
+  TcpTuningConfig,
 } from '../api/types';
 import {
   formatBlockedProtocolsBadge,
@@ -51,9 +58,28 @@ import {
 } from '../utils/deploy';
 import { parseSemverSupportsBlockedProtocols } from '../utils/ruleHops';
 import { resolveNodeCountry } from '../utils/country';
+import { countTotalIxPairs } from '../utils/ixPairs';
 import { CountryLabel } from '../components/CountryFlag';
 import { LANDING_PROTOCOL_META } from '../utils/landingShare';
+import {
+  TCP_BUFFER_PROFILE_OPTIONS,
+  TCP_COMMON_CC_OPTIONS,
+  TCP_QDISC_OPTIONS,
+  TCP_TUNING_PRESETS,
+  bufferProfileLabel,
+  formatTcpStateBadge,
+  formatTcpStateTooltip,
+  isOptimalFqBbr,
+  nodeSupportsTcpTuning,
+  recommendedBufferProfileForRole,
+} from '../utils/tcpTuning';
 import { nodeMatchesQuery } from '../utils/search';
+import {
+  NODE_SORT_OPTIONS,
+  type NodeSortKey,
+  groupNodesByRole,
+  sortNodes,
+} from '../utils/nodeGroups';
 import {
   BackToTopButton,
   QuickSearchInput,
@@ -75,11 +101,12 @@ interface NodesPageProps {
   onCreate: () => void;
   onEdit: (node: NodeView) => void;
   onManageLanding?: (node: NodeView) => void;
+  onManageIxPairs?: (focusNodeId?: number | null) => void;
   onChanged: () => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.5.1';
+const TARGET_NODE_VERSION = '1.8.0';
 const WS_DISCONNECTED_BADGE_TOOLTIP =
   'HTTP 心跳正常，但 WebSocket 控制通道未连接；远程终端、规则诊断与一键升级暂不可用，请重启节点服务或升级至 v1.3.1+';
 const WS_DISCONNECTED_ACTION_TOOLTIP =
@@ -110,12 +137,27 @@ export function NodesPage({
   onCreate,
   onEdit,
   onManageLanding,
+  onManageIxPairs,
   onChanged,
   onNotify,
 }: NodesPageProps) {
   const [query, setQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | NodeRole>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
+  const [sortKey, setSortKey] = useState<NodeSortKey>(() => {
+    const saved = localStorage.getItem('rd_nodes_sort');
+    if (
+      saved === 'name' ||
+      saved === 'online_name' ||
+      saved === 'rate' ||
+      saved === 'rules' ||
+      saved === 'id'
+    ) {
+      return saved;
+    }
+    return 'name';
+  });
+  const [collapsedRoles, setCollapsedRoles] = useState<Set<NodeRole>>(() => new Set());
   const [viewMode, setViewMode] = useState<'table' | 'cards'>(() => {
     const saved = localStorage.getItem('rd_nodes_view');
     return saved === 'cards' ? 'cards' : 'table';
@@ -137,9 +179,37 @@ export function NodesPage({
     Record<number, { state: 'idle' | 'running' | 'ok' | 'err'; text?: string }>
   >({});
 
+  const [bbrBatchOpen, setBbrBatchOpen] = useState(false);
+  const [bbrBatchRole, setBbrBatchRole] = useState<'all' | NodeRole>('all');
+  const [bbrBatchOnlyNonOptimal, setBbrBatchOnlyNonOptimal] = useState(false);
+  const [bbrBatchQdisc, setBbrBatchQdisc] = useState('fq');
+  const [bbrBatchCc, setBbrBatchCc] = useState('bbr');
+  const [bbrBatchBufferMode, setBbrBatchBufferMode] = useState<'auto_by_role' | TcpBufferProfile>(
+    'auto_by_role',
+  );
+  const [bbrBatchExcludedIds, setBbrBatchExcludedIds] = useState<Set<number>>(new Set());
+  const [bbrBatchRunning, setBbrBatchRunning] = useState(false);
+  const [bbrBatchStatuses, setBbrBatchStatuses] = useState<
+    Record<number, { state: 'idle' | 'running' | 'ok' | 'err'; text?: string }>
+  >({});
+
   const switchViewMode = (mode: 'table' | 'cards') => {
     setViewMode(mode);
     localStorage.setItem('rd_nodes_view', mode);
+  };
+
+  const handleSortChange = (next: NodeSortKey) => {
+    setSortKey(next);
+    localStorage.setItem('rd_nodes_sort', next);
+  };
+
+  const toggleRoleCollapsed = (role: NodeRole) => {
+    setCollapsedRoles((prev) => {
+      const next = new Set(prev);
+      if (next.has(role)) next.delete(role);
+      else next.add(role);
+      return next;
+    });
   };
 
   const nodeRateMap = useMemo(() => {
@@ -173,6 +243,115 @@ export function NodesPage({
       return true;
     });
   }, [upgradableOnlineNodes, batchRole, batchIpStack, batchPendingOnly]);
+
+  const bbrEligibleOnlineNodes = useMemo(
+    () =>
+      onlineNodes.filter(
+        (n) =>
+          !n.disable_terminal &&
+          !n.terminal_disabled &&
+          n.ws_connected !== false &&
+          nodeSupportsTcpTuning(n.node_version),
+      ),
+    [onlineNodes],
+  );
+  const bbrNonOptimalCount = useMemo(
+    () => bbrEligibleOnlineNodes.filter((n) => !isOptimalFqBbr(n.tcp_state)).length,
+    [bbrEligibleOnlineNodes],
+  );
+  const bbrBatchCandidates = useMemo(() => {
+    return onlineNodes.filter((n) => {
+      if (n.disable_terminal || n.terminal_disabled || n.ws_connected === false) return false;
+      if (bbrBatchRole !== 'all' && n.role !== bbrBatchRole) return false;
+      if (bbrBatchOnlyNonOptimal && isOptimalFqBbr(n.tcp_state)) return false;
+      return true;
+    });
+  }, [onlineNodes, bbrBatchRole, bbrBatchOnlyNonOptimal]);
+  const bbrBatchSelectedTargets = useMemo(
+    () =>
+      bbrBatchCandidates.filter(
+        (n) => nodeSupportsTcpTuning(n.node_version) && !bbrBatchExcludedIds.has(n.id),
+      ),
+    [bbrBatchCandidates, bbrBatchExcludedIds],
+  );
+
+  const openBatchBbr = () => {
+    setBbrBatchRole(roleFilter);
+    setBbrBatchOnlyNonOptimal(false);
+    setBbrBatchQdisc('fq');
+    setBbrBatchCc('bbr');
+    setBbrBatchBufferMode('auto_by_role');
+    setBbrBatchExcludedIds(new Set());
+    setBbrBatchStatuses({});
+    setBbrBatchOpen(true);
+  };
+
+  const resolveBatchTcpTuning = (node: NodeView): TcpTuningConfig => {
+    const bufferProfile: TcpBufferProfile =
+      bbrBatchBufferMode === 'auto_by_role'
+        ? bbrBatchQdisc === 'keep' && bbrBatchCc === 'keep'
+          ? 'keep'
+          : recommendedBufferProfileForRole(node.role)
+        : bbrBatchBufferMode;
+    return {
+      qdisc: bbrBatchQdisc,
+      congestion_control: bbrBatchCc,
+      buffer_profile: bufferProfile,
+    };
+  };
+
+  const handleBatchApplyBbr = async () => {
+    const targets = [...bbrBatchSelectedTargets];
+    if (targets.length === 0 || bbrBatchRunning) return;
+    setBbrBatchRunning(true);
+    const init: Record<number, { state: 'idle' | 'running' | 'ok' | 'err'; text?: string }> = {};
+    for (const n of targets) {
+      init[n.id] = { state: 'running', text: '调优中…' };
+    }
+    setBbrBatchStatuses(init);
+
+    let okCount = 0;
+    let errCount = 0;
+
+    await Promise.all(
+      targets.map(async (node) => {
+        const cfg = resolveBatchTcpTuning(node);
+        try {
+          const res = await api.applyNodeTcpTuning(node.id, cfg);
+          if (res.ok) {
+            okCount += 1;
+            setBbrBatchStatuses((prev) => ({
+              ...prev,
+              [node.id]: { state: 'ok', text: res.message || '已生效' },
+            }));
+          } else {
+            errCount += 1;
+            setBbrBatchStatuses((prev) => ({
+              ...prev,
+              [node.id]: { state: 'err', text: res.message || '执行失败' },
+            }));
+          }
+        } catch (err) {
+          errCount += 1;
+          setBbrBatchStatuses((prev) => ({
+            ...prev,
+            [node.id]: {
+              state: 'err',
+              text: err instanceof Error ? err.message : '下发失败',
+            },
+          }));
+        }
+      }),
+    );
+
+    setBbrBatchRunning(false);
+    if (errCount === 0) {
+      onNotify('ok', `已完成 ${okCount} 台节点的 TCP / BBR 批量调优`);
+    } else {
+      onNotify('err', `批量 BBR 调优完成：${okCount} 台成功，${errCount} 台失败`);
+    }
+    onChanged();
+  };
 
   const openBatchUpgrade = () => {
     setBatchRole(roleFilter);
@@ -280,14 +459,21 @@ export function NodesPage({
   };
 
   const filtered = useMemo(() => {
-    return nodes.filter((n) => {
+    const matched = nodes.filter((n) => {
       if (roleFilter !== 'all' && n.role !== roleFilter) return false;
       if (statusFilter === 'online' && !n.online) return false;
       if (statusFilter === 'offline' && n.online) return false;
       if (!nodeMatchesQuery(n, query)) return false;
       return true;
     });
-  }, [nodes, roleFilter, statusFilter, query]);
+    return sortNodes(matched, sortKey, nodeRateMap);
+  }, [nodes, roleFilter, statusFilter, query, sortKey, nodeRateMap]);
+
+  const roleSections = useMemo(
+    () => groupNodesByRole(filtered, sortKey, nodeRateMap),
+    [filtered, sortKey, nodeRateMap],
+  );
+  const showRoleGroups = roleFilter === 'all';
 
   const offlineNodesCount = nodes.length - onlineNodes.length;
   const hasActiveFilter =
@@ -352,6 +538,25 @@ export function NodesPage({
                   <option value="offline">离线 ({offlineNodesCount})</option>
                 </select>
 
+                <div className="inline-flex items-center gap-1.5">
+                  <ArrowUpDown
+                    className="h-3.5 w-3.5 text-[var(--text-muted)] shrink-0 hidden sm:block"
+                    strokeWidth={1.75}
+                  />
+                  <select
+                    aria-label="节点排序方式"
+                    className="rd-input h-8 w-auto min-w-[148px] text-[12.5px]"
+                    value={sortKey}
+                    onChange={(e) => handleSortChange(e.target.value as NodeSortKey)}
+                  >
+                    {NODE_SORT_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
                 <div
                   style={{
                     borderColor: 'var(--border)',
@@ -395,6 +600,51 @@ export function NodesPage({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {onManageIxPairs && (
+                  <button
+                    type="button"
+                    className="rd-btn-secondary h-8"
+                    onClick={() => onManageIxPairs(null)}
+                    title="配置前置入口与 IX 出口的联通配对关系，新建 IX 规则时严格按配对过滤出口"
+                  >
+                    <Link2 className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.75} />
+                    IX 配对管理
+                    <span
+                      style={{
+                        backgroundColor: 'var(--bg-muted)',
+                        color: 'var(--text-secondary)',
+                      }}
+                      className="rounded-[2px] px-1.5 py-0 text-[11px] font-mono"
+                    >
+                      {countTotalIxPairs(nodes)}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="rd-btn-secondary h-8"
+                  disabled={onlineNodes.length === 0}
+                  onClick={openBatchBbr}
+                  title={
+                    onlineNodes.length === 0
+                      ? '当前没有在线节点'
+                      : '一键批量配置节点 BBR 拥塞控制、Qdisc 与 TCP 缓冲窗口'
+                  }
+                >
+                  <Gauge className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
+                  批量 BBR 调优
+                  {bbrNonOptimalCount > 0 && (
+                    <span
+                      style={{
+                        backgroundColor: 'var(--warn-soft)',
+                        color: 'var(--warn-soft-fg)',
+                      }}
+                      className="rounded-[2px] px-1.5 py-0 text-[11px] font-mono"
+                    >
+                      {bbrNonOptimalCount}
+                    </span>
+                  )}
+                </button>
                 <button
                   type="button"
                   className="rd-btn-secondary h-8"
@@ -521,8 +771,54 @@ export function NodesPage({
           }
         />
       ) : viewMode === 'cards' ? (
-        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
-          {filtered.map((n) => {
+        <div className="space-y-5">
+          {(showRoleGroups
+            ? roleSections
+            : [{ role: roleFilter as NodeRole, label: roleLabel(roleFilter as NodeRole), hint: '', items: filtered, onlineCount: filtered.filter((n) => n.online).length }]
+          ).map((section) => {
+            const collapsed = showRoleGroups && collapsedRoles.has(section.role);
+            return (
+              <section key={section.role} className="space-y-2.5">
+                {showRoleGroups && (
+                  <div
+                    style={{
+                      backgroundColor: 'var(--bg-muted)',
+                      borderColor: 'var(--border)',
+                    }}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-3.5 py-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleRoleCollapsed(section.role)}
+                      className="flex min-w-0 items-center gap-2 text-left cursor-pointer"
+                    >
+                      {collapsed ? (
+                        <ChevronRight className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                      )}
+                      <Badge tone={roleBadgeTone(section.role)}>{section.label}</Badge>
+                      <span className="truncate text-[12px] text-[var(--text-muted)]">
+                        {section.hint}
+                      </span>
+                    </button>
+                    <div className="flex items-center gap-2.5 text-[12px]">
+                      <span className="font-mono tabular text-[var(--text-secondary)]">
+                        在线 {section.onlineCount} / {section.items.length} 台
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setRoleFilter(section.role)}
+                        className="rounded-[2px] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                      >
+                        仅看此类
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {!collapsed && (
+                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+                    {section.items.map((n) => {
             const rate = nodeRateMap.get(n.id);
             const downBps = rate?.download_bps ?? 0;
             const upBps = rate?.upload_bps ?? 0;
@@ -539,6 +835,7 @@ export function NodesPage({
               blockedList.length > 0 &&
               !parseSemverSupportsBlockedProtocols(n.node_version);
             const nodeCountry = resolveNodeCountry(n);
+            const tcpBadge = formatTcpStateBadge(n.tcp_state);
             const landingInstalled = (n.landing_protocols ?? []).filter((p) => p.installed);
             const showLandingAction = roleSupportsLandingProtocols(n.role) || landingInstalled.length > 0;
 
@@ -582,6 +879,16 @@ export function NodesPage({
                         )}
                         {n.region && <Badge tone="neutral">{n.region}</Badge>}
                         {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
+                        {tcpBadge && (
+                          <Badge
+                            tone={tcpBadge.tone}
+                            className="font-mono cursor-help"
+                            title={formatTcpStateTooltip(n.tcp_state, n.tcp_tuning)}
+                          >
+                            <Gauge className="h-2.5 w-2.5" strokeWidth={2} />
+                            {tcpBadge.label}
+                          </Badge>
+                        )}
                         {n.is_po_intranet && <Badge tone="warn">PO 内网</Badge>}
                         {wsDisconnected && (
                           <Badge
@@ -611,6 +918,31 @@ export function NodesPage({
                             <Shield className="h-2.5 w-2.5" strokeWidth={2} />
                             {formatBlockedProtocolsBadge(blockedList)}
                           </Badge>
+                        )}
+                        {(n.role === 'entry' || n.role === 'exit') && (
+                          <button
+                            type="button"
+                            onClick={() => onManageIxPairs?.(n.id)}
+                            title={
+                              n.role === 'entry'
+                                ? '点击管理该前置入口配对的 IX 出口'
+                                : '点击管理配对到该 IX 出口的前置入口'
+                            }
+                            className="inline-flex cursor-pointer"
+                          >
+                            <Badge
+                              tone={(n.paired_ix_node_ids?.length ?? 0) > 0 ? 'accent' : 'warn'}
+                            >
+                              <Link2 className="h-2.5 w-2.5" strokeWidth={2} />
+                              {n.role === 'entry'
+                                ? (n.paired_ix_node_ids?.length ?? 0) > 0
+                                  ? `配对 ${n.paired_ix_node_ids?.length} IX`
+                                  : '未配对 IX'
+                                : (n.paired_ix_node_ids?.length ?? 0) > 0
+                                  ? `${n.paired_ix_node_ids?.length} 入口`
+                                  : '未配对入口'}
+                            </Badge>
+                          </button>
                         )}
                         {n.landing_deploy_job?.running && (
                           <Badge tone="accent">
@@ -948,6 +1280,11 @@ export function NodesPage({
               </div>
             );
           })}
+                  </div>
+                )}
+              </section>
+            );
+          })}
         </div>
       ) : (
         <div className="rd-surface overflow-x-auto">
@@ -972,7 +1309,52 @@ export function NodesPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-[var(--border)] text-[13px]">
-              {filtered.map((n) => {
+              {(showRoleGroups
+                ? roleSections
+                : [{ role: roleFilter as NodeRole, label: roleLabel(roleFilter as NodeRole), hint: '', items: filtered, onlineCount: filtered.filter((n) => n.online).length }]
+              ).map((section) => {
+                const collapsed = showRoleGroups && collapsedRoles.has(section.role);
+                return (
+                  <Fragment key={section.role}>
+                    {showRoleGroups && (
+                      <tr style={{ backgroundColor: 'var(--bg-muted)' }}>
+                        <td colSpan={7} className="px-4 py-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <button
+                              type="button"
+                              onClick={() => toggleRoleCollapsed(section.role)}
+                              className="flex min-w-0 items-center gap-2 text-left cursor-pointer"
+                            >
+                              {collapsed ? (
+                                <ChevronRight className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                              ) : (
+                                <ChevronDown className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
+                              )}
+                              <Badge tone={roleBadgeTone(section.role)}>
+                                {section.label}
+                              </Badge>
+                              <span className="truncate text-[12px] text-[var(--text-muted)]">
+                                {section.hint}
+                              </span>
+                            </button>
+                            <div className="flex items-center gap-2.5 text-[12px]">
+                              <span className="font-mono tabular text-[var(--text-secondary)]">
+                                在线 {section.onlineCount} / {section.items.length} 台
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setRoleFilter(section.role)}
+                                className="rounded-[2px] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                              >
+                                仅看此类
+                              </button>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                    {!collapsed &&
+                      section.items.map((n) => {
                 const rate = nodeRateMap.get(n.id);
                 const downBps = rate?.download_bps ?? 0;
                 const upBps = rate?.upload_bps ?? 0;
@@ -987,6 +1369,7 @@ export function NodesPage({
                   blockedList.length > 0 &&
                   !parseSemverSupportsBlockedProtocols(n.node_version);
                 const nodeCountry = resolveNodeCountry(n);
+                const tcpBadge = formatTcpStateBadge(n.tcp_state);
                 const landingInstalled = (n.landing_protocols ?? []).filter((p) => p.installed);
                 const showLandingAction = roleSupportsLandingProtocols(n.role) || landingInstalled.length > 0;
 
@@ -1056,6 +1439,31 @@ export function NodesPage({
                             {formatBlockedProtocolsBadge(blockedList)}
                           </Badge>
                         )}
+                        {(n.role === 'entry' || n.role === 'exit') && (
+                          <button
+                            type="button"
+                            onClick={() => onManageIxPairs?.(n.id)}
+                            title={
+                              n.role === 'entry'
+                                ? '点击管理该前置入口配对的 IX 出口'
+                                : '点击管理配对到该 IX 出口的前置入口'
+                            }
+                            className="inline-flex cursor-pointer"
+                          >
+                            <Badge
+                              tone={(n.paired_ix_node_ids?.length ?? 0) > 0 ? 'accent' : 'warn'}
+                            >
+                              <Link2 className="h-2.5 w-2.5" strokeWidth={2} />
+                              {n.role === 'entry'
+                                ? (n.paired_ix_node_ids?.length ?? 0) > 0
+                                  ? `配对 ${n.paired_ix_node_ids?.length} IX`
+                                  : '未配对 IX'
+                                : (n.paired_ix_node_ids?.length ?? 0) > 0
+                                  ? `${n.paired_ix_node_ids?.length} 入口`
+                                  : '未配对入口'}
+                            </Badge>
+                          </button>
+                        )}
                         {n.landing_deploy_job?.running && (
                           <Badge tone="accent">
                             <RefreshCw className="h-2.5 w-2.5 animate-spin" strokeWidth={2} />
@@ -1073,6 +1481,16 @@ export function NodesPage({
                           </Badge>
                         ))}
                         {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
+                        {tcpBadge && (
+                          <Badge
+                            tone={tcpBadge.tone}
+                            className="font-mono cursor-help"
+                            title={formatTcpStateTooltip(n.tcp_state, n.tcp_tuning)}
+                          >
+                            <Gauge className="h-2.5 w-2.5" strokeWidth={2} />
+                            {tcpBadge.label}
+                          </Badge>
+                        )}
                       </div>
                       {n.node_version && (
                         <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
@@ -1319,12 +1737,354 @@ export function NodesPage({
                   </tr>
                 );
               })}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
       )}
 
       <TerminalModal node={termNode} onClose={() => setTermNodeId(null)} />
+
+      {bbrBatchOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="一键批量 BBR 与 TCP 调优"
+        >
+          <div
+            className="fixed inset-0 bg-black/45"
+            onClick={() => !bbrBatchRunning && setBbrBatchOpen(false)}
+          />
+          <div
+            style={{
+              backgroundColor: 'var(--bg-surface-solid)',
+              borderColor: 'var(--border)',
+              boxShadow: 'var(--shadow-drawer)',
+            }}
+            className="relative z-10 flex max-h-[88vh] w-full max-w-4xl flex-col rounded-[4px] border"
+          >
+            <div
+              style={{ borderColor: 'var(--border)' }}
+              className="flex items-start justify-between gap-4 border-b px-5 py-4"
+            >
+              <div>
+                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
+                  一键批量 BBR 与 TCP 缓冲调优
+                </h2>
+                <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
+                  默认推荐 <code className="font-mono">fq + bbr</code> 并按节点角色自动匹配 TCP 缓冲上限（前置/IX/通用 16MB · 落地/出口/海外直连 32MB）；写入独立{' '}
+                  <code className="font-mono">/etc/sysctl.d/99-conduit-deck-tcp.conf</code> 并即时切换网卡队列
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={bbrBatchRunning}
+                onClick={() => setBbrBatchOpen(false)}
+                aria-label="关闭弹窗"
+                className="rounded-[3px] p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-muted)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-40"
+              >
+                <X className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            </div>
+
+            <div className="space-y-4 overflow-y-auto px-5 py-4">
+              {/* Preset pills */}
+              <div>
+                <div className="mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
+                  拥塞控制组合预设
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {TCP_TUNING_PRESETS.map((preset) => {
+                    const active =
+                      bbrBatchQdisc === preset.qdisc &&
+                      bbrBatchCc === preset.congestion_control;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        disabled={bbrBatchRunning}
+                        onClick={() => {
+                          setBbrBatchQdisc(preset.qdisc);
+                          setBbrBatchCc(preset.congestion_control);
+                          if (preset.id === 'keep') {
+                            setBbrBatchBufferMode('keep');
+                          } else if (bbrBatchBufferMode === 'keep') {
+                            setBbrBatchBufferMode('auto_by_role');
+                          }
+                        }}
+                        title={preset.hint}
+                        style={{
+                          backgroundColor: active
+                            ? 'var(--accent-soft)'
+                            : 'var(--bg-surface)',
+                          borderColor: active ? 'var(--accent)' : 'var(--border)',
+                          color: active
+                            ? 'var(--accent-soft-fg)'
+                            : 'var(--text-primary)',
+                        }}
+                        className="inline-flex items-center gap-1 rounded-[3px] border px-2.5 py-1 text-[12px] font-mono font-medium transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <span>{preset.label}</span>
+                        {preset.recommended && (
+                          <span className="rounded-[2px] bg-[var(--accent)] px-1 py-0 text-[10px] font-sans text-white">
+                            推荐
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-[12px] font-medium text-[var(--text-secondary)]">
+                    队列调度器 (qdisc)
+                  </label>
+                  <select
+                    className="rd-input font-mono text-[12.5px]"
+                    disabled={bbrBatchRunning}
+                    value={bbrBatchQdisc}
+                    onChange={(e) => setBbrBatchQdisc(e.target.value)}
+                  >
+                    {TCP_QDISC_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[12px] font-medium text-[var(--text-secondary)]">
+                    拥塞算法 (congestion_control)
+                  </label>
+                  <select
+                    className="rd-input font-mono text-[12.5px]"
+                    disabled={bbrBatchRunning}
+                    value={bbrBatchCc}
+                    onChange={(e) => setBbrBatchCc(e.target.value)}
+                  >
+                    {TCP_COMMON_CC_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[12px] font-medium text-[var(--text-secondary)]">
+                    TCP 缓冲窗口策略
+                  </label>
+                  <select
+                    className="rd-input text-[12.5px]"
+                    disabled={bbrBatchRunning}
+                    value={bbrBatchBufferMode}
+                    onChange={(e) =>
+                      setBbrBatchBufferMode(
+                        e.target.value as 'auto_by_role' | TcpBufferProfile,
+                      )
+                    }
+                  >
+                    <option value="auto_by_role">
+                      按节点角色自动推荐（16MB / 32MB · 推荐）
+                    </option>
+                    {TCP_BUFFER_PROFILE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        统一：{opt.label}（{opt.sizeTag}）
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Filter row */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div
+                  style={{
+                    backgroundColor: 'var(--bg-muted)',
+                    borderColor: 'var(--border)',
+                  }}
+                  className="inline-flex flex-wrap rounded-[3px] border p-0.5 text-[12px]"
+                >
+                  {(
+                    [
+                      { key: 'all', label: '全部' },
+                      { key: 'entry', label: '前置入口' },
+                      { key: 'exit', label: 'IX 出口' },
+                      { key: 'relay', label: '通用节点' },
+                      { key: 'egress', label: '出口' },
+                      { key: 'landing', label: '落地' },
+                      { key: 'overseas_direct', label: '海外直连机' },
+                    ] as const
+                  ).map((opt) => {
+                    const active = bbrBatchRole === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        disabled={bbrBatchRunning}
+                        onClick={() => setBbrBatchRole(opt.key)}
+                        style={{
+                          backgroundColor: active
+                            ? 'var(--bg-surface-solid)'
+                            : 'transparent',
+                          color: active
+                            ? 'var(--text-primary)'
+                            : 'var(--text-secondary)',
+                        }}
+                        className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-[12.5px] text-[var(--text-primary)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={bbrBatchRunning}
+                    checked={bbrBatchOnlyNonOptimal}
+                    onChange={(e) => setBbrBatchOnlyNonOptimal(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded-[2px] accent-[var(--accent)]"
+                  />
+                  <span>仅显示未处于 fq + bbr 的节点</span>
+                </label>
+              </div>
+
+              {/* Node table */}
+              <div
+                style={{ borderColor: 'var(--border)' }}
+                className="overflow-hidden rounded-[4px] border"
+              >
+                {bbrBatchCandidates.length === 0 ? (
+                  <div className="px-4 py-8 text-center text-[13px] text-[var(--text-muted)]">
+                    当前筛选条件下没有可调优的在线节点
+                  </div>
+                ) : (
+                  <div className="max-h-[40vh] overflow-y-auto divide-y divide-[var(--border)]">
+                    {bbrBatchCandidates.map((n) => {
+                      const supported = nodeSupportsTcpTuning(n.node_version);
+                      const checked = supported && !bbrBatchExcludedIds.has(n.id);
+                      const liveBadge = formatTcpStateBadge(n.tcp_state);
+                      const targetCfg = resolveBatchTcpTuning(n);
+                      const status = bbrBatchStatuses[n.id] ?? { state: 'idle' };
+
+                      return (
+                        <div
+                          key={n.id}
+                          className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12.5px] ${
+                            !supported ? 'opacity-65' : ''
+                          }`}
+                        >
+                          <label className="flex min-w-0 flex-wrap items-center gap-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              disabled={!supported || bbrBatchRunning}
+                              checked={checked}
+                              onChange={(e) => {
+                                const isChecked = e.target.checked;
+                                setBbrBatchExcludedIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (isChecked) next.delete(n.id);
+                                  else next.add(n.id);
+                                  return next;
+                                });
+                              }}
+                              className="h-3.5 w-3.5 rounded-[2px] accent-[var(--accent)]"
+                            />
+                            <span className="font-medium text-[var(--text-primary)]">
+                              {n.name}
+                            </span>
+                            <Badge tone={roleBadgeTone(n.role)}>
+                              {roleLabel(n.role)}
+                            </Badge>
+                            {!supported ? (
+                              <Badge tone="warn" className="font-mono">
+                                需先升级 v1.7.0+ (当前 {n.node_version ? `v${n.node_version}` : '未知'})
+                              </Badge>
+                            ) : liveBadge ? (
+                              <Badge tone={liveBadge.tone} className="font-mono">
+                                现状: {liveBadge.label}
+                              </Badge>
+                            ) : (
+                              <Badge tone="neutral">等待上报</Badge>
+                            )}
+                            {supported && (
+                              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                                → {targetCfg.qdisc}+{targetCfg.congestion_control} ·{' '}
+                                {bufferProfileLabel(targetCfg.buffer_profile)}
+                              </span>
+                            )}
+                          </label>
+
+                          <div className="font-mono text-[11.5px] whitespace-nowrap">
+                            {status.state === 'idle' && (
+                              <span className="text-[var(--text-muted)]">
+                                {supported ? (checked ? '待应用' : '已跳过') : '版本过低'}
+                              </span>
+                            )}
+                            {status.state === 'running' && (
+                              <span className="inline-flex items-center gap-1 text-[var(--accent-text)]">
+                                <RefreshCw className="h-3 w-3 animate-spin" />
+                                {status.text}
+                              </span>
+                            )}
+                            {status.state === 'ok' && (
+                              <span style={{ color: 'var(--ok)' }}>{status.text}</span>
+                            )}
+                            {status.state === 'err' && (
+                              <span style={{ color: 'var(--err)' }}>{status.text}</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div
+              style={{ borderColor: 'var(--border)' }}
+              className="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3.5"
+            >
+              <span className="text-[12px] text-[var(--text-muted)]">
+                已选中 {bbrBatchSelectedTargets.length} 台支持 BBR 调优的在线节点（离线、禁终端或低于 v1.7.0 节点自动跳过）
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={bbrBatchRunning}
+                  onClick={() => setBbrBatchOpen(false)}
+                  className="rd-btn-secondary"
+                >
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  disabled={bbrBatchRunning || bbrBatchSelectedTargets.length === 0}
+                  onClick={handleBatchApplyBbr}
+                  className="rd-btn-primary"
+                >
+                  <Gauge
+                    className={`h-3.5 w-3.5 ${bbrBatchRunning ? 'animate-spin' : ''}`}
+                    strokeWidth={2}
+                  />
+                  {bbrBatchRunning
+                    ? '正在批量应用…'
+                    : `立即批量应用 (${bbrBatchSelectedTargets.length} 台)`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {batchOpen && (
         <div

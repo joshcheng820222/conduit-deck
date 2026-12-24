@@ -1,20 +1,24 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Bot,
+  Check,
   Eye,
   EyeOff,
+  GlobeLock,
   ImagePlus,
   KeyRound,
   Palette,
   RefreshCw,
   RotateCcw,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { api } from '../api/client';
-import type { McpSettingsView, SiteSettingsView } from '../api/types';
+import type { AcmeSettingsView, McpSettingsView, SiteSettingsView } from '../api/types';
+import { ACME_DNS_PROVIDER_LIST, getAcmeProviderMeta } from '../utils/acmeProviders';
 import type { RayMode } from './SignalRayBackground';
 import { SiteBrand } from './SiteBrand';
-import { CopyButton, Drawer } from './ui';
+import { Badge, CopyButton, Drawer } from './ui';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -23,6 +27,8 @@ interface SettingsDrawerProps {
   onClose: () => void;
   siteSettings: SiteSettingsView;
   onSavedSiteSettings: (next: SiteSettingsView) => void;
+  acmeSettings?: AcmeSettingsView | null;
+  onSavedAcmeSettings?: (next: AcmeSettingsView) => void;
   themeMode: ThemeMode;
   onChangeThemeMode: (mode: ThemeMode) => void;
   rayMode: RayMode;
@@ -101,6 +107,8 @@ export function SettingsDrawer({
   onClose,
   siteSettings,
   onSavedSiteSettings,
+  acmeSettings: initialAcmeSettings = null,
+  onSavedAcmeSettings,
   themeMode,
   onChangeThemeMode,
   rayMode,
@@ -123,6 +131,16 @@ export function SettingsDrawer({
   const [mcpErr, setMcpErr] = useState<string | null>(null);
   const [showMcpToken, setShowMcpToken] = useState(false);
 
+  const [acmeState, setAcmeState] = useState<AcmeSettingsView | null>(initialAcmeSettings);
+  const [acmeProvider, setAcmeProvider] = useState(initialAcmeSettings?.provider || 'dns_cf');
+  const [acmeDefaultSni, setAcmeDefaultSni] = useState(initialAcmeSettings?.default_sni || '');
+  const [acmeDefaultWildcard, setAcmeDefaultWildcard] = useState(
+    Boolean(initialAcmeSettings?.default_wildcard),
+  );
+  const [acmeCredInputs, setAcmeCredInputs] = useState<Record<string, string>>({});
+  const [acmeBusy, setAcmeBusy] = useState(false);
+  const [acmeErr, setAcmeErr] = useState<string | null>(null);
+
   useEffect(() => {
     if (open) {
       setTitleInput(siteSettings.site_title || 'ConduitDeck');
@@ -130,14 +148,83 @@ export function SettingsDrawer({
       setBrandErr(null);
       setPwErr(null);
       setMcpErr(null);
+      setAcmeErr(null);
+      setAcmeCredInputs({});
       api
         .getMcpSettings()
         .then((res) => setMcpSettings(res))
         .catch((err) =>
           setMcpErr(err instanceof Error ? err.message : '加载 MCP 配置失败'),
         );
+      api
+        .getAcmeSettings()
+        .then((res) => {
+          setAcmeState(res);
+          setAcmeProvider(res.provider || 'dns_cf');
+          setAcmeDefaultSni(res.default_sni || '');
+          setAcmeDefaultWildcard(Boolean(res.default_wildcard));
+          onSavedAcmeSettings?.(res);
+        })
+        .catch((err) =>
+          setAcmeErr(err instanceof Error ? err.message : '加载 ACME 证书设置失败'),
+        );
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, siteSettings]);
+
+  const activeAcmeMeta = getAcmeProviderMeta(acmeProvider);
+  const activeMaskedCreds = acmeState?.masked_credentials?.[acmeProvider] ?? {};
+  const activeProviderConfigured = Boolean(
+    acmeState?.configured_providers?.includes(acmeProvider),
+  );
+
+  const handleSaveAcme = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAcmeErr(null);
+    setAcmeBusy(true);
+    try {
+      const credentials: Record<string, string> = {};
+      for (const f of activeAcmeMeta.fields) {
+        const val = (acmeCredInputs[f.key] ?? '').trim();
+        if (val) {
+          credentials[f.key] = val;
+        }
+      }
+      const saved = await api.updateAcmeSettings({
+        provider: acmeProvider,
+        default_sni: acmeDefaultSni.trim(),
+        default_wildcard: acmeDefaultWildcard,
+        ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
+      });
+      setAcmeState(saved);
+      setAcmeCredInputs({});
+      onSavedAcmeSettings?.(saved);
+      onNotify('ok', `ACME 证书与默认 SNI 设置已保存（${activeAcmeMeta.shortLabel}）`);
+    } catch (err) {
+      setAcmeErr(err instanceof Error ? err.message : '保存 ACME 设置失败');
+    } finally {
+      setAcmeBusy(false);
+    }
+  };
+
+  const handleClearAcmeProviderCreds = async () => {
+    setAcmeErr(null);
+    setAcmeBusy(true);
+    try {
+      const saved = await api.updateAcmeSettings({
+        provider: acmeProvider,
+        clear_provider_credentials: true,
+      });
+      setAcmeState(saved);
+      setAcmeCredInputs({});
+      onSavedAcmeSettings?.(saved);
+      onNotify('ok', `已清空 ${activeAcmeMeta.shortLabel} 已保存的凭据`);
+    } catch (err) {
+      setAcmeErr(err instanceof Error ? err.message : '清空凭据失败');
+    } finally {
+      setAcmeBusy(false);
+    }
+  };
 
   const handleUpdateMcp = async (enabled: boolean, readOnly: boolean) => {
     setMcpErr(null);
@@ -586,6 +673,179 @@ export function SettingsDrawer({
             </div>
           )}
         </div>
+
+        {/* Section 3.5: ACME DNS Provider & Default SNI */}
+        <form
+          onSubmit={handleSaveAcme}
+          style={{ borderColor: 'var(--border)' }}
+          className="space-y-3.5 border-t pt-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[var(--text-primary)]">
+              <GlobeLock className="h-4 w-4 text-[var(--accent)]" strokeWidth={1.75} />
+              <span>ACME 证书与默认 SNI（AnyTLS）</span>
+            </div>
+            {(acmeState?.configured_providers?.length ?? 0) > 0 && (
+              <Badge tone="ok">
+                <Check className="h-2.5 w-2.5" strokeWidth={2.2} />
+                已配 {acmeState?.configured_providers.length} 家托管商
+              </Badge>
+            )}
+          </div>
+
+          <p className="text-[12px] text-[var(--text-muted)] leading-relaxed">
+            集中保管域名托管商 API 凭据与默认 SNI。在落地机 / 海外直连机部署 AnyTLS 时会自动预填默认 SNI 并复用此处凭据（每台机器仍可独立定制 SNI 或临时覆盖凭据；凭据仅保存在面板后端，不回显明文也不写入节点配置）。
+          </p>
+
+          {acmeErr && (
+            <div
+              style={{
+                backgroundColor: 'var(--err-soft)',
+                color: 'var(--err-soft-fg)',
+                borderColor: 'var(--err)',
+              }}
+              className="rounded-[3px] border px-3 py-2 text-[12.5px]"
+            >
+              {acmeErr}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-[12px] font-medium text-[var(--text-primary)]">
+                默认 SNI / 证书域名
+              </label>
+              <input
+                className="rd-input font-mono"
+                placeholder="例如 proxy.example.com"
+                value={acmeDefaultSni}
+                onChange={(e) => setAcmeDefaultSni(e.target.value)}
+              />
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                新建或部署 AnyTLS 时默认填充，每台节点可单独改写。
+              </p>
+            </div>
+            <div>
+              <label className="mb-1 block text-[12px] font-medium text-[var(--text-primary)]">
+                默认域名托管商（DNS-01）
+              </label>
+              <select
+                className="rd-input"
+                value={acmeProvider}
+                onChange={(e) => {
+                  setAcmeProvider(e.target.value);
+                  setAcmeCredInputs({});
+                }}
+              >
+                {ACME_DNS_PROVIDER_LIST.map((p) => {
+                  const hasCred = Boolean(acmeState?.configured_providers?.includes(p.id));
+                  return (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                      {hasCred ? ' ✓ 已配置' : ''}
+                    </option>
+                  );
+                })}
+              </select>
+              <p className="mt-1 text-[11px] text-[var(--text-muted)]">
+                切换托管商可分别保存不同服务商的凭据，互不覆盖。
+              </p>
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-[12px] text-[var(--text-primary)] cursor-pointer">
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-[var(--accent)]"
+              checked={acmeDefaultWildcard}
+              onChange={(e) => setAcmeDefaultWildcard(e.target.checked)}
+            />
+            <span>
+              默认同时申请泛域名证书（例如{' '}
+              <code className="font-mono text-[11.5px]">
+                *.{acmeDefaultSni.trim() || 'example.com'}
+              </code>
+              ）
+            </span>
+          </label>
+
+          <div
+            style={{
+              borderColor: 'var(--border)',
+              backgroundColor: 'var(--bg-muted)',
+            }}
+            className="space-y-2.5 rounded-[3px] border p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[12px] font-medium text-[var(--text-primary)]">
+                {activeAcmeMeta.label} 凭据
+              </div>
+              {activeProviderConfigured ? (
+                <Badge tone="ok">已保存</Badge>
+              ) : (
+                <Badge tone="neutral">未配置</Badge>
+              )}
+            </div>
+            <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+              {activeAcmeMeta.hint}
+            </p>
+
+            <div className="space-y-2">
+              {activeAcmeMeta.fields.map((field) => {
+                const masked = activeMaskedCreds[field.key];
+                return (
+                  <div key={field.key}>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        {field.label}
+                        {field.required && <span className="ml-0.5 text-[var(--err)]">*</span>}
+                      </label>
+                      {masked && (
+                        <span className="font-mono text-[11px] text-[var(--ok)]">
+                          已保存：{masked}
+                        </span>
+                      )}
+                    </div>
+                    <input
+                      type={field.secret ? 'password' : 'text'}
+                      autoComplete="off"
+                      className="rd-input font-mono !text-[12px]"
+                      placeholder={
+                        masked ? '留空保持已保存的值不变，输入新值则覆盖' : field.placeholder
+                      }
+                      value={acmeCredInputs[field.key] ?? ''}
+                      onChange={(e) =>
+                        setAcmeCredInputs((prev) => ({
+                          ...prev,
+                          [field.key]: e.target.value,
+                        }))
+                      }
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {Object.keys(activeMaskedCreds).length > 0 ? (
+              <button
+                type="button"
+                disabled={acmeBusy}
+                onClick={handleClearAcmeProviderCreds}
+                className="rd-btn-secondary h-8 text-[12px]"
+              >
+                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                清空 {activeAcmeMeta.shortLabel} 凭据
+              </button>
+            ) : (
+              <span />
+            )}
+            <button type="submit" disabled={acmeBusy} className="rd-btn-primary h-8 text-[12.5px]">
+              {acmeBusy ? '保存中...' : '保存 ACME 设置'}
+            </button>
+          </div>
+        </form>
 
         {/* Section 4: Admin Password */}
         <form

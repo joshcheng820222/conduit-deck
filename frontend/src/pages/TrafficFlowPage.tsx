@@ -11,6 +11,7 @@ import {
 import type {
   ForwardRule,
   HopLatencyReport,
+  LiveMeshSnapshotResponse,
   LiveTrafficResponse,
   NodeView,
   RuleLiveRate,
@@ -42,7 +43,9 @@ import {
   type ResolvedHopLatency,
 } from '../utils/latency';
 import { TrafficQuotaRing } from '../components/TrafficQuotaRing';
+import { LiveMeshTopology } from '../components/LiveMeshTopology';
 import { Badge, EmptyState } from '../components/ui';
+import { indexMeasuredPeerLinks, retransColor, retransSeverity } from '../utils/liveMesh';
 import {
   EGRESS_STAGE_KINDS,
   egressStageIndex,
@@ -58,17 +61,20 @@ import {
 import { buildUniqueNodeIpIndex } from '../utils/trafficMap';
 
 type FlowFilter = 'all' | 'active' | 'ix';
+type FlowMode = 'mesh' | 'rules';
 
 interface TrafficFlowPageProps {
   nodes: NodeView[];
   rules: ForwardRule[];
   hopLatencies?: HopLatencyReport[];
   live: LiveTrafficResponse | null;
+  mesh?: LiveMeshSnapshotResponse | null;
   fullscreen: boolean;
   onToggleFullscreen: () => void;
   onEditNode: (node: NodeView) => void;
   onEditRule: (rule: ForwardRule) => void;
   onCreateRule: () => void;
+  onNavigateNodes?: () => void;
 }
 
 interface TargetBox {
@@ -741,12 +747,15 @@ export function TrafficFlowPage({
   rules,
   hopLatencies = [],
   live,
+  mesh = null,
   fullscreen,
   onToggleFullscreen,
   onEditNode,
   onEditRule,
   onCreateRule,
+  onNavigateNodes,
 }: TrafficFlowPageProps) {
+  const [flowMode, setFlowMode] = useState<FlowMode>('mesh');
   const [filter, setFilter] = useState<FlowFilter>('all');
   const [hoveredRuleId, setHoveredRuleId] = useState<number | null>(null);
   const [hoveredNodeId, setHoveredNodeId] = useState<number | null>(null);
@@ -766,6 +775,14 @@ export function TrafficFlowPage({
   const hopIndex = useMemo(
     () => buildHopLatencyIndex(hopLatencies),
     [hopLatencies],
+  );
+  const measuredPeerMap = useMemo(
+    () => indexMeasuredPeerLinks(mesh?.mesh_links ?? []),
+    [mesh],
+  );
+  const nodeFlowSummaryMap = useMemo(
+    () => new Map((mesh?.node_summaries ?? []).map((s) => [s.node_id, s])),
+    [mesh],
   );
 
   const ruleRateMap = useMemo(() => {
@@ -1714,6 +1731,38 @@ export function TrafficFlowPage({
           >
             {(
               [
+                { key: 'mesh', label: '内核实测全景' },
+                { key: 'rules', label: '规则转发链路' },
+              ] as { key: FlowMode; label: string }[]
+            ).map((opt) => {
+              const active = flowMode === opt.key;
+              return (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setFlowMode(opt.key)}
+                  style={{
+                    backgroundColor: active ? 'var(--bg-surface)' : 'transparent',
+                    color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  }}
+                  className="rounded-[2px] px-2.5 py-1 font-medium transition-colors cursor-pointer"
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {flowMode === 'rules' && (
+          <div
+            style={{
+              backgroundColor: 'var(--bg-muted)',
+              borderColor: 'var(--border)',
+            }}
+            className="inline-flex rounded-[3px] border p-0.5 text-[12px]"
+          >
+            {(
+              [
                 { key: 'all', label: '全部在线' },
                 { key: 'active', label: '仅活跃流量' },
                 { key: 'ix', label: '多跳链路' },
@@ -1736,6 +1785,7 @@ export function TrafficFlowPage({
               );
             })}
           </div>
+          )}
 
           <button
             type="button"
@@ -1761,10 +1811,19 @@ export function TrafficFlowPage({
       {/* Live 10-minute Throughput Chart */}
       <ThroughputHistoryChart history={live?.history ?? []} />
 
-      {/* Per-Node Traffic Quota Dials */}
-      <NodeQuotaDialsSection nodes={nodes} onEditNode={onEditNode} />
+      {flowMode === 'mesh' ? (
+        <LiveMeshTopology
+          nodes={nodes}
+          mesh={mesh}
+          onEditNode={onEditNode}
+          onNavigateNodes={onNavigateNodes}
+        />
+      ) : (
+        <>
+          {/* Per-Node Traffic Quota Dials */}
+          <NodeQuotaDialsSection nodes={nodes} onEditNode={onEditNode} />
 
-      {/* Hero Live SVG Topology Canvas */}
+          {/* Hero Live SVG Topology Canvas */}
       <section className="rd-surface overflow-hidden">
         {graph.nodes.length === 0 ? (
           <div className="px-6 py-12 text-center">
@@ -1875,15 +1934,31 @@ export function TrafficFlowPage({
                 const mainText = active
                   ? `↓${formatRate(seg.rate.download_bps)} ↑${formatRate(seg.rate.upload_bps)}`
                   : seg.portLabel;
+                const measuredPeer =
+                  seg.toNodeId !== undefined
+                    ? measuredPeerMap.get(`${seg.fromNodeId}->${seg.toNodeId}`)
+                    : undefined;
                 const hasLatency = seg.latency.status !== 'unknown';
+                const retransSuffix =
+                  measuredPeer && measuredPeer.retrans_pct >= 0.5
+                    ? ` · 重传${measuredPeer.retrans_pct.toFixed(1)}%`
+                    : '';
                 const latSuffix = hasLatency
-                  ? ` · ${formatHopPillText(seg.latency)}`
-                  : active
-                    ? ''
-                    : ' · 静默';
+                  ? ` · ${formatHopPillText(seg.latency)}${retransSuffix}`
+                  : retransSuffix
+                    ? retransSuffix
+                    : active
+                      ? ''
+                      : ' · 静默';
                 const pillWidth = estimateMonoPillWidth(`${mainText}${latSuffix}`);
-                const latColor = latencyStatusColor(seg.latency.status);
-                const latTextColor = latencyStatusTextColor(seg.latency.status);
+                const latColor =
+                  measuredPeer && retransSeverity(measuredPeer.retrans_pct) !== 'ok'
+                    ? retransColor(measuredPeer.retrans_pct)
+                    : latencyStatusColor(seg.latency.status);
+                const latTextColor =
+                  measuredPeer && retransSeverity(measuredPeer.retrans_pct) !== 'ok'
+                    ? retransColor(measuredPeer.retrans_pct)
+                    : latencyStatusTextColor(seg.latency.status);
 
                 return (
                   <g
@@ -2364,6 +2439,18 @@ export function TrafficFlowPage({
                       <td className="px-3 py-2.5 font-mono text-[11.5px] text-[var(--text-secondary)] tabular">
                         {n.cpu_usage !== null ? `${n.cpu_usage.toFixed(0)}%` : '—'} ·{' '}
                         {n.active_connections} conn
+                        {(() => {
+                          const nf = nodeFlowSummaryMap.get(n.id);
+                          if (!nf || nf.retrans_pct < 0.5) return null;
+                          return (
+                            <span
+                              className="ml-1.5 font-medium"
+                              style={{ color: retransColor(nf.retrans_pct) }}
+                            >
+                              · 重传{nf.retrans_pct.toFixed(1)}%
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td
                         className="px-3 py-2.5 text-right font-mono tabular"
@@ -2500,6 +2587,8 @@ export function TrafficFlowPage({
           )}
         </section>
       </div>
+        </>
+      )}
     </div>
   );
 }

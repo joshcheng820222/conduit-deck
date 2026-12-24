@@ -208,6 +208,7 @@ mod tests {
             traffic_reset_month: reset_month,
             blocked_protocols: Vec::new(),
             landing_desired_protocols: Vec::new(),
+            tcp_tuning: None,
             created_at: String::new(),
         }
     }

@@ -6,6 +6,29 @@ export type NodeRole =
   | 'overseas_direct'
   | 'landing';
 export type BlockedProtocol = 'socks' | 'fet' | 'http' | 'tls';
+export type TcpBufferProfile = 'keep' | 'balanced' | 'high_bdp' | 'ultra';
+
+export interface TcpTuningConfig {
+  qdisc: string;
+  congestion_control: string;
+  buffer_profile: TcpBufferProfile;
+}
+
+export interface NodeTcpState {
+  qdisc: string;
+  congestion_control: string;
+  available_cc: string[];
+  kernel_version: string;
+  rmem_max?: number | null;
+  wmem_max?: number | null;
+  bbr_v3: boolean;
+}
+
+export interface TcpTuningResult {
+  ok: boolean;
+  message: string;
+  tcp_state?: NodeTcpState | null;
+}
 export type LandingProtocolKind = 'ss' | 'socks' | 'snell' | 'anytls' | 'wg';
 export type LandingServiceOp = 'start' | 'stop' | 'restart';
 
@@ -18,6 +41,10 @@ export interface LandingProtocolDeploySpec {
   psk?: string | null;
   snell_version?: number | null;
   sni?: string | null;
+  anytls_cert_mode?: string | null;
+  anytls_acme_dns?: string | null;
+  anytls_acme_wildcard?: boolean | null;
+  anytls_acme_env?: Record<string, string> | null;
   wg_peer_name?: string | null;
   wg_mtu?: number | null;
 }
@@ -57,6 +84,11 @@ export interface LandingProtocolDetail {
   sni?: string | null;
   cert_mode?: string | null;
   cert_sha256?: string | null;
+  acme_dns?: string | null;
+  acme_wildcard?: boolean | null;
+  cert_issuer?: string | null;
+  cert_expires_at?: string | null;
+  acme_renew_timer_active?: boolean | null;
   wg_backend?: string | null;
   wg_mtu?: number | null;
   wg_server_pub?: string | null;
@@ -198,6 +230,7 @@ export interface NodeView {
   traffic_reset_month: number;
   blocked_protocols?: BlockedProtocol[];
   landing_desired_protocols?: LandingProtocolDeploySpec[];
+  tcp_tuning?: TcpTuningConfig | null;
   created_at: string;
   online: boolean;
   ws_connected?: boolean;
@@ -214,8 +247,19 @@ export interface NodeView {
   applied_revision?: number | null;
   landing_protocols?: LandingProtocolSummary[];
   landing_deploy_job?: LandingDeployJobStatus | null;
+  tcp_state?: NodeTcpState | null;
   rule_count: number;
   traffic_quota: NodeTrafficQuotaUsage;
+  paired_ix_node_ids?: number[];
+}
+
+export interface IxNodePair {
+  entry_node_id: number;
+  exit_node_id: number;
+}
+
+export interface IxPairsResponse {
+  pairs: IxNodePair[];
 }
 
 export interface RuleTarget {
@@ -363,6 +407,121 @@ export interface LiveTrafficResponse {
   history: TrafficHistoryPoint[];
 }
 
+export interface IspNodeFlow {
+  node_id: number;
+  node_name: string;
+  connections: number;
+  rx_bps: number;
+  tx_bps: number;
+  avg_rtt_ms?: number | null;
+}
+
+export interface InboundIspSummary {
+  key: string;
+  label: string;
+  subtitle: string;
+  connections: number;
+  rx_bps: number;
+  tx_bps: number;
+  avg_rtt_ms?: number | null;
+  node_edges: IspNodeFlow[];
+}
+
+export interface MeasuredPeerLink {
+  from_node_id: number;
+  to_node_id: number;
+  from_name: string;
+  to_name: string;
+  connections: number;
+  tcp_conns: number;
+  udp_conns: number;
+  rx_bps: number;
+  tx_bps: number;
+  avg_rtt_ms?: number | null;
+  retrans_pct: number;
+  congested: boolean;
+}
+
+export interface EgressPortShare {
+  port: number;
+  share_pct: number;
+}
+
+export interface EgressNodeSource {
+  node_id: number;
+  node_name: string;
+  country: string;
+  tx_bps: number;
+  rx_bps: number;
+  connections: number;
+  tcp_conns: number;
+  udp_conns: number;
+  avg_rtt_ms?: number | null;
+  retrans_pct: number;
+}
+
+export interface EgressCategorySummary {
+  key: string;
+  label: string;
+  subtitle: string;
+  accent: string;
+  tx_bps: number;
+  rx_bps: number;
+  share_pct: number;
+  connections: number;
+  tcp_conns: number;
+  udp_conns: number;
+  avg_rtt_ms?: number | null;
+  retrans_pct: number;
+  top_ports: EgressPortShare[];
+  sources: EgressNodeSource[];
+}
+
+export interface NodeEgressTag {
+  key: string;
+  label: string;
+  bps: number;
+  connections: number;
+}
+
+export interface NodeFlowSummary {
+  node_id: number;
+  kernel_diag_ready: boolean;
+  tcp_established: number;
+  udp_active: number;
+  retrans_pct: number;
+  ingress_bps: number;
+  egress_bps: number;
+  top_egress: NodeEgressTag[];
+}
+
+export interface MeasuredRelayChain {
+  node_ids: number[];
+  node_names: string[];
+  hop_count: number;
+  bottleneck_bps: number;
+  total_rtt_ms?: number | null;
+  max_retrans_pct: number;
+  egress_label?: string | null;
+}
+
+export interface LiveMeshSnapshotResponse {
+  generated_at: number;
+  total_nodes: number;
+  online_nodes: number;
+  measured_nodes: number;
+  total_ingress_bps: number;
+  total_egress_bps: number;
+  total_tcp_conns: number;
+  total_udp_conns: number;
+  inbound_isps: InboundIspSummary[];
+  mesh_links: MeasuredPeerLink[];
+  egress_categories: EgressCategorySummary[];
+  node_summaries: NodeFlowSummary[];
+  measured_chains: MeasuredRelayChain[];
+  congested_links: MeasuredPeerLink[];
+}
+
 export interface CreateNodePayload {
   name: string;
   role: NodeRole;
@@ -390,6 +549,8 @@ export interface CreateNodePayload {
   set_used_bytes?: number | null;
   blocked_protocols?: BlockedProtocol[];
   landing_desired_protocols?: LandingProtocolDeploySpec[];
+  paired_ix_node_ids?: number[];
+  tcp_tuning?: TcpTuningConfig;
 }
 
 export interface CreateRulePayload {
@@ -628,4 +789,20 @@ export interface McpSettingsView {
 export interface UpdateMcpSettingsPayload {
   enabled: boolean;
   read_only: boolean;
+}
+
+export interface AcmeSettingsView {
+  provider: string;
+  default_sni: string;
+  default_wildcard: boolean;
+  configured_providers: string[];
+  masked_credentials: Record<string, Record<string, string>>;
+}
+
+export interface UpdateAcmeSettingsPayload {
+  provider?: string;
+  default_sni?: string;
+  default_wildcard?: boolean;
+  credentials?: Record<string, string>;
+  clear_provider_credentials?: boolean;
 }

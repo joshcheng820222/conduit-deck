@@ -1,6 +1,7 @@
 use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use futures_util::{future::join_all, SinkExt, StreamExt};
@@ -66,6 +67,7 @@ fn configure_ws_tcp_socket(stream: &tokio::net::TcpStream) {
 pub struct ControlClient {
     http: Client,
     pub(crate) cfg: NodeConfig,
+    known_peer_ips: RwLock<HashSet<IpAddr>>,
 }
 
 impl ControlClient {
@@ -83,7 +85,29 @@ impl ControlClient {
             builder = builder.proxy(proxy);
         }
         let http = builder.build().expect("reqwest client");
-        Self { http, cfg }
+        Self {
+            http,
+            cfg,
+            known_peer_ips: RwLock::new(HashSet::new()),
+        }
+    }
+
+    pub fn update_known_peer_ips(&self, raw_ips: &[String]) {
+        if let Ok(mut guard) = self.known_peer_ips.write() {
+            guard.clear();
+            for s in raw_ips {
+                if let Ok(ip) = s.trim().parse::<IpAddr>() {
+                    guard.insert(crate::net_flow::normalize_ip(ip));
+                }
+            }
+        }
+    }
+
+    pub fn snapshot_known_peer_ips(&self) -> HashSet<IpAddr> {
+        self.known_peer_ips
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub async fn fetch_config(&self) -> Result<NodeConfigResponse, String> {
@@ -252,11 +276,13 @@ async fn handle_ws_stream_with_timeouts<S>(
                         idle_deadline.as_mut().reset(last_rx + read_idle_timeout);
                         match serde_json::from_str::<WsServerMessage>(&text) {
                             Ok(WsServerMessage::ConfigSnapshot(cfg)) => {
+                                client.update_known_peer_ips(&cfg.peer_ips);
                                 manager.lock().await.apply_config(&cfg).await;
                                 save_cached_config(cache_path, &cfg);
                             }
                             Ok(WsServerMessage::ConfigChanged) => {
                                 if let Ok(cfg) = client.fetch_config().await {
+                                    client.update_known_peer_ips(&cfg.peer_ips);
                                     manager.lock().await.apply_config(&cfg).await;
                                     save_cached_config(cache_path, &cfg);
                                 }
@@ -300,6 +326,25 @@ async fn handle_ws_stream_with_timeouts<S>(
                                     )
                                     .await;
                                     let _ = tx.send(WsNodeMessage::LandingResult { request_id, result });
+                                });
+                            }
+                            Ok(WsServerMessage::ApplyTcpTuning { request_id, tuning }) => {
+                                let tx = diag_tx.clone();
+                                let disable_term = client.cfg.disable_terminal;
+                                tokio::spawn(async move {
+                                    let result = tokio::task::spawn_blocking(move || {
+                                        crate::tcp_tuning::apply_tcp_tuning(&tuning, disable_term)
+                                    })
+                                    .await
+                                    .unwrap_or_else(|e| conduit_deck_shared::models::TcpTuningResult {
+                                        ok: false,
+                                        message: format!("执行 TCP 调优任务失败: {e}"),
+                                        tcp_state: None,
+                                    });
+                                    let _ = tx.send(WsNodeMessage::TcpTuningResult {
+                                        request_id,
+                                        result,
+                                    });
                                 });
                             }
                             Err(e) => {
@@ -527,6 +572,7 @@ pub async fn run_poll_and_report_loop(
     let mut collector = MetricsCollector::new();
     let mut security = crate::security::SecurityHealthCollector::new();
     let mut nic_traffic = NicTrafficCollector::new();
+    let mut net_flow = crate::net_flow::NetFlowCollector::new();
     let mut ticker = tokio::time::interval(Duration::from_secs(poll_interval));
 
     loop {
@@ -534,6 +580,7 @@ pub async fn run_poll_and_report_loop(
 
         match client.fetch_config().await {
             Ok(cfg) => {
+                client.update_known_peer_ips(&cfg.peer_ips);
                 manager.lock().await.apply_config(&cfg).await;
                 save_cached_config(&cache_path, &cfg);
             }
@@ -570,13 +617,18 @@ pub async fn run_poll_and_report_loop(
             .count()
             .saturating_add(collect_established_tcp_on_ports(&landing_tcp_ports));
         let rule_latencies = prober.snapshot().await;
+        let interfaces = collect_interfaces();
+        let listen_tcp_set: HashSet<u16> = occupied_tcp_ports.iter().copied().collect();
+        let known_peers = client.snapshot_known_peer_ips();
+        let flow_snapshot = Some(net_flow.sample(&listen_tcp_set, &known_peers, &interfaces));
+        let tcp_state = Some(crate::tcp_tuning::inspect_tcp_state());
         let report = NodeStatusReport {
             node_version: env!("CARGO_PKG_VERSION").to_string(),
             cpu_usage,
             mem_usage,
             active_connections,
             uptime_secs,
-            interfaces: collect_interfaces(),
+            interfaces,
             listener_errors,
             traffic,
             occupied_tcp_ports,
@@ -588,6 +640,8 @@ pub async fn run_poll_and_report_loop(
             nic_rx_delta: nic_delta.map(|(rx, _)| rx),
             nic_tx_delta: nic_delta.map(|(_, tx)| tx),
             landing_protocols,
+            tcp_state,
+            flow_snapshot,
         };
 
         match client.report_status(&report).await {

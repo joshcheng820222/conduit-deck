@@ -1,13 +1,14 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
     filter_displayable_interfaces, infer_country_from_text, normalize_node_country,
-    BlockedProtocol, ForwardRule, IpStack, LandingProtocolDeploySpec, LandingProtocolSummary,
-    ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole, Protocol,
-    ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
-    TrafficCountMode, TrafficQuotaCycle,
+    BlockedProtocol, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
+    LandingProtocolSummary, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
+    NodeTcpState, Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage,
+    RuleMode, RuleTarget, TcpTuningConfig, TrafficCountMode, TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
     CreateNodeRequest, CreateRuleRequest, McpSettingsView, NodeRuntimeView, NodeStatusReport,
@@ -21,6 +22,25 @@ use crate::quota::{
 };
 
 const ONLINE_WINDOW_SECS: i64 = 20;
+
+#[derive(Debug, Clone)]
+pub struct AcmeSettingsRecord {
+    pub provider: String,
+    pub default_sni: String,
+    pub default_wildcard: bool,
+    pub credentials: HashMap<String, HashMap<String, String>>,
+}
+
+impl Default for AcmeSettingsRecord {
+    fn default() -> Self {
+        Self {
+            provider: "dns_cf".to_string(),
+            default_sni: String::new(),
+            default_wildcard: false,
+            credentials: HashMap::new(),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct TelegramSettingsRecord {
@@ -78,7 +98,7 @@ const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, priv
     port_range, remark, is_po_intranet, proxy_protocol, proxy_host, proxy_port, \
     proxy_username, proxy_password, disable_terminal, traffic_quota_cycle, traffic_limit_bytes, \
     traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, \
-    landing_desired_protocols_json, created_at";
+    landing_desired_protocols_json, tcp_tuning_json, created_at";
 
 const RULE_SELECT_COLS: &str = "id, name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
     exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
@@ -194,6 +214,7 @@ impl Db {
                 traffic_reset_month INTEGER NOT NULL DEFAULT 1,
                 blocked_protocols_json TEXT NOT NULL DEFAULT '[]',
                 landing_desired_protocols_json TEXT NOT NULL DEFAULT '[]',
+                tcp_tuning_json TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             "#,
@@ -254,7 +275,8 @@ impl Db {
                 occupied_udp_ports_json TEXT NOT NULL DEFAULT '[]',
                 terminal_disabled INTEGER NOT NULL DEFAULT 0,
                 applied_revision INTEGER,
-                landing_protocols_json TEXT NOT NULL DEFAULT '[]'
+                landing_protocols_json TEXT NOT NULL DEFAULT '[]',
+                tcp_state_json TEXT NOT NULL DEFAULT ''
             );
             "#,
         )
@@ -297,6 +319,13 @@ impl Db {
         if !col_names.contains("landing_protocols_json") {
             sqlx::query(
                 "ALTER TABLE node_runtime_status ADD COLUMN landing_protocols_json TEXT NOT NULL DEFAULT '[]'",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+        if !col_names.contains("tcp_state_json") {
+            sqlx::query(
+                "ALTER TABLE node_runtime_status ADD COLUMN tcp_state_json TEXT NOT NULL DEFAULT ''",
             )
             .execute(&self.pool)
             .await?;
@@ -369,6 +398,10 @@ impl Db {
             (
                 "landing_desired_protocols_json",
                 "ALTER TABLE nodes ADD COLUMN landing_desired_protocols_json TEXT NOT NULL DEFAULT '[]'",
+            ),
+            (
+                "tcp_tuning_json",
+                "ALTER TABLE nodes ADD COLUMN tcp_tuning_json TEXT NOT NULL DEFAULT ''",
             ),
         ] {
             if !node_col_names.contains(col) {
@@ -626,6 +659,34 @@ impl Db {
         .execute(&self.pool)
         .await?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS acme_settings (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                provider TEXT NOT NULL DEFAULT 'dns_cf',
+                default_sni TEXT NOT NULL DEFAULT '',
+                default_wildcard INTEGER NOT NULL DEFAULT 0,
+                credentials_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS ix_node_pairs (
+                entry_node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                exit_node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (entry_node_id, exit_node_id)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         Ok(())
     }
 
@@ -695,11 +756,16 @@ impl Db {
         } else {
             "[]".to_string()
         };
+        let tcp_tuning_json = req
+            .tcp_tuning
+            .as_ref()
+            .and_then(|cfg| serde_json::to_string(cfg).ok())
+            .unwrap_or_default();
         let res = sqlx::query(
             "INSERT INTO nodes (name, role, ip_stack, token, public_ip, private_ip, region, country, line_tag, port_range, remark, \
              is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password, disable_terminal, \
-             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, landing_desired_protocols_json) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, landing_desired_protocols_json, tcp_tuning_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.name.trim())
         .bind(req.role.as_str())
@@ -726,6 +792,7 @@ impl Db {
         .bind(req.traffic_reset_month.clamp(1, 12) as i64)
         .bind(&blocked_json)
         .bind(&desired_json)
+        .bind(&tcp_tuning_json)
         .execute(&self.pool)
         .await?;
         let id = res.last_insert_rowid();
@@ -743,12 +810,17 @@ impl Db {
         } else {
             "[]".to_string()
         };
+        let tcp_tuning_json = node
+            .tcp_tuning
+            .as_ref()
+            .and_then(|cfg| serde_json::to_string(cfg).ok())
+            .unwrap_or_default();
         let res = sqlx::query(
             "UPDATE nodes SET name = ?, role = ?, ip_stack = ?, public_ip = ?, private_ip = ?, region = ?, country = ?, line_tag = ?, \
              port_range = ?, remark = ?, is_po_intranet = ?, proxy_protocol = ?, proxy_host = ?, proxy_port = ?, \
              proxy_username = ?, proxy_password = ?, disable_terminal = ?, \
              traffic_quota_cycle = ?, traffic_limit_bytes = ?, traffic_count_mode = ?, \
-             traffic_reset_day = ?, traffic_reset_month = ?, blocked_protocols_json = ?, landing_desired_protocols_json = ? WHERE id = ?",
+             traffic_reset_day = ?, traffic_reset_month = ?, blocked_protocols_json = ?, landing_desired_protocols_json = ?, tcp_tuning_json = ? WHERE id = ?",
         )
         .bind(&node.name)
         .bind(node.role.as_str())
@@ -774,10 +846,25 @@ impl Db {
         .bind(node.traffic_reset_month.clamp(1, 12) as i64)
         .bind(&blocked_json)
         .bind(&desired_json)
+        .bind(&tcp_tuning_json)
         .bind(node.id)
         .execute(&self.pool)
         .await?;
 
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_node_tcp_tuning(
+        &self,
+        id: i64,
+        tuning: &TcpTuningConfig,
+    ) -> Result<bool, sqlx::Error> {
+        let json_str = serde_json::to_string(tuning).unwrap_or_default();
+        let res = sqlx::query("UPDATE nodes SET tcp_tuning_json = ? WHERE id = ?")
+            .bind(&json_str)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -808,11 +895,145 @@ impl Db {
     }
 
     pub async fn delete_node(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM ix_node_pairs WHERE entry_node_id = ? OR exit_node_id = ?")
+            .bind(id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         let res = sqlx::query("DELETE FROM nodes WHERE id = ?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_ix_pairs(&self) -> Result<Vec<IxNodePair>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT entry_node_id, exit_node_id FROM ix_node_pairs \
+             ORDER BY entry_node_id ASC, exit_node_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| IxNodePair {
+                entry_node_id: r.get("entry_node_id"),
+                exit_node_id: r.get("exit_node_id"),
+            })
+            .collect())
+    }
+
+    pub async fn replace_all_ix_pairs(
+        &self,
+        pairs: &[IxNodePair],
+    ) -> Result<Vec<IxNodePair>, sqlx::Error> {
+        let mut unique: Vec<IxNodePair> = pairs.to_vec();
+        unique.sort();
+        unique.dedup();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("DELETE FROM ix_node_pairs")
+            .execute(&mut *tx)
+            .await?;
+        for pair in &unique {
+            sqlx::query(
+                "INSERT OR IGNORE INTO ix_node_pairs (entry_node_id, exit_node_id) VALUES (?, ?)",
+            )
+            .bind(pair.entry_node_id)
+            .bind(pair.exit_node_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(unique)
+    }
+
+    pub async fn set_node_ix_pairs(
+        &self,
+        node_id: i64,
+        role: NodeRole,
+        target_ids: &[i64],
+    ) -> Result<(), sqlx::Error> {
+        let mut unique: Vec<i64> = target_ids
+            .iter()
+            .copied()
+            .filter(|&tid| tid != node_id)
+            .collect();
+        unique.sort_unstable();
+        unique.dedup();
+
+        let mut tx = self.pool.begin().await?;
+        match role {
+            NodeRole::Entry => {
+                sqlx::query("DELETE FROM ix_node_pairs WHERE entry_node_id = ?")
+                    .bind(node_id)
+                    .execute(&mut *tx)
+                    .await?;
+                for exit_id in unique {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO ix_node_pairs (entry_node_id, exit_node_id) VALUES (?, ?)",
+                    )
+                    .bind(node_id)
+                    .bind(exit_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            NodeRole::Exit => {
+                sqlx::query("DELETE FROM ix_node_pairs WHERE exit_node_id = ?")
+                    .bind(node_id)
+                    .execute(&mut *tx)
+                    .await?;
+                for entry_id in unique {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO ix_node_pairs (entry_node_id, exit_node_id) VALUES (?, ?)",
+                    )
+                    .bind(entry_id)
+                    .bind(node_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            _ => {
+                sqlx::query("DELETE FROM ix_node_pairs WHERE entry_node_id = ? OR exit_node_id = ?")
+                    .bind(node_id)
+                    .bind(node_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn clear_invalid_ix_pairs_for_node(
+        &self,
+        node_id: i64,
+        role: NodeRole,
+    ) -> Result<(), sqlx::Error> {
+        match role {
+            NodeRole::Entry => {
+                sqlx::query("DELETE FROM ix_node_pairs WHERE exit_node_id = ?")
+                    .bind(node_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            NodeRole::Exit => {
+                sqlx::query("DELETE FROM ix_node_pairs WHERE entry_node_id = ?")
+                    .bind(node_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+            _ => {
+                sqlx::query("DELETE FROM ix_node_pairs WHERE entry_node_id = ? OR exit_node_id = ?")
+                    .bind(node_id)
+                    .bind(node_id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn list_rules(&self) -> Result<Vec<ForwardRule>, sqlx::Error> {
@@ -1080,12 +1301,17 @@ impl Db {
             serde_json::to_string(&report.occupied_udp_ports).unwrap_or_else(|_| "[]".into());
         let landing_json =
             serde_json::to_string(&report.landing_protocols).unwrap_or_else(|_| "[]".into());
+        let tcp_state_json = report
+            .tcp_state
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok())
+            .unwrap_or_default();
 
         sqlx::query(
             r#"
             INSERT INTO node_runtime_status
-                (node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, uptime_secs, interfaces_json, listener_errors_json, occupied_tcp_ports_json, occupied_udp_ports_json, terminal_disabled, applied_revision, landing_protocols_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, uptime_secs, interfaces_json, listener_errors_json, occupied_tcp_ports_json, occupied_udp_ports_json, terminal_disabled, applied_revision, landing_protocols_json, tcp_state_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET
                 last_seen = excluded.last_seen,
                 node_version = excluded.node_version,
@@ -1099,7 +1325,11 @@ impl Db {
                 occupied_udp_ports_json = excluded.occupied_udp_ports_json,
                 terminal_disabled = excluded.terminal_disabled,
                 applied_revision = excluded.applied_revision,
-                landing_protocols_json = excluded.landing_protocols_json
+                landing_protocols_json = excluded.landing_protocols_json,
+                tcp_state_json = CASE
+                    WHEN excluded.tcp_state_json != '' THEN excluded.tcp_state_json
+                    ELSE node_runtime_status.tcp_state_json
+                END
             "#,
         )
         .bind(node_id)
@@ -1116,9 +1346,24 @@ impl Db {
         .bind(if report.terminal_disabled { 1i64 } else { 0i64 })
         .bind(report.applied_revision.map(|r| r as i64))
         .bind(&landing_json)
+        .bind(&tcp_state_json)
         .execute(&self.pool)
         .await?;
 
+        Ok(())
+    }
+
+    pub async fn update_node_tcp_state(
+        &self,
+        node_id: i64,
+        tcp_state: &NodeTcpState,
+    ) -> Result<(), sqlx::Error> {
+        let json_str = serde_json::to_string(tcp_state).unwrap_or_default();
+        sqlx::query("UPDATE node_runtime_status SET tcp_state_json = ? WHERE node_id = ?")
+            .bind(&json_str)
+            .bind(node_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1401,9 +1646,24 @@ impl Db {
     ) -> Result<Vec<NodeView>, sqlx::Error> {
         let nodes = self.list_nodes().await?;
         let rules = self.list_rules().await?;
+        let ix_pairs = self.list_ix_pairs().await?;
+        let mut entry_to_exits: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::new();
+        let mut exit_to_entries: std::collections::HashMap<i64, Vec<i64>> =
+            std::collections::HashMap::new();
+        for pair in ix_pairs {
+            entry_to_exits
+                .entry(pair.entry_node_id)
+                .or_default()
+                .push(pair.exit_node_id);
+            exit_to_entries
+                .entry(pair.exit_node_id)
+                .or_default()
+                .push(pair.entry_node_id);
+        }
         let status_rows = sqlx::query(
             "SELECT node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, \
-             uptime_secs, interfaces_json, listener_errors_json, terminal_disabled, applied_revision, landing_protocols_json \
+             uptime_secs, interfaces_json, listener_errors_json, terminal_disabled, applied_revision, landing_protocols_json, tcp_state_json \
              FROM node_runtime_status",
         )
         .fetch_all(&self.pool)
@@ -1453,6 +1713,12 @@ impl Db {
                 row.get::<String, _>("landing_protocols_json").as_str(),
             )
             .unwrap_or_default();
+            let tcp_state_raw: String = row.get("tcp_state_json");
+            let tcp_state: Option<NodeTcpState> = if tcp_state_raw.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str(&tcp_state_raw).ok()
+            };
             status_map.insert(
                 node_id,
                 NodeRuntimeView {
@@ -1471,6 +1737,7 @@ impl Db {
                     applied_revision,
                     landing_protocols,
                     landing_deploy_job: None,
+                    tcp_state,
                 },
             );
         }
@@ -1507,17 +1774,81 @@ impl Db {
                     applied_revision: None,
                     landing_protocols: vec![],
                     landing_deploy_job: None,
+                    tcp_state: None,
                 });
+                let paired_ix_node_ids = match node.role {
+                    NodeRole::Entry => entry_to_exits.remove(&node.id).unwrap_or_default(),
+                    NodeRole::Exit => exit_to_entries.remove(&node.id).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
                 NodeView {
                     node,
                     runtime,
                     rule_count,
                     traffic_quota,
+                    paired_ix_node_ids,
                 }
             })
             .collect();
 
         Ok(views)
+    }
+
+    pub async fn get_acme_settings(&self) -> Result<AcmeSettingsRecord, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT provider, default_sni, default_wildcard, credentials_json \
+             FROM acme_settings WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(AcmeSettingsRecord::default());
+        };
+
+        let provider_raw: String = row.get("provider");
+        let provider = if provider_raw.trim().is_empty() {
+            "dns_cf".to_string()
+        } else {
+            provider_raw.trim().to_string()
+        };
+        let default_sni: String = row.get("default_sni");
+        let default_wildcard = row.get::<i64, _>("default_wildcard") != 0;
+        let cred_json: String = row.get("credentials_json");
+        let credentials: HashMap<String, HashMap<String, String>> =
+            serde_json::from_str(&cred_json).unwrap_or_default();
+
+        Ok(AcmeSettingsRecord {
+            provider,
+            default_sni,
+            default_wildcard,
+            credentials,
+        })
+    }
+
+    pub async fn upsert_acme_settings(
+        &self,
+        rec: &AcmeSettingsRecord,
+    ) -> Result<(), sqlx::Error> {
+        let cred_json =
+            serde_json::to_string(&rec.credentials).unwrap_or_else(|_| "{}".to_string());
+        sqlx::query(
+            "INSERT INTO acme_settings (id, provider, default_sni, default_wildcard, credentials_json, updated_at) \
+             VALUES (1, ?, ?, ?, ?, datetime('now')) \
+             ON CONFLICT(id) DO UPDATE SET \
+               provider = excluded.provider, \
+               default_sni = excluded.default_sni, \
+               default_wildcard = excluded.default_wildcard, \
+               credentials_json = excluded.credentials_json, \
+               updated_at = datetime('now')",
+        )
+        .bind(rec.provider.trim())
+        .bind(rec.default_sni.trim())
+        .bind(if rec.default_wildcard { 1i64 } else { 0i64 })
+        .bind(&cred_json)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn get_telegram_settings(&self) -> Result<TelegramSettingsRecord, sqlx::Error> {
@@ -1873,6 +2204,14 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
             ),
         ),
         landing_desired_protocols,
+        tcp_tuning: {
+            let raw: String = row.get("tcp_tuning_json");
+            if raw.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str::<TcpTuningConfig>(&raw).ok()
+            }
+        },
         created_at: row.get("created_at"),
     }
 }
@@ -2091,6 +2430,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         }
     }
 
@@ -2848,6 +3189,8 @@ mod tests {
             nic_rx_delta: None,
             nic_tx_delta: None,
             landing_protocols: vec![],
+            tcp_state: None,
+            flow_snapshot: None,
         };
 
         db.upsert_node_status(node.id, &report).await.unwrap();
@@ -2918,6 +3261,95 @@ mod tests {
                     ipv4: "10.0.16.10".into(),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ix_node_pairs_roundtrip_and_cleanup() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let entry1 = db
+            .create_node(
+                &sample_node_req("Entry-1", NodeRole::Entry, "1.1.1.1", ""),
+                "tok-e1",
+            )
+            .await
+            .unwrap();
+        let entry2 = db
+            .create_node(
+                &sample_node_req("Entry-2", NodeRole::Entry, "1.1.1.2", ""),
+                "tok-e2",
+            )
+            .await
+            .unwrap();
+        let exit1 = db
+            .create_node(
+                &sample_node_req("Exit-1", NodeRole::Exit, "2.2.2.1", "10.0.0.1"),
+                "tok-x1",
+            )
+            .await
+            .unwrap();
+        let exit2 = db
+            .create_node(
+                &sample_node_req("Exit-2", NodeRole::Exit, "2.2.2.2", "10.0.0.2"),
+                "tok-x2",
+            )
+            .await
+            .unwrap();
+
+        // Initially empty (no automatic backfill)
+        assert!(db.list_ix_pairs().await.unwrap().is_empty());
+
+        let saved = db
+            .replace_all_ix_pairs(&[
+                IxNodePair {
+                    entry_node_id: entry1.id,
+                    exit_node_id: exit2.id,
+                },
+                IxNodePair {
+                    entry_node_id: entry1.id,
+                    exit_node_id: exit1.id,
+                },
+                IxNodePair {
+                    entry_node_id: entry1.id,
+                    exit_node_id: exit1.id,
+                },
+                IxNodePair {
+                    entry_node_id: entry2.id,
+                    exit_node_id: exit2.id,
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(saved.len(), 3);
+
+        let views = db.list_node_views().await.unwrap();
+        let find = |id: i64| views.iter().find(|v| v.node.id == id).unwrap();
+        assert_eq!(find(entry1.id).paired_ix_node_ids, vec![exit1.id, exit2.id]);
+        assert_eq!(find(entry2.id).paired_ix_node_ids, vec![exit2.id]);
+        assert_eq!(find(exit1.id).paired_ix_node_ids, vec![entry1.id]);
+        assert_eq!(
+            find(exit2.id).paired_ix_node_ids,
+            vec![entry1.id, entry2.id]
+        );
+
+        // Per-node update from exit side replaces only that exit's entries
+        db.set_node_ix_pairs(exit2.id, NodeRole::Exit, &[entry2.id])
+            .await
+            .unwrap();
+        let views2 = db.list_node_views().await.unwrap();
+        let find2 = |id: i64| views2.iter().find(|v| v.node.id == id).unwrap();
+        assert_eq!(find2(entry1.id).paired_ix_node_ids, vec![exit1.id]);
+        assert_eq!(find2(exit2.id).paired_ix_node_ids, vec![entry2.id]);
+
+        // Deleting a node removes its pairs
+        db.delete_node(exit1.id).await.unwrap();
+        let pairs_after = db.list_ix_pairs().await.unwrap();
+        assert_eq!(
+            pairs_after,
+            vec![IxNodePair {
+                entry_node_id: entry2.id,
+                exit_node_id: exit2.id,
+            }]
         );
     }
 }

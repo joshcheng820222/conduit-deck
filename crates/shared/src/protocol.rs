@@ -1,8 +1,11 @@
+use std::collections::HashMap;
+
 use crate::models::{
-    BlockedProtocol, ForwardRule, IpStack, LandingProtocolDeploySpec, LandingProtocolDetail,
-    LandingProtocolKind, LandingProtocolSummary, ListenerError, LoadBalanceStrategy, Node,
-    NodeInterfaceInfo, NodeRole, Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint,
-    RuleHopStage, RuleMode, RuleTarget, TrafficCountMode, TrafficQuotaCycle,
+    BlockedProtocol, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
+    LandingProtocolDetail, LandingProtocolKind, LandingProtocolSummary, ListenerError,
+    LoadBalanceStrategy, Node, NodeFlowSnapshot, NodeInterfaceInfo, NodeRole, NodeTcpState,
+    Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode,
+    RuleTarget, TcpTuningConfig, TcpTuningResult, TrafficCountMode, TrafficQuotaCycle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +49,8 @@ pub struct ListenerConfig {
 pub struct NodeConfigResponse {
     pub revision: u64,
     pub listeners: Vec<ListenerConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_ips: Vec<String>,
 }
 
 fn default_diag_protocol() -> Protocol {
@@ -100,6 +105,8 @@ pub enum LandingAction {
         public_ipv4: Option<String>,
         #[serde(default)]
         public_ipv6: Option<String>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        acme_env: HashMap<String, String>,
     },
     Uninstall {
         #[serde(default)]
@@ -115,6 +122,7 @@ pub enum LandingAction {
         #[serde(default)]
         force: bool,
     },
+    RenewAnytlsCert,
     WgAddPeer {
         #[serde(default)]
         peer_name: Option<String>,
@@ -187,6 +195,10 @@ pub enum WsServerMessage {
         request_id: String,
         action: LandingAction,
     },
+    ApplyTcpTuning {
+        request_id: String,
+        tuning: TcpTuningConfig,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +219,10 @@ pub enum WsNodeMessage {
     LandingResult {
         request_id: String,
         result: LandingActionResult,
+    },
+    TcpTuningResult {
+        request_id: String,
+        result: TcpTuningResult,
     },
 }
 
@@ -315,6 +331,10 @@ pub struct NodeStatusReport {
     pub nic_tx_delta: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub landing_protocols: Vec<LandingProtocolSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_state: Option<NodeTcpState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_snapshot: Option<NodeFlowSnapshot>,
 }
 
 // === Admin Auth API ===
@@ -395,6 +415,10 @@ pub struct CreateNodeRequest {
     pub blocked_protocols: Option<Vec<BlockedProtocol>>,
     #[serde(default)]
     pub landing_desired_protocols: Vec<LandingProtocolDeploySpec>,
+    #[serde(default)]
+    pub paired_ix_node_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub tcp_tuning: Option<TcpTuningConfig>,
 }
 
 fn default_port_range() -> String {
@@ -433,6 +457,20 @@ pub struct UpdateNodeRequest {
     pub blocked_protocols: Option<Vec<BlockedProtocol>>,
     #[serde(default)]
     pub landing_desired_protocols: Option<Vec<LandingProtocolDeploySpec>>,
+    #[serde(default)]
+    pub paired_ix_node_ids: Option<Vec<i64>>,
+    #[serde(default)]
+    pub tcp_tuning: Option<TcpTuningConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IxPairsResponse {
+    pub pairs: Vec<IxNodePair>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateIxPairsRequest {
+    pub pairs: Vec<IxNodePair>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -497,6 +535,8 @@ pub struct NodeRuntimeView {
     pub landing_protocols: Vec<LandingProtocolSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing_deploy_job: Option<LandingDeployJobStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_state: Option<NodeTcpState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -508,6 +548,11 @@ pub struct NodeView {
     pub rule_count: usize,
     #[serde(default)]
     pub traffic_quota: NodeTrafficQuotaUsage,
+    /// For `entry` nodes: paired `exit` node IDs.
+    /// For `exit` nodes: paired `entry` node IDs.
+    /// Empty for other roles or unpaired nodes.
+    #[serde(default)]
+    pub paired_ix_node_ids: Vec<i64>,
 }
 
 // === Admin Rules API ===
@@ -853,6 +898,148 @@ pub struct LiveTrafficResponse {
     pub history: Vec<TrafficHistoryPoint>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IspNodeFlow {
+    pub node_id: i64,
+    pub node_name: String,
+    pub connections: u32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_ms: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InboundIspSummary {
+    pub key: String,
+    pub label: String,
+    pub subtitle: String,
+    pub connections: u32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_ms: Option<f32>,
+    #[serde(default)]
+    pub node_edges: Vec<IspNodeFlow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredPeerLink {
+    pub from_node_id: i64,
+    pub to_node_id: i64,
+    pub from_name: String,
+    pub to_name: String,
+    pub connections: u32,
+    pub tcp_conns: u32,
+    pub udp_conns: u32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_ms: Option<f32>,
+    pub retrans_pct: f32,
+    pub congested: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EgressPortShare {
+    pub port: u16,
+    pub share_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EgressNodeSource {
+    pub node_id: i64,
+    pub node_name: String,
+    pub country: String,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub connections: u32,
+    pub tcp_conns: u32,
+    pub udp_conns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_ms: Option<f32>,
+    pub retrans_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EgressCategorySummary {
+    pub key: String,
+    pub label: String,
+    pub subtitle: String,
+    pub accent: String,
+    pub tx_bps: u64,
+    pub rx_bps: u64,
+    pub share_pct: f32,
+    pub connections: u32,
+    pub tcp_conns: u32,
+    pub udp_conns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_ms: Option<f32>,
+    pub retrans_pct: f32,
+    #[serde(default)]
+    pub top_ports: Vec<EgressPortShare>,
+    #[serde(default)]
+    pub sources: Vec<EgressNodeSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeEgressTag {
+    pub key: String,
+    pub label: String,
+    pub bps: u64,
+    pub connections: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeFlowSummary {
+    pub node_id: i64,
+    pub kernel_diag_ready: bool,
+    pub tcp_established: u32,
+    pub udp_active: u32,
+    pub retrans_pct: f32,
+    pub ingress_bps: u64,
+    pub egress_bps: u64,
+    #[serde(default)]
+    pub top_egress: Vec<NodeEgressTag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredRelayChain {
+    pub node_ids: Vec<i64>,
+    pub node_names: Vec<String>,
+    pub hop_count: usize,
+    pub bottleneck_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_rtt_ms: Option<f32>,
+    pub max_retrans_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveMeshSnapshotResponse {
+    pub generated_at: i64,
+    pub total_nodes: usize,
+    pub online_nodes: usize,
+    pub measured_nodes: usize,
+    pub total_ingress_bps: u64,
+    pub total_egress_bps: u64,
+    pub total_tcp_conns: u32,
+    pub total_udp_conns: u32,
+    #[serde(default)]
+    pub inbound_isps: Vec<InboundIspSummary>,
+    #[serde(default)]
+    pub mesh_links: Vec<MeasuredPeerLink>,
+    #[serde(default)]
+    pub egress_categories: Vec<EgressCategorySummary>,
+    #[serde(default)]
+    pub node_summaries: Vec<NodeFlowSummary>,
+    #[serde(default)]
+    pub measured_chains: Vec<MeasuredRelayChain>,
+    #[serde(default)]
+    pub congested_links: Vec<MeasuredPeerLink>,
+}
+
 // === Telegram Notifications ===
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -875,6 +1062,31 @@ fn default_report_hour() -> u8 {
 
 fn default_report_interval_hours() -> u8 {
     12
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeSettingsView {
+    pub provider: String,
+    pub default_sni: String,
+    pub default_wildcard: bool,
+    #[serde(default)]
+    pub configured_providers: Vec<String>,
+    #[serde(default)]
+    pub masked_credentials: HashMap<String, HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateAcmeSettingsRequest {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub default_sni: Option<String>,
+    #[serde(default)]
+    pub default_wildcard: Option<bool>,
+    #[serde(default)]
+    pub credentials: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub clear_provider_credentials: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

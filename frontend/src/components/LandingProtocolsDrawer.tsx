@@ -3,16 +3,20 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  GlobeLock,
   Layers,
   Play,
   Plus,
   RefreshCw,
   RotateCw,
+  Settings,
+  ShieldCheck,
   Square,
   Trash2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  AcmeSettingsView,
   LandingNodeStateResponse,
   LandingProtocolDeploySpec,
   LandingProtocolDetail,
@@ -20,6 +24,11 @@ import type {
   LandingServiceOp,
   NodeView,
 } from '../api/types';
+import {
+  ACME_DNS_PROVIDER_LIST,
+  getAcmeProviderMeta,
+  isAcmeCertMode,
+} from '../utils/acmeProviders';
 import { formatCountryBadge, resolveNodeCountry } from '../utils/country';
 import { CountryLabel } from './CountryFlag';
 import {
@@ -33,6 +42,8 @@ import { Badge, ConfirmDialog, CopyButton, Drawer } from './ui';
 interface LandingProtocolsDrawerProps {
   open: boolean;
   node: NodeView | null;
+  acmeSettings?: AcmeSettingsView | null;
+  onOpenSettings?: () => void;
   onClose: () => void;
   onChanged: () => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
@@ -46,11 +57,25 @@ interface DeployDraft {
   psk: string;
   snellVersion: '6' | '5';
   sni: string;
+  anytlsCertMode: 'self-signed' | 'acme';
+  anytlsAcmeDns: string;
+  anytlsAcmeWildcard: boolean;
+  anytlsAcmeEnv: Record<string, string>;
+  showOverrideCreds: boolean;
   wgPeerName: string;
   wgMtu: string;
 }
 
-function emptyDraft(detail?: LandingProtocolDetail): DeployDraft {
+function emptyDraft(
+  detail?: LandingProtocolDetail,
+  acmeSettings?: AcmeSettingsView | null,
+): DeployDraft {
+  const detailIsAcme = isAcmeCertMode(detail?.cert_mode);
+  const defaultDns = acmeSettings?.provider || 'dns_cf';
+  const defaultSni = acmeSettings?.default_sni?.trim() || '';
+  const hasGlobalAcme = Boolean(
+    acmeSettings?.configured_providers?.includes(defaultDns) && defaultSni,
+  );
   return {
     port: detail?.port ? String(detail.port) : '',
     ssCipher: detail?.ss_cipher || '2022-blake3-aes-128-gcm',
@@ -58,7 +83,21 @@ function emptyDraft(detail?: LandingProtocolDetail): DeployDraft {
     username: detail?.username || '',
     psk: detail?.psk || '',
     snellVersion: detail?.snell_version === 5 ? '5' : '6',
-    sni: detail?.sni || '',
+    sni: detail?.installed ? detail.sni || '' : defaultSni,
+    anytlsCertMode: detail?.installed
+      ? detailIsAcme
+        ? 'acme'
+        : 'self-signed'
+      : hasGlobalAcme
+        ? 'acme'
+        : 'self-signed',
+    anytlsAcmeDns: detail?.acme_dns || defaultDns,
+    anytlsAcmeWildcard:
+      detail?.installed && detail.acme_wildcard !== undefined && detail.acme_wildcard !== null
+        ? Boolean(detail.acme_wildcard)
+        : Boolean(acmeSettings?.default_wildcard),
+    anytlsAcmeEnv: {},
+    showOverrideCreds: false,
     wgPeerName: '',
     wgMtu: detail?.wg_mtu ? String(detail.wg_mtu) : '',
   };
@@ -67,6 +106,8 @@ function emptyDraft(detail?: LandingProtocolDetail): DeployDraft {
 export function LandingProtocolsDrawer({
   open,
   node,
+  acmeSettings = null,
+  onOpenSettings,
   onClose,
   onChanged,
   onNotify,
@@ -95,7 +136,7 @@ export function LandingProtocolsDrawer({
         const next = { ...prev };
         for (const p of res.protocols) {
           if (!next[p.protocol]) {
-            next[p.protocol] = emptyDraft(p);
+            next[p.protocol] = emptyDraft(p, acmeSettings);
           }
         }
         return next;
@@ -178,7 +219,7 @@ export function LandingProtocolsDrawer({
   };
 
   const handleDeploy = async (kind: LandingProtocolKind) => {
-    const draft = drafts[kind] ?? emptyDraft(detailMap.get(kind));
+    const draft = drafts[kind] ?? emptyDraft(detailMap.get(kind), acmeSettings);
     let port: number | null = null;
     if (draft.port.trim()) {
       const parsed = Number(draft.port.trim());
@@ -205,6 +246,26 @@ export function LandingProtocolsDrawer({
     } else if (kind === 'anytls') {
       if (draft.password.trim()) spec.password = draft.password.trim();
       if (draft.sni.trim()) spec.sni = draft.sni.trim();
+      if (draft.anytlsCertMode === 'acme') {
+        const effectiveSni = draft.sni.trim() || acmeSettings?.default_sni?.trim() || '';
+        if (!effectiveSni || effectiveSni.toLowerCase() === 'www.bing.com') {
+          onNotify('err', 'ACME 自动证书模式必须填写你自己的域名（例如 proxy.example.com）');
+          return;
+        }
+        spec.sni = effectiveSni;
+        spec.anytls_cert_mode = draft.anytlsAcmeDns === 'dns_cf' ? 'acme-cf' : 'acme-dns';
+        spec.anytls_acme_dns = draft.anytlsAcmeDns || 'dns_cf';
+        spec.anytls_acme_wildcard = draft.anytlsAcmeWildcard;
+        const cleanEnv: Record<string, string> = {};
+        for (const [k, v] of Object.entries(draft.anytlsAcmeEnv)) {
+          if (v.trim()) cleanEnv[k] = v.trim();
+        }
+        if (Object.keys(cleanEnv).length > 0) {
+          spec.anytls_acme_env = cleanEnv;
+        }
+      } else {
+        spec.anytls_cert_mode = 'self-signed';
+      }
     } else if (kind === 'wg') {
       if (draft.wgPeerName.trim()) spec.wg_peer_name = draft.wgPeerName.trim();
       if (draft.wgMtu.trim()) {
@@ -224,10 +285,23 @@ export function LandingProtocolsDrawer({
       setExpandedDeploy((prev) => ({ ...prev, [kind]: false }));
       setDrafts((prev) => {
         const updated = res.protocols.find((p) => p.protocol === kind);
-        return updated ? { ...prev, [kind]: emptyDraft(updated) } : prev;
+        return updated ? { ...prev, [kind]: emptyDraft(updated, acmeSettings) } : prev;
       });
     } catch (err) {
       onNotify('err', err instanceof Error ? err.message : '部署失败');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleRenewAnytlsCert = async () => {
+    setBusyKey('renew:anytls');
+    try {
+      const res = await api.renewNodeAnytlsCert(node.id);
+      applyActionResult(res, 'AnyTLS 证书检查/续期完成');
+      setShowLog(true);
+    } catch (err) {
+      onNotify('err', err instanceof Error ? err.message : '证书续期失败');
     } finally {
       setBusyKey(null);
     }
@@ -463,7 +537,7 @@ export function LandingProtocolsDrawer({
                 const detail = detailMap.get(kind);
                 const installed = Boolean(detail?.installed);
                 const running = Boolean(detail?.running);
-                const draft = drafts[kind] ?? emptyDraft(detail);
+                const draft = drafts[kind] ?? emptyDraft(detail, acmeSettings);
                 const deployOpen = Boolean(expandedDeploy[kind]);
                 const shareOpen = Boolean(expandedShare[kind]);
                 const configs =
@@ -472,6 +546,7 @@ export function LandingProtocolsDrawer({
                         serverHost: directServerHost,
                         serverPort: detail.port,
                         tag: `${node.name}-${meta.shortLabel}`,
+                        preferSniAsHost: true,
                       })
                     : null;
 
@@ -512,8 +587,40 @@ export function LandingProtocolsDrawer({
                               {detail.detail}
                             </span>
                           )}
+                          {kind === 'anytls' && installed && isAcmeCertMode(detail?.cert_mode) && (
+                            <Badge tone="ok">
+                              <ShieldCheck className="h-2.5 w-2.5" strokeWidth={2} />
+                              Let&apos;s Encrypt · {getAcmeProviderMeta(detail?.acme_dns).shortLabel}
+                              {detail?.acme_wildcard ? ' (泛域名)' : ''}
+                            </Badge>
+                          )}
+                          {kind === 'anytls' && installed && detail?.cert_mode === 'self-signed' && (
+                            <Badge tone="neutral">自签证书</Badge>
+                          )}
                         </div>
                         <p className="text-[11.5px] text-[var(--text-muted)]">{meta.summary}</p>
+                        {kind === 'anytls' &&
+                          installed &&
+                          (detail?.cert_expires_at || detail?.acme_renew_timer_active !== undefined) && (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--text-secondary)]">
+                              {detail?.cert_expires_at && (
+                                <span className="font-mono">
+                                  证书有效期至：{detail.cert_expires_at}
+                                </span>
+                              )}
+                              {isAcmeCertMode(detail?.cert_mode) && (
+                                <span
+                                  style={{
+                                    color: detail?.acme_renew_timer_active
+                                      ? 'var(--ok)'
+                                      : 'var(--warn-soft-fg)',
+                                  }}
+                                >
+                                  自动续期：{detail?.acme_renew_timer_active ? '定时器运行中' : '未激活'}
+                                </span>
+                              )}
+                            </div>
+                          )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -559,6 +666,21 @@ export function LandingProtocolsDrawer({
                             >
                               更新
                             </button>
+                            {kind === 'anytls' && isAcmeCertMode(detail?.cert_mode) && (
+                              <button
+                                type="button"
+                                disabled={!canOperate || busyKey !== null}
+                                onClick={handleRenewAnytlsCert}
+                                className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface-solid)] px-2 py-1 text-[11.5px] text-[var(--ok)] hover:bg-[var(--bg-muted)] cursor-pointer disabled:opacity-40"
+                                title="立即执行 ./ss-rust.sh anytls-renew 检查并按需续期 Let's Encrypt 证书"
+                              >
+                                <RefreshCw
+                                  className={`h-3 w-3 ${busyKey === 'renew:anytls' ? 'animate-spin' : ''}`}
+                                  strokeWidth={1.75}
+                                />
+                                续期证书
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() =>
@@ -588,7 +710,10 @@ export function LandingProtocolsDrawer({
                           disabled={!canOperate && !deployOpen}
                           onClick={() => {
                             if (!drafts[kind]) {
-                              setDrafts((prev) => ({ ...prev, [kind]: emptyDraft(detail) }));
+                              setDrafts((prev) => ({
+                                ...prev,
+                                [kind]: emptyDraft(detail, acmeSettings),
+                              }));
                             }
                             setExpandedDeploy((prev) => ({ ...prev, [kind]: !prev[kind] }));
                           }}
@@ -752,42 +877,263 @@ export function LandingProtocolsDrawer({
                             </>
                           )}
 
-                          {kind === 'anytls' && (
-                            <>
-                              <div>
-                                <label className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
-                                  伪装 SNI（可选）
-                                </label>
-                                <input
-                                  className="rd-input font-mono !text-[12.5px]"
-                                  placeholder="默认 www.bing.com"
-                                  value={draft.sni}
-                                  onChange={(e) =>
-                                    setDrafts((prev) => ({
-                                      ...prev,
-                                      [kind]: { ...draft, sni: e.target.value },
-                                    }))
-                                  }
-                                />
-                              </div>
-                              <div className="sm:col-span-2">
-                                <label className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
-                                  连接密码（留空自动生成）
-                                </label>
-                                <input
-                                  className="rd-input font-mono !text-[12.5px]"
-                                  placeholder="留空自动生成"
-                                  value={draft.password}
-                                  onChange={(e) =>
-                                    setDrafts((prev) => ({
-                                      ...prev,
-                                      [kind]: { ...draft, password: e.target.value },
-                                    }))
-                                  }
-                                />
-                              </div>
-                            </>
-                          )}
+                          {kind === 'anytls' && (() => {
+                            const provMeta = getAcmeProviderMeta(draft.anytlsAcmeDns);
+                            const globalHasCred = Boolean(
+                              acmeSettings?.configured_providers?.includes(draft.anytlsAcmeDns),
+                            );
+                            const nodeAlreadyAcmeSameProvider =
+                              installed &&
+                              isAcmeCertMode(detail?.cert_mode) &&
+                              (detail?.acme_dns || 'dns_cf') === draft.anytlsAcmeDns;
+                            return (
+                              <>
+                                <div>
+                                  <label className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
+                                    证书模式
+                                  </label>
+                                  <select
+                                    className="rd-input !text-[12.5px]"
+                                    value={draft.anytlsCertMode}
+                                    onChange={(e) => {
+                                      const nextMode =
+                                        e.target.value === 'acme' ? 'acme' : 'self-signed';
+                                      setDrafts((prev) => ({
+                                        ...prev,
+                                        [kind]: {
+                                          ...draft,
+                                          anytlsCertMode: nextMode,
+                                          sni:
+                                            nextMode === 'acme' &&
+                                            (!draft.sni.trim() ||
+                                              draft.sni.trim() === 'www.bing.com')
+                                              ? acmeSettings?.default_sni || ''
+                                              : draft.sni,
+                                        },
+                                      }));
+                                    }}
+                                  >
+                                    <option value="self-signed">自签证书（10 年 · 免域名）</option>
+                                    <option value="acme">
+                                      ACME 自动证书（Let&apos;s Encrypt DNS-01 · 自动续期）
+                                    </option>
+                                  </select>
+                                </div>
+
+                                <div className="sm:col-span-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-1 mb-1">
+                                    <label className="block text-[11.5px] text-[var(--text-secondary)]">
+                                      {draft.anytlsCertMode === 'acme'
+                                        ? '证书域名 / SNI（必填，可单机定制）'
+                                        : '伪装 SNI（可选，可单机定制）'}
+                                    </label>
+                                    {acmeSettings?.default_sni &&
+                                      draft.sni.trim() !== acmeSettings.default_sni && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setDrafts((prev) => ({
+                                              ...prev,
+                                              [kind]: {
+                                                ...draft,
+                                                sni: acmeSettings.default_sni,
+                                              },
+                                            }))
+                                          }
+                                          className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                                        >
+                                          填入默认 ({acmeSettings.default_sni})
+                                        </button>
+                                      )}
+                                  </div>
+                                  <input
+                                    className="rd-input font-mono !text-[12.5px]"
+                                    placeholder={
+                                      draft.anytlsCertMode === 'acme'
+                                        ? acmeSettings?.default_sni || '例如 proxy.example.com'
+                                        : acmeSettings?.default_sni || '默认 www.bing.com'
+                                    }
+                                    value={draft.sni}
+                                    onChange={(e) =>
+                                      setDrafts((prev) => ({
+                                        ...prev,
+                                        [kind]: { ...draft, sni: e.target.value },
+                                      }))
+                                    }
+                                  />
+                                </div>
+
+                                {draft.anytlsCertMode === 'acme' && (
+                                  <div
+                                    style={{
+                                      borderColor: 'var(--border)',
+                                      backgroundColor: 'var(--bg-muted)',
+                                    }}
+                                    className="sm:col-span-2 rounded-[3px] border p-2.5 space-y-2.5"
+                                  >
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
+                                      <div>
+                                        <label className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
+                                          域名托管商（DNS-01）
+                                        </label>
+                                        <select
+                                          className="rd-input !text-[12px]"
+                                          value={draft.anytlsAcmeDns}
+                                          onChange={(e) =>
+                                            setDrafts((prev) => ({
+                                              ...prev,
+                                              [kind]: {
+                                                ...draft,
+                                                anytlsAcmeDns: e.target.value,
+                                                anytlsAcmeEnv: {},
+                                              },
+                                            }))
+                                          }
+                                        >
+                                          {ACME_DNS_PROVIDER_LIST.map((p) => {
+                                            const has = Boolean(
+                                              acmeSettings?.configured_providers?.includes(p.id),
+                                            );
+                                            return (
+                                              <option key={p.id} value={p.id}>
+                                                {p.label}
+                                                {has ? ' ✓ 已配系统凭据' : ''}
+                                              </option>
+                                            );
+                                          })}
+                                        </select>
+                                      </div>
+
+                                      <label className="inline-flex items-center gap-2 text-[12px] text-[var(--text-primary)] pb-1.5 cursor-pointer">
+                                        <input
+                                          type="checkbox"
+                                          className="h-3.5 w-3.5 accent-[var(--accent)]"
+                                          checked={draft.anytlsAcmeWildcard}
+                                          onChange={(e) =>
+                                            setDrafts((prev) => ({
+                                              ...prev,
+                                              [kind]: {
+                                                ...draft,
+                                                anytlsAcmeWildcard: e.target.checked,
+                                              },
+                                            }))
+                                          }
+                                        />
+                                        <span>
+                                          含泛域名{' '}
+                                          <code className="font-mono text-[11px]">
+                                            *.{draft.sni.trim() || 'domain'}
+                                          </code>
+                                        </span>
+                                      </label>
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                                      <div className="flex items-center gap-1.5">
+                                        <GlobeLock
+                                          className="h-3.5 w-3.5 text-[var(--accent)]"
+                                          strokeWidth={1.75}
+                                        />
+                                        {globalHasCred ? (
+                                          <span className="text-[var(--ok)]">
+                                            将自动复用「系统设置」中保存的 {provMeta.shortLabel} 凭据
+                                          </span>
+                                        ) : nodeAlreadyAcmeSameProvider ? (
+                                          <span className="text-[var(--text-secondary)]">
+                                            留空将复用节点本地已保存的 {provMeta.shortLabel} 凭据
+                                          </span>
+                                        ) : (
+                                          <span className="text-[var(--warn-soft-fg)]">
+                                            系统设置尚未配置 {provMeta.shortLabel} 凭据
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-2">
+                                        {onOpenSettings && (
+                                          <button
+                                            type="button"
+                                            onClick={onOpenSettings}
+                                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                                          >
+                                            <Settings className="h-3 w-3" />
+                                            系统设置
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setDrafts((prev) => ({
+                                              ...prev,
+                                              [kind]: {
+                                                ...draft,
+                                                showOverrideCreds: !draft.showOverrideCreds,
+                                              },
+                                            }))
+                                          }
+                                          className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline cursor-pointer"
+                                        >
+                                          {draft.showOverrideCreds
+                                            ? '收起临时凭据'
+                                            : globalHasCred || nodeAlreadyAcmeSameProvider
+                                              ? '单次覆盖凭据'
+                                              : '填写单次凭据'}
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    {(draft.showOverrideCreds ||
+                                      (!globalHasCred && !nodeAlreadyAcmeSameProvider)) && (
+                                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                                        {provMeta.fields.map((f) => (
+                                          <div key={f.key}>
+                                            <label className="block text-[11px] text-[var(--text-secondary)] mb-0.5">
+                                              {f.label}
+                                            </label>
+                                            <input
+                                              type={f.secret ? 'password' : 'text'}
+                                              autoComplete="off"
+                                              className="rd-input font-mono !py-1 !text-[12px]"
+                                              placeholder={f.placeholder}
+                                              value={draft.anytlsAcmeEnv[f.key] ?? ''}
+                                              onChange={(e) =>
+                                                setDrafts((prev) => ({
+                                                  ...prev,
+                                                  [kind]: {
+                                                    ...draft,
+                                                    anytlsAcmeEnv: {
+                                                      ...draft.anytlsAcmeEnv,
+                                                      [f.key]: e.target.value,
+                                                    },
+                                                  },
+                                                }))
+                                              }
+                                            />
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+
+                                <div className="sm:col-span-2">
+                                  <label className="block text-[11.5px] text-[var(--text-secondary)] mb-1">
+                                    连接密码（留空自动生成）
+                                  </label>
+                                  <input
+                                    className="rd-input font-mono !text-[12.5px]"
+                                    placeholder="留空自动生成"
+                                    value={draft.password}
+                                    onChange={(e) =>
+                                      setDrafts((prev) => ({
+                                        ...prev,
+                                        [kind]: { ...draft, password: e.target.value },
+                                      }))
+                                    }
+                                  />
+                                </div>
+                              </>
+                            );
+                          })()}
 
                           {kind === 'wg' && (
                             <>

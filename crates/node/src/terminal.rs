@@ -375,7 +375,8 @@ mod tests {
                     break;
                 }
                 Ok(Some(WsNodeMessage::DiagResult { .. }))
-                | Ok(Some(WsNodeMessage::LandingResult { .. })) => {}
+                | Ok(Some(WsNodeMessage::LandingResult { .. }))
+                | Ok(Some(WsNodeMessage::TcpTuningResult { .. })) => {}
                 Ok(None) => break,
                 Err(_) => continue,
             }

@@ -1,17 +1,24 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use chrono::Utc;
+use conduit_deck_shared::models::NodeFlowSnapshot;
 use conduit_deck_shared::protocol::{
-    HopLatencyHistorySeries, HopLatencyPoint, HopLatencyReport, LatencyHistoryResponse,
-    LiveTrafficResponse, NodeLiveRate, NodeRuleLiveRate, NodeSecurityHealth, RuleLatencyReport,
-    RuleLiveRate, TrafficDelta, TrafficHistoryPoint,
+    EgressCategorySummary, EgressNodeSource, EgressPortShare, HopLatencyHistorySeries,
+    HopLatencyPoint, HopLatencyReport, InboundIspSummary, IspNodeFlow, LatencyHistoryResponse,
+    LiveMeshSnapshotResponse, LiveTrafficResponse, MeasuredPeerLink, MeasuredRelayChain,
+    NodeEgressTag, NodeFlowSummary, NodeLiveRate, NodeRuleLiveRate, NodeSecurityHealth, NodeView,
+    RuleLatencyReport, RuleLiveRate, TrafficDelta, TrafficHistoryPoint,
 };
 use tokio::sync::Mutex;
+
+use crate::egress_atlas::{classify_egress_category, classify_inbound_isp};
 
 const BUCKET_SECS: u64 = 5;
 const HISTORY_BUCKETS: usize = 120; // 10 minutes at 5s resolution
 const STALE_CUTOFF_SECS: i64 = 15;
+const FLOW_STALE_SECS: i64 = 25;
 const LATENCY_STALE_SECS: i64 = 60;
 const NIC_IDLE_NOISE_FLOOR_BPS: u64 = 2_048;
 const HOP_HISTORY_INTERVAL_SECS: i64 = 10;
@@ -58,6 +65,12 @@ struct SecurityHealthEntry {
     updated_at: i64,
 }
 
+#[derive(Debug, Clone)]
+struct FlowSnapshotEntry {
+    snapshot: NodeFlowSnapshot,
+    updated_at: i64,
+}
+
 pub struct NicTrafficContext<'a> {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -83,6 +96,7 @@ struct TelemetryInner {
     hop_latencies: HashMap<(i64, i64), HopLatencyEntry>,
     hop_latency_history: HashMap<(i64, i64), HopLatencyHistoryState>,
     node_security_health: HashMap<i64, SecurityHealthEntry>,
+    node_flow_snapshots: HashMap<i64, FlowSnapshotEntry>,
     buckets: BTreeMap<i64, BucketBytes>,
 }
 
@@ -601,6 +615,557 @@ impl TrafficTelemetry {
     pub async fn record_node_security_health(&self, node_id: i64, health: NodeSecurityHealth) {
         self.record_node_security_health_at(Utc::now().timestamp(), node_id, health)
             .await;
+    }
+
+    pub async fn record_node_flow_snapshot(&self, node_id: i64, snapshot: NodeFlowSnapshot) {
+        self.record_node_flow_snapshot_at(Utc::now().timestamp(), node_id, snapshot)
+            .await;
+    }
+
+    pub(crate) async fn record_node_flow_snapshot_at(
+        &self,
+        now_ts: i64,
+        node_id: i64,
+        snapshot: NodeFlowSnapshot,
+    ) {
+        let mut inner = self.inner.lock().await;
+        inner.node_flow_snapshots.insert(
+            node_id,
+            FlowSnapshotEntry {
+                snapshot,
+                updated_at: now_ts,
+            },
+        );
+    }
+
+    pub async fn build_mesh_snapshot(&self, nodes: &[NodeView]) -> LiveMeshSnapshotResponse {
+        self.build_mesh_snapshot_at(Utc::now().timestamp(), nodes)
+            .await
+    }
+
+    pub(crate) async fn build_mesh_snapshot_at(
+        &self,
+        now_ts: i64,
+        nodes: &[NodeView],
+    ) -> LiveMeshSnapshotResponse {
+        let mut inner = self.inner.lock().await;
+        inner
+            .node_flow_snapshots
+            .retain(|_, entry| now_ts - entry.updated_at <= FLOW_STALE_SECS);
+
+        let node_map: HashMap<i64, &NodeView> = nodes.iter().map(|n| (n.node.id, n)).collect();
+
+        // Build IP -> node_id index from configured public/private IPs, reported interfaces, and host_ips
+        let mut ip_to_node: HashMap<String, i64> = HashMap::new();
+        let mut register_ip = |raw: &str, nid: i64| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                let norm = match ip {
+                    IpAddr::V6(v6) => v6
+                        .to_ipv4_mapped()
+                        .map(IpAddr::V4)
+                        .unwrap_or(IpAddr::V6(v6)),
+                    other => other,
+                };
+                ip_to_node.entry(norm.to_string()).or_insert(nid);
+            }
+        };
+
+        for v in nodes {
+            register_ip(&v.node.public_ip, v.node.id);
+            register_ip(&v.node.private_ip, v.node.id);
+            for iface in &v.runtime.interfaces {
+                register_ip(&iface.ipv4, v.node.id);
+            }
+            if let Some(entry) = inner.node_flow_snapshots.get(&v.node.id) {
+                for hip in &entry.snapshot.host_ips {
+                    register_ip(hip, v.node.id);
+                }
+            }
+        }
+
+        let online_nodes = nodes.iter().filter(|n| n.runtime.online).count();
+        let mut measured_nodes = 0usize;
+        let mut total_ingress_bps = 0u64;
+        let mut total_egress_bps = 0u64;
+        let mut total_tcp_conns = 0u32;
+        let mut total_udp_conns = 0u32;
+
+        #[derive(Default)]
+        struct IspAgg {
+            label: &'static str,
+            subtitle: &'static str,
+            conns: u32,
+            rx_bps: u64,
+            tx_bps: u64,
+            rtt_weighted_sum: f64,
+            rtt_weight: u64,
+            per_node: HashMap<i64, (u32, u64, u64, f64, u64)>,
+        }
+
+        #[derive(Default)]
+        struct EgressAgg {
+            label: &'static str,
+            subtitle: &'static str,
+            accent: &'static str,
+            tx_bps: u64,
+            rx_bps: u64,
+            conns: u32,
+            tcp_conns: u32,
+            udp_conns: u32,
+            rtt_weighted_sum: f64,
+            rtt_weight: u64,
+            retrans_weighted_sum: f64,
+            retrans_weight: u64,
+            port_weights: HashMap<u16, u64>,
+            per_node: HashMap<i64, (u64, u64, u32, u32, u32, f64, u64, f64, u64)>,
+        }
+
+        let mut isp_map: HashMap<&'static str, IspAgg> = HashMap::new();
+        let mut egress_map: HashMap<&'static str, EgressAgg> = HashMap::new();
+        let mut peer_edge_map: HashMap<(i64, i64), MeasuredPeerLink> = HashMap::new();
+        let mut node_summaries: Vec<NodeFlowSummary> = Vec::new();
+        let mut node_top_egress_label: HashMap<i64, String> = HashMap::new();
+
+        for v in nodes {
+            let nid = v.node.id;
+            let Some(entry) = inner.node_flow_snapshots.get(&nid) else {
+                continue;
+            };
+            let snap = &entry.snapshot;
+            if snap.kernel_diag_ready {
+                measured_nodes += 1;
+            }
+            total_tcp_conns = total_tcp_conns.saturating_add(snap.tcp_established);
+            total_udp_conns = total_udp_conns.saturating_add(snap.udp_active);
+
+            let mut node_ingress_bps = 0u64;
+            for inb in &snap.inbound_buckets {
+                let meta = classify_inbound_isp(&inb.prefix);
+                let agg = isp_map.entry(meta.key).or_insert_with(|| IspAgg {
+                    label: meta.label,
+                    subtitle: meta.subtitle,
+                    ..Default::default()
+                });
+                let total_b = inb.rx_bps.saturating_add(inb.tx_bps);
+                node_ingress_bps = node_ingress_bps.saturating_add(total_b);
+                total_ingress_bps = total_ingress_bps.saturating_add(total_b);
+                agg.conns = agg.conns.saturating_add(inb.connections);
+                agg.rx_bps = agg.rx_bps.saturating_add(inb.rx_bps);
+                agg.tx_bps = agg.tx_bps.saturating_add(inb.tx_bps);
+                let w = inb.connections.max(1) as u64;
+                if let Some(rtt) = inb.avg_rtt_ms {
+                    agg.rtt_weighted_sum += (rtt as f64) * (w as f64);
+                    agg.rtt_weight += w;
+                }
+                let pn = agg.per_node.entry(nid).or_default();
+                pn.0 = pn.0.saturating_add(inb.connections);
+                pn.1 = pn.1.saturating_add(inb.rx_bps);
+                pn.2 = pn.2.saturating_add(inb.tx_bps);
+                if let Some(rtt) = inb.avg_rtt_ms {
+                    pn.3 += (rtt as f64) * (w as f64);
+                    pn.4 += w;
+                }
+            }
+
+            for peer in &snap.peer_links {
+                let Some(&dst_id) = ip_to_node.get(peer.peer_ip.trim()) else {
+                    continue;
+                };
+                if dst_id == nid {
+                    continue;
+                }
+                let from_name = v.node.name.clone();
+                let to_name = node_map
+                    .get(&dst_id)
+                    .map(|dst| dst.node.name.clone())
+                    .unwrap_or_else(|| format!("节点 #{dst_id}"));
+                let edge = peer_edge_map
+                    .entry((nid, dst_id))
+                    .or_insert_with(|| MeasuredPeerLink {
+                        from_node_id: nid,
+                        to_node_id: dst_id,
+                        from_name,
+                        to_name,
+                        connections: 0,
+                        tcp_conns: 0,
+                        udp_conns: 0,
+                        rx_bps: 0,
+                        tx_bps: 0,
+                        avg_rtt_ms: None,
+                        retrans_pct: 0.0,
+                        congested: false,
+                    });
+                edge.connections = edge.connections.saturating_add(peer.connections);
+                edge.tcp_conns = edge.tcp_conns.saturating_add(peer.tcp_conns);
+                edge.udp_conns = edge.udp_conns.saturating_add(peer.udp_conns);
+                edge.rx_bps = edge.rx_bps.saturating_add(peer.rx_bps);
+                edge.tx_bps = edge.tx_bps.saturating_add(peer.tx_bps);
+                if let Some(rtt) = peer.avg_rtt_ms {
+                    edge.avg_rtt_ms = Some(match edge.avg_rtt_ms {
+                        Some(prev) => ((prev + rtt) * 5.0).round() / 10.0,
+                        None => rtt,
+                    });
+                }
+                if peer.retrans_pct > edge.retrans_pct {
+                    edge.retrans_pct = peer.retrans_pct;
+                }
+                edge.congested =
+                    edge.retrans_pct >= 2.0 || edge.avg_rtt_ms.is_some_and(|ms| ms >= 250.0);
+            }
+
+            let mut node_egress_bps = 0u64;
+            let mut node_cat_bps: HashMap<&'static str, (&'static str, u64, u32)> = HashMap::new();
+            for eg in &snap.egress_buckets {
+                let meta = classify_egress_category(&eg.prefix, eg.dest_port);
+                let agg = egress_map.entry(meta.key).or_insert_with(|| EgressAgg {
+                    label: meta.label,
+                    subtitle: meta.subtitle,
+                    accent: meta.accent,
+                    ..Default::default()
+                });
+                let total_b = eg.tx_bps.saturating_add(eg.rx_bps);
+                node_egress_bps = node_egress_bps.saturating_add(total_b);
+                total_egress_bps = total_egress_bps.saturating_add(total_b);
+
+                agg.tx_bps = agg.tx_bps.saturating_add(eg.tx_bps);
+                agg.rx_bps = agg.rx_bps.saturating_add(eg.rx_bps);
+                agg.conns = agg.conns.saturating_add(eg.connections);
+                let is_udp = eg.proto.eq_ignore_ascii_case("udp");
+                if is_udp {
+                    agg.udp_conns = agg.udp_conns.saturating_add(eg.connections);
+                } else {
+                    agg.tcp_conns = agg.tcp_conns.saturating_add(eg.connections);
+                }
+                let w = eg.connections.max(1) as u64;
+                if let Some(rtt) = eg.avg_rtt_ms {
+                    agg.rtt_weighted_sum += (rtt as f64) * (w as f64);
+                    agg.rtt_weight += w;
+                }
+                agg.retrans_weighted_sum += (eg.retrans_pct as f64) * (w as f64);
+                agg.retrans_weight += w;
+                if eg.dest_port > 0 {
+                    let pw = total_b.max(eg.connections as u64);
+                    *agg.port_weights.entry(eg.dest_port).or_insert(0) += pw;
+                }
+
+                let pn = agg.per_node.entry(nid).or_default();
+                pn.0 = pn.0.saturating_add(eg.tx_bps);
+                pn.1 = pn.1.saturating_add(eg.rx_bps);
+                pn.2 = pn.2.saturating_add(eg.connections);
+                if is_udp {
+                    pn.4 = pn.4.saturating_add(eg.connections);
+                } else {
+                    pn.3 = pn.3.saturating_add(eg.connections);
+                }
+                if let Some(rtt) = eg.avg_rtt_ms {
+                    pn.5 += (rtt as f64) * (w as f64);
+                    pn.6 += w;
+                }
+                pn.7 += (eg.retrans_pct as f64) * (w as f64);
+                pn.8 += w;
+
+                let nc = node_cat_bps.entry(meta.key).or_insert((meta.label, 0, 0));
+                nc.1 = nc.1.saturating_add(total_b);
+                nc.2 = nc.2.saturating_add(eg.connections);
+            }
+
+            let mut top_egress: Vec<NodeEgressTag> = node_cat_bps
+                .into_iter()
+                .map(|(k, (lbl, bps, conns))| NodeEgressTag {
+                    key: k.to_string(),
+                    label: lbl.to_string(),
+                    bps,
+                    connections: conns,
+                })
+                .collect();
+            top_egress.sort_by(|a, b| b.bps.cmp(&a.bps).then(b.connections.cmp(&a.connections)));
+            top_egress.truncate(3);
+            if let Some(first) = top_egress.first() {
+                node_top_egress_label.insert(nid, first.label.clone());
+            }
+
+            node_summaries.push(NodeFlowSummary {
+                node_id: nid,
+                kernel_diag_ready: snap.kernel_diag_ready,
+                tcp_established: snap.tcp_established,
+                udp_active: snap.udp_active,
+                retrans_pct: snap.retrans_pct,
+                ingress_bps: node_ingress_bps,
+                egress_bps: node_egress_bps,
+                top_egress,
+            });
+        }
+
+        let mut inbound_isps: Vec<InboundIspSummary> = isp_map
+            .into_iter()
+            .map(|(key, agg)| {
+                let mut node_edges: Vec<IspNodeFlow> = agg
+                    .per_node
+                    .into_iter()
+                    .map(|(nid, (conns, rx, tx, rtt_sum, rtt_w))| IspNodeFlow {
+                        node_id: nid,
+                        node_name: node_map
+                            .get(&nid)
+                            .map(|v| v.node.name.clone())
+                            .unwrap_or_else(|| format!("节点 #{nid}")),
+                        connections: conns,
+                        rx_bps: rx,
+                        tx_bps: tx,
+                        avg_rtt_ms: (rtt_w > 0)
+                            .then_some(((rtt_sum / rtt_w as f64) * 10.0).round() as f32 / 10.0),
+                    })
+                    .collect();
+                node_edges.sort_by(|a, b| {
+                    (b.rx_bps + b.tx_bps)
+                        .cmp(&(a.rx_bps + a.tx_bps))
+                        .then(b.connections.cmp(&a.connections))
+                });
+                InboundIspSummary {
+                    key: key.to_string(),
+                    label: agg.label.to_string(),
+                    subtitle: agg.subtitle.to_string(),
+                    connections: agg.conns,
+                    rx_bps: agg.rx_bps,
+                    tx_bps: agg.tx_bps,
+                    avg_rtt_ms: (agg.rtt_weight > 0).then_some(
+                        ((agg.rtt_weighted_sum / agg.rtt_weight as f64) * 10.0).round() as f32
+                            / 10.0,
+                    ),
+                    node_edges,
+                }
+            })
+            .collect();
+        inbound_isps.sort_by(|a, b| {
+            (b.rx_bps + b.tx_bps)
+                .cmp(&(a.rx_bps + a.tx_bps))
+                .then(b.connections.cmp(&a.connections))
+        });
+
+        let mut mesh_links: Vec<MeasuredPeerLink> = peer_edge_map.into_values().collect();
+        mesh_links.sort_by(|a, b| {
+            (b.rx_bps + b.tx_bps)
+                .cmp(&(a.rx_bps + a.tx_bps))
+                .then(b.connections.cmp(&a.connections))
+                .then(a.from_node_id.cmp(&b.from_node_id))
+                .then(a.to_node_id.cmp(&b.to_node_id))
+        });
+
+        let mut congested_links: Vec<MeasuredPeerLink> = mesh_links
+            .iter()
+            .filter(|e| e.congested)
+            .cloned()
+            .collect();
+        congested_links.sort_by(|a, b| {
+            b.retrans_pct
+                .total_cmp(&a.retrans_pct)
+                .then_with(|| {
+                    b.avg_rtt_ms
+                        .unwrap_or(0.0)
+                        .total_cmp(&a.avg_rtt_ms.unwrap_or(0.0))
+                })
+        });
+
+        let total_egress_weight: u64 = egress_map
+            .values()
+            .map(|a| a.tx_bps.saturating_add(a.rx_bps))
+            .sum();
+        let total_egress_conns_sum: u64 = egress_map.values().map(|a| a.conns as u64).sum();
+
+        let mut egress_categories: Vec<EgressCategorySummary> = egress_map
+            .into_iter()
+            .map(|(key, agg)| {
+                let total_b = agg.tx_bps.saturating_add(agg.rx_bps);
+                let share_pct = if total_egress_weight > 0 {
+                    (((total_b as f64 * 100.0) / total_egress_weight as f64) * 10.0).round() as f32
+                        / 10.0
+                } else if total_egress_conns_sum > 0 {
+                    (((agg.conns as f64 * 100.0) / total_egress_conns_sum as f64) * 10.0).round()
+                        as f32
+                        / 10.0
+                } else {
+                    0.0
+                };
+
+                let port_total: u64 = agg.port_weights.values().sum();
+                let mut top_ports: Vec<EgressPortShare> = agg
+                    .port_weights
+                    .into_iter()
+                    .map(|(port, w)| EgressPortShare {
+                        port,
+                        share_pct: if port_total > 0 {
+                            (((w as f64 * 100.0) / port_total as f64) * 10.0).round() as f32 / 10.0
+                        } else {
+                            0.0
+                        },
+                    })
+                    .collect();
+                top_ports.sort_by(|a, b| b.share_pct.total_cmp(&a.share_pct));
+                top_ports.truncate(4);
+
+                let mut sources: Vec<EgressNodeSource> = agg
+                    .per_node
+                    .into_iter()
+                    .map(|(nid, (tx, rx, conns, tcp_c, udp_c, rtt_s, rtt_w, ret_s, ret_w))| {
+                        let nv = node_map.get(&nid);
+                        EgressNodeSource {
+                            node_id: nid,
+                            node_name: nv
+                                .map(|v| v.node.name.clone())
+                                .unwrap_or_else(|| format!("节点 #{nid}")),
+                            country: nv.map(|v| v.node.country.clone()).unwrap_or_default(),
+                            tx_bps: tx,
+                            rx_bps: rx,
+                            connections: conns,
+                            tcp_conns: tcp_c,
+                            udp_conns: udp_c,
+                            avg_rtt_ms: (rtt_w > 0)
+                                .then_some(((rtt_s / rtt_w as f64) * 10.0).round() as f32 / 10.0),
+                            retrans_pct: if ret_w > 0 {
+                                ((ret_s / ret_w as f64) * 100.0).round() as f32 / 100.0
+                            } else {
+                                0.0
+                            },
+                        }
+                    })
+                    .collect();
+                sources.sort_by(|a, b| {
+                    (b.tx_bps + b.rx_bps)
+                        .cmp(&(a.tx_bps + a.rx_bps))
+                        .then(b.connections.cmp(&a.connections))
+                });
+
+                EgressCategorySummary {
+                    key: key.to_string(),
+                    label: agg.label.to_string(),
+                    subtitle: agg.subtitle.to_string(),
+                    accent: agg.accent.to_string(),
+                    tx_bps: agg.tx_bps,
+                    rx_bps: agg.rx_bps,
+                    share_pct,
+                    connections: agg.conns,
+                    tcp_conns: agg.tcp_conns,
+                    udp_conns: agg.udp_conns,
+                    avg_rtt_ms: (agg.rtt_weight > 0).then_some(
+                        ((agg.rtt_weighted_sum / agg.rtt_weight as f64) * 10.0).round() as f32
+                            / 10.0,
+                    ),
+                    retrans_pct: if agg.retrans_weight > 0 {
+                        ((agg.retrans_weighted_sum / agg.retrans_weight as f64) * 100.0).round()
+                            as f32
+                            / 100.0
+                    } else {
+                        0.0
+                    },
+                    top_ports,
+                    sources,
+                }
+            })
+            .collect();
+        egress_categories.sort_by(|a, b| {
+            (b.tx_bps + b.rx_bps)
+                .cmp(&(a.tx_bps + a.rx_bps))
+                .then(b.connections.cmp(&a.connections))
+        });
+
+        // Stitch end-to-end measured chains via DFS over active peer links
+        let mut adj: HashMap<i64, Vec<&MeasuredPeerLink>> = HashMap::new();
+        let mut in_deg: HashMap<i64, usize> = HashMap::new();
+        for edge in &mesh_links {
+            adj.entry(edge.from_node_id).or_default().push(edge);
+            *in_deg.entry(edge.to_node_id).or_insert(0) += 1;
+        }
+        let mut roots: Vec<i64> = adj
+            .keys()
+            .copied()
+            .filter(|nid| in_deg.get(nid).copied().unwrap_or(0) == 0)
+            .collect();
+        if roots.is_empty() {
+            roots = adj.keys().copied().collect();
+        }
+        roots.sort_unstable();
+
+        let mut measured_chains: Vec<MeasuredRelayChain> = Vec::new();
+        for root in roots {
+            let mut stack: Vec<(Vec<i64>, u64, f32, bool, f32)> =
+                vec![(vec![root], u64::MAX, 0.0, true, 0.0)];
+            while let Some((path, min_bps, sum_rtt, all_rtt, max_ret)) = stack.pop() {
+                let last = *path.last().unwrap();
+                let next_edges: Vec<&MeasuredPeerLink> = adj
+                    .get(&last)
+                    .map(|v| {
+                        v.iter()
+                            .copied()
+                            .filter(|e| !path.contains(&e.to_node_id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if next_edges.is_empty() || path.len() >= 5 {
+                    if path.len() >= 2 {
+                        let node_names: Vec<String> = path
+                            .iter()
+                            .map(|nid| {
+                                node_map
+                                    .get(nid)
+                                    .map(|v| v.node.name.clone())
+                                    .unwrap_or_else(|| format!("节点 #{nid}"))
+                            })
+                            .collect();
+                        measured_chains.push(MeasuredRelayChain {
+                            hop_count: path.len(),
+                            egress_label: node_top_egress_label.get(&last).cloned(),
+                            node_ids: path,
+                            node_names,
+                            bottleneck_bps: if min_bps == u64::MAX { 0 } else { min_bps },
+                            total_rtt_ms: all_rtt.then_some((sum_rtt * 10.0).round() / 10.0),
+                            max_retrans_pct: max_ret,
+                        });
+                    }
+                    continue;
+                }
+
+                for edge in next_edges {
+                    let mut next_path = path.clone();
+                    next_path.push(edge.to_node_id);
+                    let edge_bps = edge.rx_bps.saturating_add(edge.tx_bps);
+                    let next_min = min_bps.min(edge_bps);
+                    let (next_rtt, next_all) = match edge.avg_rtt_ms {
+                        Some(ms) => (sum_rtt + ms, all_rtt),
+                        None => (sum_rtt, false),
+                    };
+                    let next_ret = max_ret.max(edge.retrans_pct);
+                    stack.push((next_path, next_min, next_rtt, next_all, next_ret));
+                }
+            }
+        }
+        measured_chains.sort_by(|a, b| {
+            b.bottleneck_bps
+                .cmp(&a.bottleneck_bps)
+                .then(b.hop_count.cmp(&a.hop_count))
+        });
+        measured_chains.truncate(20);
+        node_summaries.sort_by_key(|s| s.node_id);
+
+        LiveMeshSnapshotResponse {
+            generated_at: now_ts,
+            total_nodes: nodes.len(),
+            online_nodes,
+            measured_nodes,
+            total_ingress_bps,
+            total_egress_bps,
+            total_tcp_conns,
+            total_udp_conns,
+            inbound_isps,
+            mesh_links,
+            egress_categories,
+            node_summaries,
+            measured_chains,
+            congested_links,
+        }
     }
 
     async fn record_node_security_health_at(
@@ -1349,5 +1914,148 @@ mod tests {
         // Entry (20_000, 80_000) + Landing excess (200_000 - 23_333*5 = 83_335) -> /5
         assert_eq!(mixed_bucket.upload_bps, (20_000 + 83_335) / 5);
         assert_eq!(mixed_bucket.download_bps, (80_000 + 83_335) / 5);
+    }
+
+    #[tokio::test]
+    async fn mesh_snapshot_stitches_isps_peer_chains_and_egress_categories() {
+        use conduit_deck_shared::models::{
+            EgressBucketFlow, InboundPrefixFlow, IpStack, Node, NodeRole, PeerLinkFlow,
+        };
+        use conduit_deck_shared::protocol::{NodeRuntimeView, NodeTrafficQuotaUsage};
+
+        let mk_view = |id: i64, name: &str, role: NodeRole, pub_ip: &str, priv_ip: &str| NodeView {
+            node: Node {
+                id,
+                name: name.into(),
+                role,
+                ip_stack: IpStack::Ipv4,
+                token: format!("tok-{id}"),
+                public_ip: pub_ip.into(),
+                private_ip: priv_ip.into(),
+                region: "HK".into(),
+                country: "HK".into(),
+                line_tag: String::new(),
+                port_range: "10000-60000".into(),
+                remark: String::new(),
+                is_po_intranet: false,
+                proxy_protocol: String::new(),
+                proxy_host: String::new(),
+                proxy_port: None,
+                proxy_username: String::new(),
+                proxy_password: String::new(),
+                disable_terminal: false,
+                traffic_quota_cycle: Default::default(),
+                traffic_limit_bytes: None,
+                traffic_count_mode: Default::default(),
+                traffic_reset_day: 1,
+                traffic_reset_month: 1,
+                blocked_protocols: vec![],
+                landing_desired_protocols: vec![],
+                tcp_tuning: None,
+                created_at: String::new(),
+            },
+            runtime: NodeRuntimeView {
+                online: true,
+                ws_connected: true,
+                last_seen: Some("2026-12-24T00:00:00Z".into()),
+                node_version: Some("1.8.0".into()),
+                cpu_usage: Some(5.0),
+                mem_usage: Some(20.0),
+                active_connections: 10,
+                uptime_secs: Some(3600),
+                interfaces: vec![],
+                listener_errors: vec![],
+                security_health: None,
+                terminal_disabled: false,
+                applied_revision: Some(1),
+                landing_protocols: vec![],
+                landing_deploy_job: None,
+                tcp_state: None,
+            },
+            rule_count: 1,
+            traffic_quota: NodeTrafficQuotaUsage::default(),
+            paired_ix_node_ids: vec![],
+        };
+
+        let nodes = vec![
+            mk_view(1, "SZ-Entry", NodeRole::Entry, "198.51.100.1", "10.10.0.1"),
+            mk_view(2, "HK-Landing", NodeRole::Landing, "203.0.113.2", "10.10.0.2"),
+        ];
+
+        let telemetry = TrafficTelemetry::new();
+        telemetry
+            .record_node_flow_snapshot_at(
+                1000,
+                1,
+                NodeFlowSnapshot {
+                    kernel_diag_ready: true,
+                    tcp_established: 20,
+                    udp_active: 2,
+                    retrans_pct: 0.4,
+                    host_ips: vec!["198.51.100.1".into()],
+                    inbound_buckets: vec![InboundPrefixFlow {
+                        prefix: "58.32.10.0/24".into(),
+                        connections: 12,
+                        rx_bps: 100_000,
+                        tx_bps: 900_000,
+                        avg_rtt_ms: Some(28.5),
+                    }],
+                    peer_links: vec![PeerLinkFlow {
+                        peer_ip: "10.10.0.2".into(),
+                        connections: 8,
+                        tcp_conns: 8,
+                        udp_conns: 0,
+                        rx_bps: 850_000,
+                        tx_bps: 120_000,
+                        avg_rtt_ms: Some(14.2),
+                        retrans_pct: 3.2, // congested >= 2.0%
+                    }],
+                    egress_buckets: vec![],
+                },
+            )
+            .await;
+
+        telemetry
+            .record_node_flow_snapshot_at(
+                1001,
+                2,
+                NodeFlowSnapshot {
+                    kernel_diag_ready: true,
+                    tcp_established: 15,
+                    udp_active: 1,
+                    retrans_pct: 0.1,
+                    host_ips: vec!["203.0.113.2".into()],
+                    inbound_buckets: vec![],
+                    peer_links: vec![],
+                    egress_buckets: vec![EgressBucketFlow {
+                        prefix: "142.250.72.0/24".into(),
+                        dest_port: 443,
+                        proto: "tcp".into(),
+                        connections: 6,
+                        rx_bps: 800_000,
+                        tx_bps: 90_000,
+                        avg_rtt_ms: Some(2.4),
+                        retrans_pct: 0.0,
+                    }],
+                },
+            )
+            .await;
+
+        let mesh = telemetry.build_mesh_snapshot_at(1005, &nodes).await;
+        assert_eq!(mesh.measured_nodes, 2);
+        assert_eq!(mesh.inbound_isps.len(), 1);
+        assert_eq!(mesh.inbound_isps[0].key, "ct");
+        assert_eq!(mesh.mesh_links.len(), 1);
+        assert!(mesh.mesh_links[0].congested);
+        assert_eq!(mesh.congested_links.len(), 1);
+        assert_eq!(mesh.egress_categories.len(), 1);
+        assert_eq!(mesh.egress_categories[0].key, "google");
+        assert_eq!(mesh.egress_categories[0].top_ports[0].port, 443);
+        assert_eq!(mesh.measured_chains.len(), 1);
+        assert_eq!(mesh.measured_chains[0].node_ids, vec![1, 2]);
+        assert_eq!(
+            mesh.measured_chains[0].egress_label.as_deref(),
+            Some("Google 生态")
+        );
     }
 }

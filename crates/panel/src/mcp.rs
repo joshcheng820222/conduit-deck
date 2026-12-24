@@ -4,7 +4,7 @@ use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use conduit_deck_shared::models::{RuleGroup, MAX_EXTRA_EGRESS_STAGES};
+use conduit_deck_shared::models::{IxNodePair, RuleGroup, MAX_EXTRA_EGRESS_STAGES};
 use conduit_deck_shared::protocol::{
     CreateRuleRequest, McpSettingsView, RuleLatencyReport, UpdateRuleRequest,
 };
@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::api::{
-    build_overview_response, create_rule_internal, delete_rule_internal, toggle_rule_internal,
-    update_rule_internal, AppState,
+    build_overview_response, create_rule_internal, delete_rule_internal, replace_ix_pairs_internal,
+    toggle_rule_internal, update_rule_internal, AppState,
 };
 
 #[derive(Debug, Deserialize, Default)]
@@ -240,13 +240,45 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "list_nodes",
-            "description": "列出所有纳管节点及其角色（entry/exit/relay/egress/overseas_direct/landing）、所属国家代码（country）、监听协议栈（ipv4/ipv6/dual）、出站禁用协议（blocked_protocols）、落地协议摘要（landing_protocols）、在线状态、CPU/内存、连接数、安全健康度、上报网卡 IPv4 及端口异常（已脱敏 token 与代理密码）。",
+            "description": "列出所有纳管节点及其角色（entry/exit/relay/egress/overseas_direct/landing）、所属国家代码（country）、监听协议栈（ipv4/ipv6/dual）、出站禁用协议（blocked_protocols）、IX 配对节点 ID 列表（paired_ix_node_ids）、落地协议摘要（landing_protocols）、在线状态、CPU/内存、连接数、安全健康度、上报网卡 IPv4 及端口异常（已脱敏 token 与代理密码）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "role": { "type": "string", "enum": ["entry", "exit", "relay", "egress", "overseas_direct", "landing"] },
                     "online_only": { "type": "boolean" }
                 },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "list_ix_pairs",
+            "description": "列出所有已配置的前置入口（entry）与 IX 出口（exit）联通配对关系。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "set_ix_pairs",
+            "description": "全量替换前置入口（entry）与 IX 出口（exit）的联通配对列表。（只读模式下禁止调用）",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pairs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "entry_node_id": { "type": "integer" },
+                                "exit_node_id": { "type": "integer" }
+                            },
+                            "required": ["entry_node_id", "exit_node_id"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["pairs"],
                 "additionalProperties": false
             }
         }),
@@ -421,6 +453,9 @@ fn redact_node_view(v: &conduit_deck_shared::protocol::NodeView) -> Value {
         "remark": v.node.remark,
         "is_po_intranet": v.node.is_po_intranet,
         "blocked_protocols": v.node.blocked_protocols,
+        "paired_ix_node_ids": v.paired_ix_node_ids,
+        "tcp_tuning": v.node.tcp_tuning,
+        "tcp_state": v.runtime.tcp_state,
         "landing_protocols": v.runtime.landing_protocols,
         "online": v.runtime.online,
         "ws_connected": v.runtime.ws_connected,
@@ -441,7 +476,7 @@ fn redact_node_view(v: &conduit_deck_shared::protocol::NodeView) -> Value {
 async fn execute_tool(state: &AppState, cfg: &McpSettingsView, name: &str, args: Value) -> Value {
     let is_write = matches!(
         name,
-        "toggle_rule" | "create_rule" | "update_rule" | "delete_rule"
+        "toggle_rule" | "create_rule" | "update_rule" | "delete_rule" | "set_ix_pairs"
     );
     if is_write && cfg.read_only {
         return tool_error("MCP 当前处于只读模式，禁止执行写入或修改操作");
@@ -541,6 +576,20 @@ async fn execute_tool(state: &AppState, cfg: &McpSettingsView, name: &str, args:
             match serde_json::from_value::<UpdateRuleRequest>(args) {
                 Ok(req) => match update_rule_internal(state, rule_id, req).await {
                     Ok(rule) => tool_text(&json!({ "updated": rule })),
+                    Err(e) => tool_error(e.message),
+                },
+                Err(e) => tool_error(format!("参数格式错误: {e}")),
+            }
+        }
+        "list_ix_pairs" => match state.db.list_ix_pairs().await {
+            Ok(pairs) => tool_text(&json!({ "pairs": pairs })),
+            Err(e) => tool_error(format!("数据库查询失败: {e}")),
+        },
+        "set_ix_pairs" => {
+            let pairs_val = args.get("pairs").cloned().unwrap_or_else(|| json!([]));
+            match serde_json::from_value::<Vec<IxNodePair>>(pairs_val) {
+                Ok(pairs) => match replace_ix_pairs_internal(state, &pairs).await {
+                    Ok(saved) => tool_text(&json!({ "pairs": saved })),
                     Err(e) => tool_error(e.message),
                 },
                 Err(e) => tool_error(format!("参数格式错误: {e}")),
@@ -741,6 +790,8 @@ mod tests {
                     initial_used_bytes: None,
                     blocked_protocols: None,
                     landing_desired_protocols: Vec::new(),
+                    paired_ix_node_ids: None,
+                    tcp_tuning: None,
                 },
                 "node-secret-token",
             )
@@ -832,6 +883,8 @@ mod tests {
             initial_used_bytes: None,
             blocked_protocols: None,
             landing_desired_protocols: Vec::new(),
+            paired_ix_node_ids: None,
+            tcp_tuning: None,
         };
         state.db.create_node(&exit_req, "tok-exit-mcp").await.unwrap();
         exit_req.name = "OD-GIA-MCP".into();

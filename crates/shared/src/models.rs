@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -448,6 +450,292 @@ pub const SS_CIPHERS: [&str; 6] = [
     "2022-blake3-chacha20-poly1305",
 ];
 
+pub const ACME_DNS_PROVIDERS: &[&str] = &[
+    "dns_cf",
+    "dns_ali",
+    "dns_tencent",
+    "dns_dp",
+    "dns_huaweicloud",
+    "dns_aws",
+    "dns_porkbun",
+    "dns_gd",
+    "dns_dgon",
+    "dns_namesilo",
+    "dns_hetzner",
+    "dns_vultr",
+];
+
+pub fn is_supported_acme_dns_provider(provider: &str) -> bool {
+    ACME_DNS_PROVIDERS.contains(&provider)
+}
+
+pub fn acme_provider_env_keys(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "dns_cf" => &["CF_Token", "CF_Zone_ID", "CF_Account_ID"],
+        "dns_ali" => &["Ali_Key", "Ali_Secret"],
+        "dns_tencent" => &["Tencent_SecretId", "Tencent_SecretKey"],
+        "dns_dp" => &["DP_Id", "DP_Key"],
+        "dns_huaweicloud" => &["HUAWEICLOUD_ACCESS_KEY", "HUAWEICLOUD_SECRET_KEY"],
+        "dns_aws" => &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+        "dns_porkbun" => &["PORKBUN_API_KEY", "PORKBUN_SECRET_API_KEY"],
+        "dns_gd" => &["GD_Key", "GD_Secret"],
+        "dns_dgon" => &["DO_API_KEY"],
+        "dns_namesilo" => &["Namesilo_Key"],
+        "dns_hetzner" => &["HETZNER_Token"],
+        "dns_vultr" => &["VULTR_API_KEY"],
+        _ => &[],
+    }
+}
+
+pub fn acme_provider_required_keys(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "dns_cf" => &["CF_Token"],
+        "dns_ali" => &["Ali_Key", "Ali_Secret"],
+        "dns_tencent" => &["Tencent_SecretId", "Tencent_SecretKey"],
+        "dns_dp" => &["DP_Id", "DP_Key"],
+        "dns_huaweicloud" => &["HUAWEICLOUD_ACCESS_KEY", "HUAWEICLOUD_SECRET_KEY"],
+        "dns_aws" => &["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+        "dns_porkbun" => &["PORKBUN_API_KEY", "PORKBUN_SECRET_API_KEY"],
+        "dns_gd" => &["GD_Key", "GD_Secret"],
+        "dns_dgon" => &["DO_API_KEY"],
+        "dns_namesilo" => &["Namesilo_Key"],
+        "dns_hetzner" => &["HETZNER_Token"],
+        "dns_vultr" => &["VULTR_API_KEY"],
+        _ => &[],
+    }
+}
+
+pub fn is_acme_cert_mode(mode: &str) -> bool {
+    matches!(mode, "acme" | "acme-cf" | "acme-dns")
+}
+
+pub const TCP_QDISC_OPTIONS: [&str; 5] = ["keep", "fq", "fq_codel", "cake", "pfifo_fast"];
+pub const TCP_BUFFER_PROFILES: [&str; 4] = ["keep", "balanced", "high_bdp", "ultra"];
+
+fn default_tcp_qdisc() -> String {
+    "fq".to_string()
+}
+
+fn default_tcp_cc() -> String {
+    "bbr".to_string()
+}
+
+fn default_tcp_buffer_profile() -> String {
+    "balanced".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpTuningConfig {
+    #[serde(default = "default_tcp_qdisc")]
+    pub qdisc: String,
+    #[serde(default = "default_tcp_cc")]
+    pub congestion_control: String,
+    #[serde(default = "default_tcp_buffer_profile")]
+    pub buffer_profile: String,
+}
+
+impl Default for TcpTuningConfig {
+    fn default() -> Self {
+        Self {
+            qdisc: default_tcp_qdisc(),
+            congestion_control: default_tcp_cc(),
+            buffer_profile: default_tcp_buffer_profile(),
+        }
+    }
+}
+
+impl TcpTuningConfig {
+    pub fn recommended_buffer_profile_for_role(role: NodeRole) -> &'static str {
+        match role {
+            NodeRole::OverseasDirect | NodeRole::Egress | NodeRole::Landing => "high_bdp",
+            NodeRole::Entry | NodeRole::Exit | NodeRole::Relay => "balanced",
+        }
+    }
+
+    pub fn default_for_role(role: NodeRole) -> Self {
+        Self {
+            qdisc: "fq".to_string(),
+            congestion_control: "bbr".to_string(),
+            buffer_profile: Self::recommended_buffer_profile_for_role(role).to_string(),
+        }
+    }
+
+    pub fn keep() -> Self {
+        Self {
+            qdisc: "keep".to_string(),
+            congestion_control: "keep".to_string(),
+            buffer_profile: "keep".to_string(),
+        }
+    }
+
+    pub fn normalized(&self) -> Self {
+        let norm = |s: &str, fallback: &str| {
+            let t = s.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                fallback.to_string()
+            } else {
+                t
+            }
+        };
+        Self {
+            qdisc: norm(&self.qdisc, "keep"),
+            congestion_control: norm(&self.congestion_control, "keep"),
+            buffer_profile: norm(&self.buffer_profile, "keep"),
+        }
+    }
+
+    pub fn is_keep(&self) -> bool {
+        let n = self.normalized();
+        n.qdisc == "keep" && n.congestion_control == "keep" && n.buffer_profile == "keep"
+    }
+
+    pub fn expected_buffer_max_bytes(&self) -> Option<u64> {
+        match self.buffer_profile.trim().to_ascii_lowercase().as_str() {
+            "balanced" => Some(16_777_216),
+            "high_bdp" => Some(33_554_432),
+            "ultra" => Some(67_108_864),
+            _ => None,
+        }
+    }
+}
+
+pub fn validate_tcp_tuning(cfg: &TcpTuningConfig) -> Result<TcpTuningConfig, String> {
+    let n = cfg.normalized();
+    if !TCP_QDISC_OPTIONS.contains(&n.qdisc.as_str()) {
+        return Err(format!(
+            "不支持的队列调度器 (qdisc): '{}'，可选: {}",
+            n.qdisc,
+            TCP_QDISC_OPTIONS.join(", ")
+        ));
+    }
+    if n.congestion_control != "keep" {
+        let bytes = n.congestion_control.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 32
+            || !bytes[0].is_ascii_lowercase()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+        {
+            return Err(format!(
+                "无效的 TCP 拥塞控制算法名: '{}'（仅允许小写字母开头，1–32 位字母/数字/下划线/短横线）",
+                n.congestion_control
+            ));
+        }
+    }
+    if !TCP_BUFFER_PROFILES.contains(&n.buffer_profile.as_str()) {
+        return Err(format!(
+            "不支持的 TCP 缓冲预设: '{}'，可选: {}",
+            n.buffer_profile,
+            TCP_BUFFER_PROFILES.join(", ")
+        ));
+    }
+    Ok(n)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NodeTcpState {
+    #[serde(default)]
+    pub qdisc: String,
+    #[serde(default)]
+    pub congestion_control: String,
+    #[serde(default)]
+    pub available_cc: Vec<String>,
+    #[serde(default)]
+    pub kernel_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmem_max: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wmem_max: Option<u64>,
+    #[serde(default)]
+    pub bbr_v3: bool,
+}
+
+impl NodeTcpState {
+    pub fn matches_config(&self, cfg: &TcpTuningConfig) -> bool {
+        let n = cfg.normalized();
+        if n.qdisc != "keep" && self.qdisc.trim() != n.qdisc {
+            return false;
+        }
+        if n.congestion_control != "keep" && self.congestion_control.trim() != n.congestion_control {
+            return false;
+        }
+        if let Some(expected_max) = n.expected_buffer_max_bytes() {
+            if self.rmem_max != Some(expected_max) || self.wmem_max != Some(expected_max) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TcpTuningResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_state: Option<NodeTcpState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct InboundPrefixFlow {
+    pub prefix: String,
+    pub connections: u32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_ms: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PeerLinkFlow {
+    pub peer_ip: String,
+    pub connections: u32,
+    #[serde(default)]
+    pub tcp_conns: u32,
+    #[serde(default)]
+    pub udp_conns: u32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_ms: Option<f32>,
+    #[serde(default)]
+    pub retrans_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct EgressBucketFlow {
+    pub prefix: String,
+    pub dest_port: u16,
+    #[serde(default)]
+    pub proto: String,
+    pub connections: u32,
+    pub rx_bps: u64,
+    pub tx_bps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_rtt_ms: Option<f32>,
+    #[serde(default)]
+    pub retrans_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NodeFlowSnapshot {
+    pub kernel_diag_ready: bool,
+    pub tcp_established: u32,
+    pub udp_active: u32,
+    #[serde(default)]
+    pub retrans_pct: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inbound_buckets: Vec<InboundPrefixFlow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_links: Vec<PeerLinkFlow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_buckets: Vec<EgressBucketFlow>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandingProtocolDeploySpec {
     pub protocol: LandingProtocolKind,
@@ -465,6 +753,14 @@ pub struct LandingProtocolDeploySpec {
     pub snell_version: Option<u8>,
     #[serde(default)]
     pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anytls_cert_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anytls_acme_dns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anytls_acme_wildcard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anytls_acme_env: Option<HashMap<String, String>>,
     #[serde(default)]
     pub wg_peer_name: Option<String>,
     #[serde(default)]
@@ -598,6 +894,47 @@ pub fn validate_landing_deploy_spec(spec: &LandingProtocolDeploySpec) -> Result<
             if let Some(sni) = spec.sni.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 validate_sni(sni)?;
             }
+            if let Some(mode) = spec
+                .anytls_cert_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if mode != "self-signed" && !is_acme_cert_mode(mode) {
+                    return Err(format!("不支持的 AnyTLS 证书模式: '{mode}'"));
+                }
+            }
+            if let Some(dns) = spec
+                .anytls_acme_dns
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !is_supported_acme_dns_provider(dns) {
+                    return Err(format!("不支持的 ACME DNS 托管商: '{dns}'"));
+                }
+            }
+            if let Some(env_map) = spec.anytls_acme_env.as_ref() {
+                let dns_provider = spec
+                    .anytls_acme_dns
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("dns_cf");
+                let allowed_keys = acme_provider_env_keys(dns_provider);
+                for (k, v) in env_map {
+                    if !allowed_keys.contains(&k.as_str()) {
+                        return Err(format!(
+                            "托管商 {dns_provider} 不支持凭据字段 '{k}'"
+                        ));
+                    }
+                    if !v.is_empty() {
+                        if v.chars().any(char::is_whitespace) || v.chars().any(char::is_control) {
+                            return Err(format!("凭据字段 '{k}' 不能包含空白或控制字符"));
+                        }
+                    }
+                }
+            }
         }
         LandingProtocolKind::Wg => {
             if let Some(peer) = spec
@@ -670,6 +1007,16 @@ pub struct LandingProtocolDetail {
     pub cert_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme_dns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme_wildcard: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acme_renew_timer_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wg_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -854,7 +1201,15 @@ pub struct Node {
     pub blocked_protocols: Vec<BlockedProtocol>,
     #[serde(default)]
     pub landing_desired_protocols: Vec<LandingProtocolDeploySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_tuning: Option<TcpTuningConfig>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IxNodePair {
+    pub entry_node_id: i64,
+    pub exit_node_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1811,6 +2166,10 @@ mod tests {
             psk: None,
             snell_version: None,
             sni: None,
+            anytls_cert_mode: None,
+            anytls_acme_dns: None,
+            anytls_acme_wildcard: None,
+            anytls_acme_env: None,
             wg_peer_name: None,
             wg_mtu: None,
         };
@@ -1831,6 +2190,10 @@ mod tests {
             psk: None,
             snell_version: None,
             sni: None,
+            anytls_cert_mode: None,
+            anytls_acme_dns: None,
+            anytls_acme_wildcard: None,
+            anytls_acme_env: None,
             wg_peer_name: Some("bad peer!".into()),
             wg_mtu: Some(1280),
         };

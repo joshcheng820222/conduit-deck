@@ -251,6 +251,10 @@ pub fn node_supports_landing(version: &str) -> bool {
     node_supports_semver_at_least(version, (1, 5, 0))
 }
 
+pub fn node_supports_tcp_tuning(version: &str) -> bool {
+    node_supports_semver_at_least(version, (1, 7, 0))
+}
+
 /// Compile all active listener configs that `node_id` must serve.
 #[allow(dead_code)]
 pub fn compile_node_listeners(
@@ -473,6 +477,7 @@ mod tests {
             traffic_reset_month: 1,
             blocked_protocols: Vec::new(),
             landing_desired_protocols: Vec::new(),
+            tcp_tuning: None,
             created_at: String::new(),
         }
     }

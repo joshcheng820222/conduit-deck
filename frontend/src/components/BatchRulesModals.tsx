@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, FileUp, RefreshCw, Upload, X, XCircle } from 'lucide-react';
+import { CheckCircle2, FileUp, Link2, RefreshCw, Upload, X, XCircle } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   CreateRulePayload,
@@ -16,6 +16,7 @@ import type {
 } from '../api/types';
 import { RULE_GROUP_OPTIONS, roleLabel } from '../utils/format';
 import { countryTextFlag, resolveNodeCountry } from '../utils/country';
+import { getPairedExitIdsForEntry } from '../utils/ixPairs';
 import { MAX_EXTRA_EGRESS_STAGES } from '../utils/ruleHops';
 import { Badge, Drawer } from './ui';
 
@@ -174,18 +175,21 @@ export function BatchImportDrawer({
   nodes,
   onClose,
   onCreated,
+  onOpenIxPairs,
   onNotify,
 }: {
   open: boolean;
   nodes: NodeView[];
   onClose: () => void;
   onCreated: () => void;
+  onOpenIxPairs?: (focusNodeId?: number | null) => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }) {
   const [tab, setTab] = useState<'text' | 'json'>('text');
 
   // Shared topology for text batch create
   const [mode, setMode] = useState<RuleMode>('ix_chain');
+  const [skipIxExit, setSkipIxExit] = useState(false);
   const [protocol, setProtocol] = useState<Protocol>('tcp');
   const [entryNodeId, setEntryNodeId] = useState<number>(0);
   const [entryOutboundIp, setEntryOutboundIp] = useState('');
@@ -206,9 +210,12 @@ export function BatchImportDrawer({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+
   useEffect(() => {
     if (!open) return;
     setError(null);
+    const map = new Map(nodes.map((n) => [n.id, n]));
     const entryNodes = nodes.filter((n) => n.role === 'entry');
     const exitNodes = nodes.filter((n) => n.role === 'exit');
     const relayNodes = nodes.filter(
@@ -217,11 +224,19 @@ export function BatchImportDrawer({
     const egressNodes = nodes.filter((n) => n.role === 'egress');
     const canIx = entryNodes.length > 0 && exitNodes.length > 0;
     const defMode: RuleMode = canIx ? 'ix_chain' : 'direct';
-    const defEntry = canIx ? (entryNodes[0]?.id ?? 0) : (relayNodes[0]?.id ?? 0);
-    const defExit = exitNodes.find((n) => n.id !== defEntry)?.id ?? 0;
+    const pairedFirstEntry = entryNodes.find(
+      (n) => getPairedExitIdsForEntry(map, n.id).size > 0,
+    );
+    const defEntry = canIx
+      ? (pairedFirstEntry?.id ?? entryNodes[0]?.id ?? 0)
+      : (relayNodes[0]?.id ?? 0);
+    const defPairedExits = getPairedExitIdsForEntry(map, defEntry);
+    const defExit =
+      exitNodes.find((n) => n.id !== defEntry && defPairedExits.has(n.id))?.id ?? 0;
     const defEgress =
       egressNodes.find((n) => n.id !== defEntry && n.id !== defExit)?.id ?? 0;
     setMode(defMode);
+    setSkipIxExit(false);
     setEntryNodeId(defEntry);
     setExitNodeId(defExit);
     setEgressNodeId(defEgress);
@@ -240,10 +255,22 @@ export function BatchImportDrawer({
       ),
     [nodes, mode],
   );
-  const exitOptions = useMemo(
-    () => nodes.filter((n) => n.role === 'exit' && n.id !== entryNodeId),
-    [nodes, entryNodeId],
+  const pairedExitIds = useMemo(
+    () => getPairedExitIdsForEntry(nodeMap, entryNodeId),
+    [nodeMap, entryNodeId],
   );
+  const exitOptions = useMemo(
+    () =>
+      nodes.filter(
+        (n) => n.role === 'exit' && n.id !== entryNodeId && pairedExitIds.has(n.id),
+      ),
+    [nodes, entryNodeId, pairedExitIds],
+  );
+  useEffect(() => {
+    if (!open || mode !== 'ix_chain' || skipIxExit) return;
+    if (exitNodeId > 0 && pairedExitIds.has(exitNodeId)) return;
+    setExitNodeId(exitOptions[0]?.id ?? 0);
+  }, [open, mode, skipIxExit, exitNodeId, pairedExitIds, exitOptions]);
   const egressOptions = useMemo(
     () =>
       nodes.filter(
@@ -284,8 +311,13 @@ export function BatchImportDrawer({
         setError('请选择入口节点');
         return;
       }
-      if (mode === 'ix_chain' && !exitNodeId) {
-        setError('IX 专线模式必须选择 IX 出口节点');
+      const usesManagedIx = mode === 'ix_chain' && !skipIxExit;
+      if (usesManagedIx && !exitNodeId) {
+        setError('IX 专线模式必须选择已配对的 IX 出口节点（若对方直给 IP:端口请勾选「跳过 IX 出口」）');
+        return;
+      }
+      if (usesManagedIx && !pairedExitIds.has(exitNodeId)) {
+        setError('所选 IX 出口尚未与当前前置入口配对，请先在「节点管理 → IX 配对管理」中配置配对');
         return;
       }
       if (useEgress && !egressNodeId) {
@@ -304,14 +336,14 @@ export function BatchImportDrawer({
       const payloads: CreateRulePayload[] = parsedTextLines.map((item) => ({
         name: item.name,
         enabled: true,
-        mode,
+        mode: usesManagedIx ? 'ix_chain' : 'direct',
         protocol,
         entry_node_id: entryNodeId,
         listen_port: item.listenPort,
         entry_outbound_ip: entryOutboundIp.trim() || null,
-        exit_node_id: mode === 'ix_chain' ? exitNodeId : null,
+        exit_node_id: usesManagedIx ? exitNodeId : null,
         ix_port: null,
-        exit_outbound_ip: mode === 'ix_chain' ? exitOutboundIp.trim() || null : null,
+        exit_outbound_ip: usesManagedIx ? exitOutboundIp.trim() || null : null,
         egress_node_id: useEgress ? egressNodeId : null,
         egress_port: null,
         egress_outbound_ip: useEgress ? egressOutboundIp.trim() || null : null,
@@ -659,35 +691,65 @@ export function BatchImportDrawer({
             </div>
 
             {mode === 'ix_chain' && (
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                    IX 出口节点
-                  </label>
-                  <select
-                    className="rd-input"
-                    value={exitNodeId}
-                    onChange={(e) => setExitNodeId(Number(e.target.value))}
-                  >
-                    <option value={0}>请选择 IX 出口节点</option>
-                    {exitOptions.map((n) => (
-                      <option key={n.id} value={n.id}>
-                        {n.name} ({n.private_ip || n.public_ip || '无地址'})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
-                    IX 出站源 IPv4（可选）
-                  </label>
+              <div className="space-y-2">
+                <label className="inline-flex items-center gap-2 text-[12px] font-medium text-[var(--text-primary)] cursor-pointer">
                   <input
-                    className="rd-input font-mono"
-                    placeholder="默认路由"
-                    value={exitOutboundIp}
-                    onChange={(e) => setExitOutboundIp(e.target.value)}
+                    type="checkbox"
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    checked={skipIxExit}
+                    onChange={(e) => setSkipIxExit(e.target.checked)}
                   />
-                </div>
+                  <span>跳过自管 IX 出口（对方直给 IX IP:端口，直接在下方规则文本填目标）</span>
+                </label>
+                {!skipIxExit && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label className="block text-[12px] font-medium text-[var(--text-secondary)]">
+                          IX 出口节点（仅显示已配对）
+                        </label>
+                        {onOpenIxPairs && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenIxPairs(entryNodeId || null)}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                          >
+                            <Link2 className="h-3 w-3" />
+                            配置配对
+                          </button>
+                        )}
+                      </div>
+                      <select
+                        className="rd-input"
+                        value={exitNodeId}
+                        disabled={exitOptions.length === 0}
+                        onChange={(e) => setExitNodeId(Number(e.target.value))}
+                      >
+                        <option value={0}>
+                          {exitOptions.length === 0
+                            ? '当前前置入口尚未配对任何 IX 出口'
+                            : '请选择 IX 出口节点'}
+                        </option>
+                        {exitOptions.map((n) => (
+                          <option key={n.id} value={n.id}>
+                            {n.name} ({n.private_ip || n.public_ip || '无地址'})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-medium text-[var(--text-secondary)] mb-1">
+                        IX 出站源 IPv4（可选）
+                      </label>
+                      <input
+                        className="rd-input font-mono"
+                        placeholder="默认路由"
+                        value={exitOutboundIp}
+                        onChange={(e) => setExitOutboundIp(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -884,11 +946,19 @@ export function BatchSwitchNodesModal({
   const entryCandidates = nodes.filter(
     (n) => n.role === 'entry' || n.role === 'relay' || n.role === 'overseas_direct',
   );
-  const exitCandidates = nodes.filter((n) => n.role === 'exit');
-  const egressCandidates = nodes.filter((n) => n.role === 'egress' || n.role === 'landing');
-
   const pickedEntryNode =
     entryChoice !== 'keep' ? nodes.find((n) => n.id === Number(entryChoice)) : undefined;
+  const switchNodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const exitCandidates =
+    pickedEntryNode && pickedEntryNode.role === 'entry'
+      ? nodes.filter(
+          (n) =>
+            n.role === 'exit' &&
+            getPairedExitIdsForEntry(switchNodeMap, pickedEntryNode.id).has(n.id),
+        )
+      : nodes.filter((n) => n.role === 'exit');
+  const egressCandidates = nodes.filter((n) => n.role === 'egress' || n.role === 'landing');
+
   const pickedExitNode =
     exitChoice !== 'keep' ? nodes.find((n) => n.id === Number(exitChoice)) : undefined;
   const pickedEgressNode =

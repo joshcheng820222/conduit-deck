@@ -3,6 +3,7 @@ mod auth;
 mod compiler;
 mod config;
 mod db;
+mod egress_atlas;
 mod hub;
 mod mcp;
 mod notifier;

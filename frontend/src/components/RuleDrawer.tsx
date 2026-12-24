@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowRight, Globe, Layers, Plus, Trash2, Unlink } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Globe, Layers, Link2, Plus, Trash2, Unlink } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   CreateRulePayload,
@@ -31,6 +31,10 @@ import {
   recommendedRuleProtocolForLanding,
 } from '../utils/landingShare';
 import {
+  getCommonPairedExitIds,
+  getPairedExitIdsForEntry,
+} from '../utils/ixPairs';
+import {
   getEgressStages,
   getEntryHops,
   getExitHops,
@@ -47,6 +51,7 @@ interface RuleDrawerProps {
   nodes: NodeView[];
   onClose: () => void;
   onSaved: (rule: ForwardRule) => void;
+  onOpenIxPairs?: (focusNodeId?: number | null) => void;
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
@@ -337,6 +342,7 @@ export function RuleDrawer({
   nodes,
   onClose,
   onSaved,
+  onOpenIxPairs,
   onNotify,
 }: RuleDrawerProps) {
   const nodesRef = useRef(nodes);
@@ -345,6 +351,7 @@ export function RuleDrawer({
   const [name, setName] = useState('');
   const [enabled, setEnabled] = useState(true);
   const [mode, setMode] = useState<RuleMode>('ix_chain');
+  const [skipIxExit, setSkipIxExit] = useState(false);
   const [protocol, setProtocol] = useState<Protocol>('tcp');
   const [entryHops, setEntryHops] = useState<HopDraft[]>([
     { node_id: 0, port: '', outbound_ip: '', enabled: true },
@@ -403,25 +410,36 @@ export function RuleDrawer({
     );
     setError(null);
     if (editing) {
+      const latestNodeMap = new Map(latestNodes.map((n) => [n.id, n]));
       setName(editing.name);
       setEnabled(editing.enabled);
-      setMode(editing.mode);
       setProtocol(editing.protocol);
       const edEntry = getEntryHops(editing).map(toHopDraft);
-      setEntryHops(
+      const resolvedEdEntry =
         edEntry.length > 0
           ? edEntry
-          : [{ node_id: editing.entry_node_id, port: String(editing.listen_port), outbound_ip: editing.entry_outbound_ip ?? '', enabled: true }],
-      );
-      if (editing.mode === 'ix_chain') {
-        const edExit = getExitHops(editing).map(toHopDraft);
-        setExitHops(
-          edExit.length > 0
-            ? edExit
-            : [{ node_id: exitNodes[0]?.id ?? 0, port: '', outbound_ip: '', enabled: true }],
-        );
-      } else {
+          : [{ node_id: editing.entry_node_id, port: String(editing.listen_port), outbound_ip: editing.entry_outbound_ip ?? '', enabled: true }];
+      setEntryHops(resolvedEdEntry);
+      const isExternalIxEntry =
+        editing.mode === 'direct' &&
+        resolvedEdEntry.some((h) => latestNodeMap.get(h.node_id)?.role === 'entry');
+      if (isExternalIxEntry) {
+        setMode('ix_chain');
+        setSkipIxExit(true);
         setExitHops([]);
+      } else {
+        setMode(editing.mode);
+        setSkipIxExit(false);
+        if (editing.mode === 'ix_chain') {
+          const edExit = getExitHops(editing).map(toHopDraft);
+          setExitHops(
+            edExit.length > 0
+              ? edExit
+              : [{ node_id: exitNodes[0]?.id ?? 0, port: '', outbound_ip: '', enabled: true }],
+          );
+        } else {
+          setExitHops([]);
+        }
       }
       setIxLbStrategy(editing.ix_load_balance_strategy ?? 'failover');
       setIxProxyProtocol(Boolean(editing.ix_proxy_protocol));
@@ -447,22 +465,34 @@ export function RuleDrawer({
       setRuleGroup(editing.rule_group || 'other');
       setRemark(editing.remark);
     } else {
+      const latestNodeMap = new Map(latestNodes.map((n) => [n.id, n]));
       const canIx = entryNodes.length > 0 && exitNodes.length > 0;
       const defaultMode: RuleMode = prefill?.mode ?? (canIx ? 'ix_chain' : 'direct');
+      const pairedFirstEntry = entryNodes.find(
+        (n) => getPairedExitIdsForEntry(latestNodeMap, n.id).size > 0,
+      );
       const defaultEntry =
         prefill?.entry_node_id ??
         (defaultMode === 'ix_chain'
-          ? (entryNodes[0]?.id ?? 0)
+          ? (pairedFirstEntry?.id ?? entryNodes[0]?.id ?? 0)
           : (relayNodes[0]?.id ?? 0));
-      const defaultExit =
-        prefill?.exit_node_id ??
-        (exitNodes.find((n) => n.id !== defaultEntry)?.id ?? 0);
+      const allowedExitIdsForDefault = getPairedExitIdsForEntry(latestNodeMap, defaultEntry);
+      const prefillExitValid =
+        prefill?.exit_node_id !== undefined &&
+        prefill.exit_node_id > 0 &&
+        allowedExitIdsForDefault.has(prefill.exit_node_id);
+      const defaultExit = prefillExitValid
+        ? prefill!.exit_node_id!
+        : (exitNodes.find(
+            (n) => n.id !== defaultEntry && allowedExitIdsForDefault.has(n.id),
+          )?.id ?? 0);
       const defaultEgress =
         prefill?.egress_node_id ??
         (egressNodes.find((n) => n.id !== defaultEntry && n.id !== defaultExit)?.id ?? 0);
       setName(prefill?.name ?? '');
       setEnabled(true);
       setMode(defaultMode);
+      setSkipIxExit(false);
       setProtocol(prefill?.protocol ?? 'tcp');
       setEntryHops([
         {
@@ -585,7 +615,7 @@ export function RuleDrawer({
         used.add(h.node_id);
       }
     });
-    if (mode === 'ix_chain') {
+    if (mode === 'ix_chain' && !skipIxExit) {
       exitHops.forEach((h, i) => {
         if ((stageKey !== 'exit' || i !== slotIndex) && h.node_id > 0) {
           used.add(h.node_id);
@@ -608,19 +638,154 @@ export function RuleDrawer({
       (n) =>
         (!used.has(n.id) || n.id === currentNodeId) &&
         (isEntryRoleForMode(n.role, mode) ||
-          (editing !== null && editing.mode === mode && editingEntryIds.has(n.id))),
+          (editing !== null &&
+            (editing.mode === mode || (mode === 'ix_chain' && editing.mode === 'direct')) &&
+            editingEntryIds.has(n.id))),
     );
     return mode === 'ix_chain' ? sortNodesWithPreferredCountry(filtered, 'CN') : filtered;
   };
 
+  const activeEntryIdsForPairing = useMemo(() => {
+    const enabledIds = entryHops
+      .filter((h) => h.enabled && h.node_id > 0)
+      .map((h) => h.node_id);
+    return enabledIds.length > 0
+      ? enabledIds
+      : entryHops.filter((h) => h.node_id > 0).map((h) => h.node_id);
+  }, [entryHops]);
+
+  const hasEntryRoleInRule = useMemo(
+    () =>
+      activeEntryIdsForPairing.some((id) => nodeMap.get(id)?.role === 'entry'),
+    [activeEntryIdsForPairing, nodeMap],
+  );
+
+  const allowedPairedExitIds = useMemo(
+    () => getCommonPairedExitIds(nodeMap, activeEntryIdsForPairing),
+    [nodeMap, activeEntryIdsForPairing],
+  );
+
+  const primaryEntryIdForPairs = useMemo(
+    () =>
+      activeEntryIdsForPairing.find((id) => nodeMap.get(id)?.role === 'entry') ?? null,
+    [activeEntryIdsForPairing, nodeMap],
+  );
+
+  const syncExitHopsWithEntries = (nextEntries: HopDraft[]) => {
+    if (mode !== 'ix_chain' || skipIxExit) return;
+    const activeIds = (() => {
+      const enabledIds = nextEntries
+        .filter((h) => h.enabled && h.node_id > 0)
+        .map((h) => h.node_id);
+      return enabledIds.length > 0
+        ? enabledIds
+        : nextEntries.filter((h) => h.node_id > 0).map((h) => h.node_id);
+    })();
+    if (!activeIds.some((id) => nodeMap.get(id)?.role === 'entry')) return;
+
+    const allowed = getCommonPairedExitIds(nodeMap, activeIds);
+    const entrySet = new Set(nextEntries.map((h) => h.node_id).filter((id) => id > 0));
+    const egressSet = new Set(
+      egressStages.flatMap((st) => st.nodes.map((h) => h.node_id)).filter((id) => id > 0),
+    );
+    const sortedAllowedExits = sortNodesWithPreferredCountry(
+      nodes.filter(
+        (n) =>
+          n.role === 'exit' &&
+          allowed.has(n.id) &&
+          !entrySet.has(n.id) &&
+          !egressSet.has(n.id),
+      ),
+      targetCountry,
+    );
+
+    setExitHops((prev) => {
+      const chosen = new Set<number>();
+      let changed = false;
+      const next = prev.map((hop) => {
+        if (
+          hop.node_id > 0 &&
+          allowed.has(hop.node_id) &&
+          !entrySet.has(hop.node_id) &&
+          !egressSet.has(hop.node_id) &&
+          !chosen.has(hop.node_id)
+        ) {
+          chosen.add(hop.node_id);
+          return hop;
+        }
+        changed = true;
+        const replacement = sortedAllowedExits.find((n) => !chosen.has(n.id));
+        if (replacement) {
+          chosen.add(replacement.id);
+          return { ...hop, node_id: replacement.id, outbound_ip: '' };
+        }
+        return { ...hop, node_id: 0, outbound_ip: '' };
+      });
+      return changed ? next : prev;
+    });
+  };
+
+  const handleEntryHopsChange = (nextEntries: HopDraft[]) => {
+    setEntryHops(nextEntries);
+    syncExitHopsWithEntries(nextEntries);
+  };
+
+  // When user saves new pairings in IxPairsDrawer while RuleDrawer stays open,
+  // automatically fill an empty IX exit slot if a paired exit just became available.
+  useEffect(() => {
+    if (!open || mode !== 'ix_chain' || skipIxExit || !hasEntryRoleInRule) return;
+    if (allowedPairedExitIds.size === 0) return;
+    if (!exitHops.some((h) => h.node_id === 0)) return;
+    syncExitHopsWithEntries(entryHops);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, mode, skipIxExit, allowedPairedExitIds]);
+
+  const handleToggleSkipIxExit = (nextSkip: boolean) => {
+    setSkipIxExit(nextSkip);
+    setError(null);
+    if (nextSkip) {
+      setExitHops([]);
+      return;
+    }
+    const used = new Set<number>([
+      ...entryHops.map((h) => h.node_id).filter((id) => id > 0),
+      ...egressStages.flatMap((st) => st.nodes.map((h) => h.node_id)).filter((id) => id > 0),
+    ]);
+    const sorted = sortNodesWithPreferredCountry(
+      nodes.filter(
+        (n) =>
+          n.role === 'exit' &&
+          !used.has(n.id) &&
+          (!hasEntryRoleInRule || allowedPairedExitIds.has(n.id)),
+      ),
+      targetCountry,
+    );
+    setExitHops([
+      {
+        node_id: sorted[0]?.id ?? 0,
+        port: '',
+        outbound_ip: '',
+        enabled: true,
+      },
+    ]);
+  };
+
   const getExitOptions = (slotIndex: number, currentNodeId: number): NodeView[] => {
     const used = getOtherSelectedNodeIds('exit', slotIndex);
-    const filtered = nodes.filter(
-      (n) =>
-        (!used.has(n.id) || n.id === currentNodeId) &&
-        (n.role === 'exit' ||
-          (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
-    );
+    const filtered = nodes.filter((n) => {
+      if (used.has(n.id) && n.id !== currentNodeId) return false;
+      const isLegacyPreserved =
+        editing !== null &&
+        editing.mode === 'ix_chain' &&
+        n.id === currentNodeId &&
+        editingExitIds.has(n.id);
+      if (isLegacyPreserved) return true;
+      if (n.role !== 'exit') return false;
+      if (mode === 'ix_chain' && hasEntryRoleInRule) {
+        return allowedPairedExitIds.has(n.id);
+      }
+      return true;
+    });
     return sortNodesWithPreferredCountry(filtered, targetCountry);
   };
 
@@ -670,12 +835,25 @@ export function RuleDrawer({
         nextCode,
       );
       const currentEntryId = entryHops[0]?.node_id ?? 0;
+      let resolvedEntryId = currentEntryId;
       if (mode === 'ix_chain' && entryPool.length > 0 && currentEntryId === 0) {
+        const entryWithCountryExit = entryPool.find((en) => {
+          const paired = getPairedExitIdsForEntry(nodeMap, en.id);
+          return exitPool.some((ex) => paired.has(ex.id) && resolveNodeCountry(ex) === nextCode);
+        });
+        const picked =
+          entryWithCountryExit ??
+          entryPool.find((en) => getPairedExitIdsForEntry(nodeMap, en.id).size > 0) ??
+          entryPool[0];
+        resolvedEntryId = picked.id;
         setEntryHops([
-          { node_id: entryPool[0].id, port: '', outbound_ip: '', enabled: true },
+          { node_id: picked.id, port: '', outbound_ip: '', enabled: true },
         ]);
       }
-      const matchedExit = exitPool.find((n) => resolveNodeCountry(n) === nextCode);
+      const allowedForCountry = getPairedExitIdsForEntry(nodeMap, resolvedEntryId);
+      const matchedExit = exitPool.find(
+        (n) => resolveNodeCountry(n) === nextCode && allowedForCountry.has(n.id),
+      );
       if (mode === 'ix_chain' && matchedExit) {
         setExitHops([
           { node_id: matchedExit.id, port: '', outbound_ip: '', enabled: true },
@@ -768,12 +946,12 @@ export function RuleDrawer({
     const filtered = nodes.filter(
       (n) =>
         !used.has(n.id) &&
-        (n.role === 'exit' ||
-          (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
+        n.role === 'exit' &&
+        (!hasEntryRoleInRule || allowedPairedExitIds.has(n.id)),
     );
     const pool = sortNodesWithPreferredCountry(filtered, targetCountry);
     return pool[0]?.id ?? 0;
-  }, [nodes, editing, editingExitIds, entryHops, exitHops, egressStages, targetCountry]);
+  }, [nodes, hasEntryRoleInRule, allowedPairedExitIds, entryHops, exitHops, egressStages, targetCountry]);
 
   const nextAvailableEgressNodeId = useMemo(() => {
     const used = getOtherSelectedNodeIds('egress-new', -1);
@@ -791,6 +969,9 @@ export function RuleDrawer({
 
   const handleModeChange = (nextMode: RuleMode) => {
     setMode(nextMode);
+    if (nextMode !== 'ix_chain') {
+      setSkipIxExit(false);
+    }
     const downstreamIds = new Set<number>(
       egressStages.flatMap((st) => st.nodes.map((h) => h.node_id)).filter((id) => id > 0),
     );
@@ -815,16 +996,23 @@ export function RuleDrawer({
           ];
     setEntryHops(nextEntries);
 
-    if (nextMode === 'ix_chain') {
+    if (nextMode === 'ix_chain' && !skipIxExit) {
       const usedNow = new Set([
         ...nextEntries.map((h) => h.node_id),
         ...downstreamIds,
       ]);
+      const nextActiveEntryIds = nextEntries
+        .filter((h) => h.node_id > 0)
+        .map((h) => h.node_id);
+      const nextHasEntryRole = nextActiveEntryIds.some(
+        (id) => nodeMap.get(id)?.role === 'entry',
+      );
+      const nextAllowed = getCommonPairedExitIds(nodeMap, nextActiveEntryIds);
       const validExitPool = nodes.filter(
         (n) =>
           !usedNow.has(n.id) &&
-          (n.role === 'exit' ||
-            (editing !== null && editing.mode === 'ix_chain' && editingExitIds.has(n.id))),
+          n.role === 'exit' &&
+          (!nextHasEntryRole || nextAllowed.has(n.id)),
       );
       const validExitSet = new Set(validExitPool.map((n) => n.id));
       const keptExits = exitHops.filter((h) => validExitSet.has(h.node_id));
@@ -926,14 +1114,40 @@ export function RuleDrawer({
       return;
     }
 
+    const usesManagedIxExit = mode === 'ix_chain' && !skipIxExit;
+    const submitMode: RuleMode = usesManagedIxExit ? 'ix_chain' : 'direct';
+
     let cleanExitHops: RuleHopEndpoint[] = [];
-    if (mode === 'ix_chain') {
+    if (usesManagedIxExit) {
       const parsedExit = parseHopList(exitHops, 'IX 出口段');
       if (!parsedExit.ok) {
         setError(parsedExit.err);
         return;
       }
       cleanExitHops = parsedExit.hops;
+
+      const enabledEntryIds = parsedEntry.hops
+        .filter((h) => h.enabled)
+        .map((h) => h.node_id);
+      if (enabledEntryIds.some((id) => nodeMap.get(id)?.role === 'entry')) {
+        const strictAllowed = getCommonPairedExitIds(nodeMap, enabledEntryIds);
+        const isEditingUnchangedEntries =
+          editing !== null &&
+          editing.mode === 'ix_chain' &&
+          enabledEntryIds.every((id) => editingEntryIds.has(id));
+        for (const xh of cleanExitHops) {
+          if (!xh.enabled) continue;
+          const legacyPreserved =
+            isEditingUnchangedEntries && editingExitIds.has(xh.node_id);
+          if (!strictAllowed.has(xh.node_id) && !legacyPreserved) {
+            const xName = nodeMap.get(xh.node_id)?.name ?? `#${xh.node_id}`;
+            setError(
+              `IX 出口「${xName}」未与当前所选前置入口配对，请先在「节点管理 → IX 配对管理」中完成配对`,
+            );
+            return;
+          }
+        }
+      }
     }
 
     if (egressStages.length > MAX_EXTRA_EGRESS_STAGES) {
@@ -1001,31 +1215,31 @@ export function RuleDrawer({
     const payload: CreateRulePayload = {
       name: name.trim(),
       enabled,
-      mode,
+      mode: submitMode,
       protocol,
       entry_node_id: primaryEntry.node_id,
       listen_port: primaryEntry.port > 0 ? primaryEntry.port : null,
       entry_outbound_ip: primaryEntry.outbound_ip ?? null,
-      exit_node_id: mode === 'ix_chain' && primaryExit ? primaryExit.node_id : null,
+      exit_node_id: usesManagedIxExit && primaryExit ? primaryExit.node_id : null,
       ix_port:
-        mode === 'ix_chain' && primaryExit && primaryExit.port > 0
+        usesManagedIxExit && primaryExit && primaryExit.port > 0
           ? primaryExit.port
           : null,
       exit_outbound_ip:
-        mode === 'ix_chain' && primaryExit ? primaryExit.outbound_ip ?? null : null,
+        usesManagedIxExit && primaryExit ? primaryExit.outbound_ip ?? null : null,
       egress_node_id: primaryEgress ? primaryEgress.node_id : null,
       egress_port: primaryEgress && primaryEgress.port > 0 ? primaryEgress.port : null,
       egress_outbound_ip: primaryEgress ? primaryEgress.outbound_ip ?? null : null,
       egress_proxy_protocol:
         firstEgressStage && protocol !== 'udp' ? firstEgressStage.proxy_protocol : false,
       entry_hops: parsedEntry.hops,
-      exit_hops: mode === 'ix_chain' ? cleanExitHops : [],
-      ix_load_balance_strategy: mode === 'ix_chain' ? ixLbStrategy : 'first',
+      exit_hops: usesManagedIxExit ? cleanExitHops : [],
+      ix_load_balance_strategy: usesManagedIxExit ? ixLbStrategy : 'first',
       egress_stages: cleanEgressStages,
       targets: cleanTargets,
       load_balance_strategy: lbStrategy,
       proxy_protocol_send: protocol === 'udp' ? 'off' : ppSend,
-      ix_proxy_protocol: mode === 'ix_chain' && protocol !== 'udp' ? ixProxyProtocol : false,
+      ix_proxy_protocol: usesManagedIxExit && protocol !== 'udp' ? ixProxyProtocol : false,
       rule_group: ruleGroup,
       remark: remark.trim(),
     };
@@ -1066,14 +1280,15 @@ export function RuleDrawer({
         map.set(n.id, n);
       }
     };
-    if (mode === 'ix_chain' && ixLbStrategy === 'smart') {
+    const hasManagedIx = mode === 'ix_chain' && !skipIxExit;
+    if (hasManagedIx && ixLbStrategy === 'smart') {
       addFrom(entryHops);
     }
     egressStages.forEach((st, idx) => {
       if (st.load_balance_strategy === 'smart') {
         const upstream =
           idx === 0
-            ? mode === 'ix_chain'
+            ? hasManagedIx
               ? exitHops
               : entryHops
             : egressStages[idx - 1].nodes;
@@ -1084,13 +1299,13 @@ export function RuleDrawer({
       const upstream =
         egressStages.length > 0
           ? egressStages[egressStages.length - 1].nodes
-          : mode === 'ix_chain'
+          : hasManagedIx
             ? exitHops
             : entryHops;
       addFrom(upstream);
     }
     return Array.from(map.values());
-  }, [mode, ixLbStrategy, entryHops, exitHops, egressStages, lbStrategy, nodeMap]);
+  }, [mode, skipIxExit, ixLbStrategy, entryHops, exitHops, egressStages, lbStrategy, nodeMap]);
 
   // Live chain preview items
   const chainPreviewSegments = useMemo(() => {
@@ -1102,7 +1317,7 @@ export function RuleDrawer({
       label: mode === 'ix_chain' ? `前置入口 ×${entryHops.length}` : `入口 ×${entryHops.length}`,
       detail: entryHops.length > 1 ? `${eNames} · 并行监听` : eNames,
     });
-    if (mode === 'ix_chain') {
+    if (mode === 'ix_chain' && !skipIxExit) {
       const xNames = exitHops
         .map((h) => nodeMap.get(h.node_id)?.name || '未选择')
         .join(' / ');
@@ -1124,11 +1339,14 @@ export function RuleDrawer({
     });
     const enabledTargetsCount = targets.filter((t) => t.enabled).length;
     segs.push({
-      label: `最终目标 ×${enabledTargetsCount}`,
+      label:
+        mode === 'ix_chain' && skipIxExit
+          ? `外部 IX / 目标 ×${enabledTargetsCount}`
+          : `最终目标 ×${enabledTargetsCount}`,
       detail: `${lbStrategyLabel(lbStrategy)}${protocol !== 'udp' && ppSend !== 'off' ? ` · PP ${ppSend}` : ''}`,
     });
     return segs;
-  }, [entryHops, exitHops, ixLbStrategy, ixProxyProtocol, egressStages, targets, lbStrategy, ppSend, protocol, mode, nodeMap]);
+  }, [entryHops, exitHops, skipIxExit, ixLbStrategy, ixProxyProtocol, egressStages, targets, lbStrategy, ppSend, protocol, mode, nodeMap]);
 
   return (
     <Drawer
@@ -1394,13 +1612,14 @@ export function RuleDrawer({
                 : '从指定网卡 IP 发起对下一跳的连接。'
             }
             addLabel="添加并行入口节点"
-            onChange={setEntryHops}
+            onChange={handleEntryHopsChange}
             onAdd={() => {
               if (!nextAvailableEntryNodeId) return;
-              setEntryHops((prev) => [
-                ...prev,
+              const next = [
+                ...entryHops,
                 { node_id: nextAvailableEntryNodeId, port: '', outbound_ip: '', enabled: true },
-              ]);
+              ];
+              handleEntryHopsChange(next);
             }}
             canAdd={nextAvailableEntryNodeId > 0}
           />
@@ -1409,30 +1628,147 @@ export function RuleDrawer({
         {/* Stage 2: IX Exit Hops */}
         {mode === 'ix_chain' && (
           <div
-            style={{ borderColor: 'var(--border)', borderLeftColor: 'var(--accent)' }}
+            style={{
+              borderColor: 'var(--border)',
+              borderLeftColor: skipIxExit ? 'var(--border-strong)' : 'var(--accent)',
+            }}
             className="space-y-3 rounded-[3px] border border-l-[3px] p-4"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <div className="text-[13px] font-semibold text-[var(--text-primary)]">
-                  IX 出口段（支持多节点负载均衡 / 熔断切换）
+                  IX 出口段（{skipIxExit ? '已跳过 · 直连外部 IX' : '支持多节点负载均衡 / 熔断切换'}）
                 </div>
                 <div className="mt-0.5 text-[11.5px] text-[var(--text-muted)]">
-                  入口节点将按所选策略把流量分发到以下 IX 节点的内网/公网中继端口。
+                  {skipIxExit
+                    ? '对方直接提供 IX 出口 IP 与端口时，无需选择自管 IX 出口节点，请在下方目标区直接填写。'
+                    : '入口节点将按所选策略把流量分发到以下已配对的 IX 节点内网/公网中继端口。'}
                 </div>
               </div>
-              {exitHops.length > 1 && (
-                <span
+              <div className="flex flex-wrap items-center gap-1.5">
+                <label
                   style={{
-                    backgroundColor: 'var(--accent-soft)',
-                    color: 'var(--accent-soft-fg)',
+                    backgroundColor: skipIxExit ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                    borderColor: skipIxExit ? 'var(--accent)' : 'var(--border)',
+                    color: skipIxExit ? 'var(--accent-soft-fg)' : 'var(--text-primary)',
                   }}
-                  className="rounded-[2px] px-2 py-0.5 text-[11px] font-mono font-medium"
+                  className="inline-flex items-center gap-1.5 rounded-[2px] border px-2 py-0.5 text-[11.5px] font-medium cursor-pointer select-none"
                 >
-                  {exitHops.length} 节点 · {lbStrategyLabel(ixLbStrategy)}
-                </span>
-              )}
+                  <input
+                    type="checkbox"
+                    checked={skipIxExit}
+                    onChange={(e) => handleToggleSkipIxExit(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                  <span>跳过 IX 出口（对方直给 IP:端口）</span>
+                </label>
+                {!skipIxExit && hasEntryRoleInRule && (
+                  <Badge tone={allowedPairedExitIds.size > 0 ? 'accent' : 'warn'}>
+                    <Link2 className="h-2.5 w-2.5" strokeWidth={2} />
+                    {allowedPairedExitIds.size > 0
+                      ? `已配对可选 ${allowedPairedExitIds.size} 台`
+                      : '无已配对 IX 出口'}
+                  </Badge>
+                )}
+                {!skipIxExit && onOpenIxPairs && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenIxPairs(primaryEntryIdForPairs)}
+                    className="inline-flex items-center gap-1 rounded-[2px] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                  >
+                    <Link2 className="h-3 w-3" strokeWidth={1.75} />
+                    配置配对
+                  </button>
+                )}
+                {!skipIxExit && exitHops.length > 1 && (
+                  <span
+                    style={{
+                      backgroundColor: 'var(--accent-soft)',
+                      color: 'var(--accent-soft-fg)',
+                    }}
+                    className="rounded-[2px] px-2 py-0.5 text-[11px] font-mono font-medium"
+                  >
+                    {exitHops.length} 节点 · {lbStrategyLabel(ixLbStrategy)}
+                  </span>
+                )}
+              </div>
             </div>
+
+            {skipIxExit ? (
+              <div
+                style={{
+                  backgroundColor: 'var(--bg-muted)',
+                  borderColor: 'var(--border)',
+                }}
+                className="rounded-[3px] border px-3 py-2 text-[12px] text-[var(--text-secondary)]"
+              >
+                已启用 <strong>外部 IX 出口直转</strong>：前置入口将跳过自管 IX 出口节点与配对限制，直接把流量转发到下方填写的外部 IX IP 与端口（支持多个外部 IX 地址做故障转移 / 轮询 / 智能选路）。
+              </div>
+            ) : (
+              <>
+
+            {hasEntryRoleInRule && allowedPairedExitIds.size === 0 && (
+              <div
+                style={{
+                  backgroundColor: 'var(--warn-soft)',
+                  color: 'var(--warn-soft-fg)',
+                }}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] px-3 py-2 text-[12px]"
+              >
+                <span className="flex items-start gap-1.5">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.9} />
+                  <span>
+                    {activeEntryIdsForPairing.filter((id) => nodeMap.get(id)?.role === 'entry').length > 1
+                      ? '当前所选多个并行前置入口没有共同配对的 IX 出口，请先在「IX 配对管理」中调整配对。'
+                      : '当前所选前置入口尚未配对任何 IX 出口（严格模式禁止选择未配对出口），请先配置 IX 配对。'}
+                  </span>
+                </span>
+                {onOpenIxPairs && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenIxPairs(primaryEntryIdForPairs)}
+                    className="shrink-0 rounded-[2px] border border-current/25 px-2 py-0.5 text-[11.5px] font-medium hover:bg-black/5 cursor-pointer"
+                  >
+                    前往配对
+                  </button>
+                )}
+              </div>
+            )}
+
+            {editing !== null &&
+              editing.mode === 'ix_chain' &&
+              hasEntryRoleInRule &&
+              exitHops.some(
+                (h) =>
+                  h.enabled &&
+                  h.node_id > 0 &&
+                  !allowedPairedExitIds.has(h.node_id) &&
+                  editingExitIds.has(h.node_id),
+              ) && (
+                <div
+                  style={{
+                    backgroundColor: 'var(--warn-soft)',
+                    color: 'var(--warn-soft-fg)',
+                  }}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] px-3 py-2 text-[12px]"
+                >
+                  <span className="flex items-start gap-1.5">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" strokeWidth={1.9} />
+                    <span>
+                      当前历史规则使用的 IX 出口尚未与所选前置入口配对（已保留原值避免影响编辑，建议补充配对）。
+                    </span>
+                  </span>
+                  {onOpenIxPairs && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenIxPairs(primaryEntryIdForPairs)}
+                      className="shrink-0 rounded-[2px] border border-current/25 px-2 py-0.5 text-[11.5px] font-medium hover:bg-black/5 cursor-pointer"
+                    >
+                      去补充配对
+                    </button>
+                  )}
+                </div>
+              )}
 
             <HopEndpointList
               hops={exitHops}
@@ -1440,7 +1776,11 @@ export function RuleDrawer({
               getOptionsForSlot={getExitOptions}
               nodeLabel="IX 出口节点"
               portLabel="IX 中继端口"
-              emptyOptionText="暂无可用「IX 出口」节点"
+              emptyOptionText={
+                hasEntryRoleInRule
+                  ? '当前前置入口暂无已配对的「IX 出口」'
+                  : '暂无可用「IX 出口」节点'
+              }
               selectPromptText="请选择 IX 出口节点"
               outboundLabel="IX 出口绑定源 IP（可选）"
               outboundHint="选择该规则在 IX 节点走哪个网卡/公网 IPv4 出站，适合多线 BGP 分流。"
@@ -1497,6 +1837,8 @@ export function RuleDrawer({
                   </span>
                 </span>
               </label>
+            )}
+              </>
             )}
           </div>
         )}
@@ -1708,7 +2050,9 @@ export function RuleDrawer({
         >
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">
-              最终落地目标
+              {mode === 'ix_chain' && skipIxExit
+                ? '外部 IX 出口 / 落地目标（填写对方提供的 IP 与端口）'
+                : '最终落地目标'}
             </span>
             <button
               type="button"

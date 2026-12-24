@@ -1,10 +1,13 @@
 import type {
+  AcmeSettingsView,
   BatchCreateRulesResponse,
   BatchRuleOperationPayload,
   BatchRuleOperationResponse,
   CreateNodePayload,
   CreateRulePayload,
   ForwardRule,
+  IxNodePair,
+  IxPairsResponse,
   LandingActionResult,
   LandingDeployBatchRequest,
   LandingNodeStateResponse,
@@ -13,6 +16,7 @@ import type {
   LandingUpdateRequest,
   LandingWgPeerRequest,
   LatencyHistoryResponse,
+  LiveMeshSnapshotResponse,
   LiveTrafficResponse,
   LookingGlassRequest,
   LookingGlassResponse,
@@ -21,8 +25,11 @@ import type {
   OverviewResponse,
   RuleDiagResponse,
   SiteSettingsView,
+  TcpTuningConfig,
+  TcpTuningResult,
   TelegramSettingsView,
   TestTelegramPayload,
+  UpdateAcmeSettingsPayload,
   UpdateMcpSettingsPayload,
   UpdateTelegramSettingsPayload,
   UpgradeNodeResponse,
@@ -106,6 +113,9 @@ export const api = {
   liveTraffic() {
     return request<LiveTrafficResponse>('/traffic/live');
   },
+  liveMesh() {
+    return request<LiveMeshSnapshotResponse>('/traffic/mesh');
+  },
   latencyHistory(params?: { window_secs?: number; rule_id?: number; node_id?: number }) {
     const search = new URLSearchParams();
     if (params?.window_secs !== undefined) {
@@ -138,6 +148,15 @@ export const api = {
   deleteNode(id: number) {
     return request<{ ok: boolean }>(`/nodes/${id}`, { method: 'DELETE' });
   },
+  listIxPairs() {
+    return request<IxPairsResponse>('/ix-pairs');
+  },
+  updateIxPairs(pairs: IxNodePair[]) {
+    return request<IxPairsResponse>('/ix-pairs', {
+      method: 'PUT',
+      body: JSON.stringify({ pairs }),
+    });
+  },
   rotateNodeToken(id: number) {
     return request<NodeView>(`/nodes/${id}/rotate-token`, { method: 'POST' });
   },
@@ -145,6 +164,12 @@ export const api = {
     return request<UpgradeNodeResponse>(`/nodes/${id}/upgrade`, {
       method: 'POST',
       body: JSON.stringify({ panel_url: panelUrl }),
+    });
+  },
+  applyNodeTcpTuning(id: number, tuning: TcpTuningConfig) {
+    return request<TcpTuningResult>(`/nodes/${id}/tcp-tuning`, {
+      method: 'POST',
+      body: JSON.stringify(tuning),
     });
   },
   getNodeLanding(id: number) {
@@ -172,6 +197,11 @@ export const api = {
     return request<LandingActionResult>(`/nodes/${id}/landing/update`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+  renewNodeAnytlsCert(id: number) {
+    return request<LandingActionResult>(`/nodes/${id}/landing/anytls/renew`, {
+      method: 'POST',
     });
   },
   addNodeLandingWgPeer(id: number, payload: LandingWgPeerRequest) {
@@ -259,6 +289,15 @@ export const api = {
   },
   updateSiteSettings(payload: SiteSettingsView) {
     return request<SiteSettingsView>('/settings/site', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  getAcmeSettings() {
+    return request<AcmeSettingsView>('/settings/acme');
+  },
+  updateAcmeSettings(payload: UpdateAcmeSettingsPayload) {
+    return request<AcmeSettingsView>('/settings/acme', {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
