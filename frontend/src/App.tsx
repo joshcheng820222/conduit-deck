@@ -739,6 +739,7 @@ export default function App() {
         editing={editingRule}
         prefill={rulePrefill}
         nodes={nodes}
+        rules={rules}
         onClose={() => setRuleDrawerOpen(false)}
         onSaved={() => fetchOverview(true)}
         onOpenIxPairs={(focusId = null) => {

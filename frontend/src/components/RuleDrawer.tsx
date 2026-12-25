@@ -1,5 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowRight, Globe, Layers, Link2, Plus, Trash2, Unlink } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  Globe,
+  Layers,
+  Link2,
+  List,
+  Network,
+  Plus,
+  Trash2,
+  Unlink,
+  X,
+} from 'lucide-react';
 import { api } from '../api/client';
 import type {
   CreateRulePayload,
@@ -42,13 +54,19 @@ import {
   MAX_EXTRA_EGRESS_STAGES,
   parseSemverSupportsSmart,
 } from '../utils/ruleHops';
-import { Badge, Drawer } from './ui';
+import {
+  collectOccupiedPortsByNode,
+  pickRandomFreePort,
+} from '../utils/ruleCanvas';
+import { RuleCanvasComposer } from './RuleCanvasComposer';
+import { Badge, Drawer, StatusLed } from './ui';
 
 interface RuleDrawerProps {
   open: boolean;
   editing: ForwardRule | null;
   prefill?: RulePrefill | null;
   nodes: NodeView[];
+  rules?: ForwardRule[];
   onClose: () => void;
   onSaved: (rule: ForwardRule) => void;
   onOpenIxPairs?: (focusNodeId?: number | null) => void;
@@ -340,6 +358,7 @@ export function RuleDrawer({
   editing,
   prefill = null,
   nodes,
+  rules = [],
   onClose,
   onSaved,
   onOpenIxPairs,
@@ -347,6 +366,13 @@ export function RuleDrawer({
 }: RuleDrawerProps) {
   const nodesRef = useRef(nodes);
   nodesRef.current = nodes;
+  const rulesRef = useRef(rules);
+  rulesRef.current = rules;
+
+  const [editorView, setEditorView] = useState<'canvas' | 'form'>(() => {
+    const saved = localStorage.getItem('rd_rule_editor_view');
+    return saved === 'form' ? 'form' : 'canvas';
+  });
 
   const [name, setName] = useState('');
   const [enabled, setEnabled] = useState(true);
@@ -466,6 +492,30 @@ export function RuleDrawer({
       setRemark(editing.remark);
     } else {
       const latestNodeMap = new Map(latestNodes.map((n) => [n.id, n]));
+      const occupiedMap = collectOccupiedPortsByNode(rulesRef.current);
+      const draftAllocatedByNode = new Map<number, Set<number>>();
+      const allocRandPort = (nodeId: number): string => {
+        if (!nodeId || nodeId <= 0) return '';
+        let used = draftAllocatedByNode.get(nodeId);
+        if (!used) {
+          used = new Set<number>();
+          draftAllocatedByNode.set(nodeId, used);
+        }
+        const p = pickRandomFreePort(latestNodeMap.get(nodeId), occupiedMap, used);
+        used.add(p);
+        return String(p);
+      };
+
+      const hasPrefillIntent = Boolean(
+        prefill &&
+          (prefill.entry_node_id ||
+            prefill.exit_node_id ||
+            prefill.egress_node_id ||
+            (prefill.targets && prefill.targets.length > 0) ||
+            prefill.target_country ||
+            prefill.name),
+      );
+      const startBlankCanvas = editorView === 'canvas' && !hasPrefillIntent;
       const canIx = entryNodes.length > 0 && exitNodes.length > 0;
       const defaultMode: RuleMode = prefill?.mode ?? (canIx ? 'ix_chain' : 'direct');
       const pairedFirstEntry = entryNodes.find(
@@ -494,25 +544,31 @@ export function RuleDrawer({
       setMode(defaultMode);
       setSkipIxExit(false);
       setProtocol(prefill?.protocol ?? 'tcp');
-      setEntryHops([
-        {
-          node_id: defaultEntry,
-          port: '',
-          outbound_ip: prefill?.entry_outbound_ip ?? '',
-          enabled: true,
-        },
-      ]);
-      setExitHops(
-        defaultMode === 'ix_chain'
-          ? [
+      setEntryHops(
+        startBlankCanvas
+          ? []
+          : [
               {
-                node_id: defaultExit,
-                port: '',
-                outbound_ip: prefill?.exit_outbound_ip ?? '',
+                node_id: defaultEntry,
+                port: allocRandPort(defaultEntry),
+                outbound_ip: prefill?.entry_outbound_ip ?? '',
                 enabled: true,
               },
-            ]
-          : [],
+            ],
+      );
+      setExitHops(
+        startBlankCanvas
+          ? []
+          : defaultMode === 'ix_chain'
+            ? [
+                {
+                  node_id: defaultExit,
+                  port: allocRandPort(defaultExit),
+                  outbound_ip: prefill?.exit_outbound_ip ?? '',
+                  enabled: true,
+                },
+              ]
+            : [],
       );
       setIxLbStrategy('failover');
       setIxProxyProtocol(false);
@@ -523,7 +579,7 @@ export function RuleDrawer({
                 nodes: [
                   {
                     node_id: defaultEgress,
-                    port: '',
+                    port: allocRandPort(defaultEgress),
                     outbound_ip: prefill?.egress_outbound_ip ?? '',
                     enabled: true,
                   },
@@ -537,7 +593,9 @@ export function RuleDrawer({
       setTargets(
         prefill?.targets && prefill.targets.length > 0
           ? prefill.targets
-          : [{ host: '', port: 443, enabled: true }],
+          : startBlankCanvas
+            ? []
+            : [{ host: '', port: 443, enabled: true }],
       );
       setLbStrategy('failover');
       setPpSend('off');
@@ -744,6 +802,10 @@ export function RuleDrawer({
     setSkipIxExit(nextSkip);
     setError(null);
     if (nextSkip) {
+      setExitHops([]);
+      return;
+    }
+    if (editorView === 'canvas') {
       setExitHops([]);
       return;
     }
@@ -986,14 +1048,16 @@ export function RuleDrawer({
     const nextEntries: HopDraft[] =
       filteredEntries.length > 0
         ? filteredEntries
-        : [
-            {
-              node_id: validEntryPool[0]?.id ?? 0,
-              port: '',
-              outbound_ip: '',
-              enabled: true,
-            },
-          ];
+        : editorView === 'canvas'
+          ? []
+          : [
+              {
+                node_id: validEntryPool[0]?.id ?? 0,
+                port: '',
+                outbound_ip: '',
+                enabled: true,
+              },
+            ];
     setEntryHops(nextEntries);
 
     if (nextMode === 'ix_chain' && !skipIxExit) {
@@ -1019,14 +1083,16 @@ export function RuleDrawer({
       setExitHops(
         keptExits.length > 0
           ? keptExits
-          : [
-              {
-                node_id: validExitPool[0]?.id ?? 0,
-                port: '',
-                outbound_ip: '',
-                enabled: true,
-              },
-            ],
+          : editorView === 'canvas'
+            ? []
+            : [
+                {
+                  node_id: validExitPool[0]?.id ?? 0,
+                  port: '',
+                  outbound_ip: '',
+                  enabled: true,
+                },
+              ],
       );
     } else {
       setExitHops([]);
@@ -1348,6 +1414,191 @@ export function RuleDrawer({
     return segs;
   }, [entryHops, exitHops, skipIxExit, ixLbStrategy, ixProxyProtocol, egressStages, targets, lbStrategy, ppSend, protocol, mode, nodeMap]);
 
+  useEffect(() => {
+    if (!open || editorView !== 'canvas') return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, editorView, onClose]);
+
+  const switchEditorView = (next: 'canvas' | 'form') => {
+    setEditorView(next);
+    localStorage.setItem('rd_rule_editor_view', next);
+    if (next === 'form') {
+      if (entryHops.length === 0) {
+        setEntryHops([{ node_id: 0, port: '', outbound_ip: '', enabled: true }]);
+      }
+      if (mode === 'ix_chain' && !skipIxExit && exitHops.length === 0) {
+        setExitHops([{ node_id: 0, port: '', outbound_ip: '', enabled: true }]);
+      }
+      if (targets.length === 0) {
+        setTargets([{ host: '', port: 443, enabled: true }]);
+      }
+    }
+  };
+
+  if (open && editorView === 'canvas') {
+    return (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5"
+        role="dialog"
+        aria-modal="true"
+        aria-label={editing ? `编辑规则 · ${editing.name}` : '新建转发规则'}
+      >
+        <div className="fixed inset-0 rd-scrim" onClick={onClose} />
+        <div className="rd-dialog relative z-10 flex max-h-[93vh] w-full max-w-[1380px] flex-col overflow-hidden">
+          {/* Workspace Masthead */}
+          <div
+            style={{ borderColor: 'var(--border)' }}
+            className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-3.5"
+          >
+            <div className="min-w-0">
+              <div className="rd-kicker mb-1 text-[9.5px]">
+                <StatusLed tone="accent" />
+                <span>RULE PIPELINE COMPOSER</span>
+              </div>
+              <h2 className="truncate text-[16.5px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+                {editing ? `编辑规则 · ${editing.name}` : '新建转发规则'}
+              </h2>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="rd-seg" role="tablist" aria-label="规则编辑模式切换">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected
+                  data-active={true}
+                  onClick={() => switchEditorView('canvas')}
+                  className="rd-seg-btn"
+                >
+                  <Network className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  画布拖拽编排
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={false}
+                  data-active={false}
+                  onClick={() => switchEditorView('form')}
+                  className="rd-seg-btn"
+                >
+                  <List className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  传统表单
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭窗口"
+                title="关闭 (Esc)"
+                className="rd-btn-icon"
+              >
+                <X className="h-4 w-4" strokeWidth={1.75} />
+              </button>
+            </div>
+          </div>
+
+          {/* Scrollable Canvas Body */}
+          <form
+            id="rule-canvas-form"
+            onSubmit={handleSubmit}
+            className="flex-1 overflow-y-auto p-3.5 sm:p-4 space-y-3"
+          >
+            {error && (
+              <div
+                style={{
+                  backgroundColor: 'var(--err-soft)',
+                  color: 'var(--err-soft-fg)',
+                  borderColor: 'color-mix(in srgb, var(--err) 40%, transparent)',
+                }}
+                className="flex items-center gap-2 rounded-[var(--r-md)] border px-3.5 py-2 text-[12.5px]"
+              >
+                <StatusLed tone="err" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            <RuleCanvasComposer
+              editing={editing}
+              nodes={nodes}
+              rules={rules}
+              name={name}
+              onNameChange={setName}
+              enabled={enabled}
+              onEnabledChange={setEnabled}
+              mode={mode}
+              onModeChange={handleModeChange}
+              skipIxExit={skipIxExit}
+              onToggleSkipIxExit={handleToggleSkipIxExit}
+              protocol={protocol}
+              onProtocolChange={setProtocol}
+              ruleGroup={ruleGroup}
+              onRuleGroupChange={setRuleGroup}
+              targetCountry={targetCountry}
+              onSelectCountryPreset={handleSelectCountryPreset}
+              remark={remark}
+              onRemarkChange={setRemark}
+              entryHops={entryHops}
+              onEntryHopsChange={handleEntryHopsChange}
+              exitHops={exitHops}
+              onExitHopsChange={setExitHops}
+              ixLbStrategy={ixLbStrategy}
+              onIxLbStrategyChange={setIxLbStrategy}
+              ixProxyProtocol={ixProxyProtocol}
+              onIxProxyProtocolChange={setIxProxyProtocol}
+              egressStages={egressStages}
+              onEgressStagesChange={setEgressStages}
+              targets={targets}
+              onTargetsChange={setTargets}
+              lbStrategy={lbStrategy}
+              onLbStrategyChange={setLbStrategy}
+              ppSend={ppSend}
+              onPpSendChange={setPpSend}
+              hasEntryRoleInRule={hasEntryRoleInRule}
+              allowedPairedExitIds={allowedPairedExitIds}
+              primaryEntryIdForPairs={primaryEntryIdForPairs}
+              editingEntryIds={editingEntryIds}
+              editingExitIds={editingExitIds}
+              outdatedSmartNodes={outdatedSmartNodes}
+              onOpenIxPairs={onOpenIxPairs}
+              onCanvasNotice={onNotify}
+            />
+          </form>
+
+          {/* Workspace Footer */}
+          <div
+            style={{
+              borderColor: 'var(--border)',
+              background: 'color-mix(in srgb, var(--bg-surface-solid) 94%, var(--bg-canvas))',
+            }}
+            className="flex flex-wrap items-center justify-between gap-2.5 border-t px-5 py-3"
+          >
+            <span className="text-[11.5px] text-[var(--text-muted)]">
+              拖入画布默认自动分配节点范围内随机空闲端口，点选节点卡片可随时手工修改
+            </span>
+            <div className="flex items-center gap-2.5">
+              <button type="button" className="rd-btn-secondary" onClick={onClose}>
+                取消
+              </button>
+              <button
+                type="submit"
+                form="rule-canvas-form"
+                className="rd-btn-primary"
+                disabled={saving}
+              >
+                {saving ? '下发中...' : editing ? '保存并同步节点' : '创建并下发'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <Drawer
       open={open}
@@ -1371,6 +1622,35 @@ export function RuleDrawer({
       }
     >
       <form id="rule-form" onSubmit={handleSubmit} className="space-y-5">
+        <div className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--border)] bg-[var(--bg-muted)] px-3 py-2">
+          <span className="text-[12px] text-[var(--text-secondary)]">
+            编排方式（草稿数据实时双向同步）
+          </span>
+          <div className="rd-seg" role="tablist" aria-label="规则编辑模式切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={false}
+              data-active={false}
+              onClick={() => switchEditorView('canvas')}
+              className="rd-seg-btn !h-6 !px-2 !text-[11.5px]"
+            >
+              <Network className="h-3 w-3" strokeWidth={1.75} />
+              画布拖拽
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected
+              data-active={true}
+              onClick={() => switchEditorView('form')}
+              className="rd-seg-btn !h-6 !px-2 !text-[11.5px]"
+            >
+              <List className="h-3 w-3" strokeWidth={1.75} />
+              传统表单
+            </button>
+          </div>
+        </div>
         {error && (
           <div
             style={{
