@@ -76,9 +76,11 @@ import {
 import { nodeMatchesQuery } from '../utils/search';
 import {
   NODE_SORT_OPTIONS,
+  type NodeDisplaySection,
+  type NodeSectionKey,
   type NodeSortKey,
-  groupNodesByRole,
-  sortNodes,
+  groupNodesWithOfflinePinned,
+  sortNodesPinOffline,
 } from '../utils/nodeGroups';
 import {
   BackToTopButton,
@@ -159,7 +161,9 @@ export function NodesPage({
     }
     return 'name';
   });
-  const [collapsedRoles, setCollapsedRoles] = useState<Set<NodeRole>>(() => new Set());
+  const [collapsedSections, setCollapsedSections] = useState<Set<NodeSectionKey>>(
+    () => new Set(),
+  );
   const [viewMode, setViewMode] = useState<'table' | 'cards'>(() => {
     const saved = localStorage.getItem('rd_nodes_view');
     return saved === 'cards' ? 'cards' : 'table';
@@ -205,11 +209,11 @@ export function NodesPage({
     localStorage.setItem('rd_nodes_sort', next);
   };
 
-  const toggleRoleCollapsed = (role: NodeRole) => {
-    setCollapsedRoles((prev) => {
+  const toggleSectionCollapsed = (key: NodeSectionKey) => {
+    setCollapsedSections((prev) => {
       const next = new Set(prev);
-      if (next.has(role)) next.delete(role);
-      else next.add(role);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   };
@@ -468,11 +472,11 @@ export function NodesPage({
       if (!nodeMatchesQuery(n, query)) return false;
       return true;
     });
-    return sortNodes(matched, sortKey, nodeRateMap);
+    return sortNodesPinOffline(matched, sortKey, nodeRateMap);
   }, [nodes, roleFilter, statusFilter, query, sortKey, nodeRateMap]);
 
-  const roleSections = useMemo(
-    () => groupNodesByRole(filtered, sortKey, nodeRateMap),
+  const displaySections = useMemo(
+    () => groupNodesWithOfflinePinned(filtered, sortKey, nodeRateMap),
     [filtered, sortKey, nodeRateMap],
   );
   const showRoleGroups = roleFilter === 'all';
@@ -655,12 +659,45 @@ export function NodesPage({
               </div>
             </div>
 
-            {/* Secondary row: Role tabs + match summary */}
+            {/* Secondary row: Role tabs + dedicated Offline tab + match summary */}
             <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
               <div className="rd-seg flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoleFilter('all');
+                    setStatusFilter('all');
+                  }}
+                  data-active={roleFilter === 'all' && statusFilter !== 'offline'}
+                  className="rd-seg-btn"
+                >
+                  全部 ({nodes.length})
+                </button>
+                {(offlineNodesCount > 0 || statusFilter === 'offline') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRoleFilter('all');
+                      setStatusFilter('offline');
+                    }}
+                    data-active={roleFilter === 'all' && statusFilter === 'offline'}
+                    style={
+                      offlineNodesCount > 0
+                        ? { color: 'var(--err-soft-fg)' }
+                        : undefined
+                    }
+                    className="rd-seg-btn"
+                  >
+                    <StatusLed
+                      tone={offlineNodesCount > 0 ? 'err' : 'idle'}
+                      pulse={offlineNodesCount > 0}
+                      className="!h-[6px] !w-[6px]"
+                    />
+                    离线节点 ({offlineNodesCount})
+                  </button>
+                )}
                 {(
                   [
-                    { key: 'all', label: `全部 (${nodes.length})` },
                     {
                       key: 'entry',
                       label: `前置入口 (${nodes.filter((n) => n.role === 'entry').length})`,
@@ -692,7 +729,12 @@ export function NodesPage({
                     <button
                       key={tab.key}
                       type="button"
-                      onClick={() => setRoleFilter(tab.key)}
+                      onClick={() => {
+                        setRoleFilter(tab.key);
+                        if (statusFilter === 'offline') {
+                          setStatusFilter('all');
+                        }
+                      }}
                       data-active={active}
                       className="rd-seg-btn"
                     >
@@ -752,17 +794,40 @@ export function NodesPage({
       ) : viewMode === 'cards' ? (
         <div className="space-y-5">
           {(showRoleGroups
-            ? roleSections
-            : [{ role: roleFilter as NodeRole, label: roleLabel(roleFilter as NodeRole), hint: '', items: filtered, onlineCount: filtered.filter((n) => n.online).length }]
+            ? displaySections
+            : ([
+                {
+                  key: roleFilter as NodeRole,
+                  role: roleFilter as NodeRole,
+                  isOfflineGroup: false,
+                  label: roleLabel(roleFilter as NodeRole),
+                  hint: '',
+                  items: filtered,
+                  onlineCount: filtered.filter((n) => n.online).length,
+                },
+              ] as NodeDisplaySection[])
           ).map((section) => {
-            const collapsed = showRoleGroups && collapsedRoles.has(section.role);
+            const collapsed = showRoleGroups && collapsedSections.has(section.key);
+            const isOfflineSec = Boolean(section.isOfflineGroup);
             return (
-              <section key={section.role} className="space-y-2.5">
+              <section key={section.key} className="space-y-2.5">
                 {showRoleGroups && (
-                  <div className="rd-well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2">
+                  <div
+                    style={
+                      isOfflineSec
+                        ? {
+                            backgroundColor: 'var(--err-soft)',
+                            borderColor: 'color-mix(in srgb, var(--err) 38%, var(--border))',
+                          }
+                        : undefined
+                    }
+                    className={`rd-well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 ${
+                      isOfflineSec ? 'border' : ''
+                    }`}
+                  >
                     <button
                       type="button"
-                      onClick={() => toggleRoleCollapsed(section.role)}
+                      onClick={() => toggleSectionCollapsed(section.key)}
                       className="flex min-w-0 items-center gap-2 text-left cursor-pointer"
                     >
                       {collapsed ? (
@@ -770,22 +835,56 @@ export function NodesPage({
                       ) : (
                         <ChevronDown className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
                       )}
-                      <Badge tone={roleBadgeTone(section.role)}>{section.label}</Badge>
-                      <span className="truncate text-[12px] text-[var(--text-muted)]">
+                      {isOfflineSec ? (
+                        <Badge tone="err">
+                          <StatusLed tone="err" pulse className="!h-[5px] !w-[5px]" />
+                          {section.label}
+                        </Badge>
+                      ) : (
+                        <Badge tone={roleBadgeTone(section.role!)}>{section.label}</Badge>
+                      )}
+                      <span
+                        className="truncate text-[12px]"
+                        style={{
+                          color: isOfflineSec ? 'var(--err-soft-fg)' : 'var(--text-muted)',
+                        }}
+                      >
                         {section.hint}
                       </span>
                     </button>
                     <div className="flex items-center gap-2.5 text-[12px]">
-                      <span className="font-mono tabular text-[var(--text-secondary)]">
-                        在线 {section.onlineCount} / {section.items.length} 台
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setRoleFilter(section.role)}
-                        className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                      <span
+                        className="font-mono tabular"
+                        style={{
+                          color: isOfflineSec ? 'var(--err-soft-fg)' : 'var(--text-secondary)',
+                        }}
                       >
-                        仅看此类
-                      </button>
+                        {isOfflineSec
+                          ? `共 ${section.items.length} 台离线`
+                          : `在线 ${section.onlineCount} / ${section.items.length} 台`}
+                      </span>
+                      {isOfflineSec ? (
+                        statusFilter !== 'offline' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRoleFilter('all');
+                              setStatusFilter('offline');
+                            }}
+                            className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--err-soft-fg)] hover:bg-[var(--err-soft)] cursor-pointer"
+                          >
+                            仅看离线
+                          </button>
+                        )
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setRoleFilter(section.role!)}
+                          className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                        >
+                          仅看此类
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -1274,19 +1373,36 @@ export function NodesPage({
             </thead>
             <tbody className="text-[13px]">
               {(showRoleGroups
-                ? roleSections
-                : [{ role: roleFilter as NodeRole, label: roleLabel(roleFilter as NodeRole), hint: '', items: filtered, onlineCount: filtered.filter((n) => n.online).length }]
+                ? displaySections
+                : ([
+                    {
+                      key: roleFilter as NodeRole,
+                      role: roleFilter as NodeRole,
+                      isOfflineGroup: false,
+                      label: roleLabel(roleFilter as NodeRole),
+                      hint: '',
+                      items: filtered,
+                      onlineCount: filtered.filter((n) => n.online).length,
+                    },
+                  ] as NodeDisplaySection[])
               ).map((section) => {
-                const collapsed = showRoleGroups && collapsedRoles.has(section.role);
+                const collapsed = showRoleGroups && collapsedSections.has(section.key);
+                const isOfflineSec = Boolean(section.isOfflineGroup);
                 return (
-                  <Fragment key={section.role}>
+                  <Fragment key={section.key}>
                     {showRoleGroups && (
-                      <tr style={{ backgroundColor: 'var(--bg-muted)' }}>
+                      <tr
+                        style={{
+                          backgroundColor: isOfflineSec
+                            ? 'var(--err-soft)'
+                            : 'var(--bg-muted)',
+                        }}
+                      >
                         <td colSpan={7} className="px-4 py-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <button
                               type="button"
-                              onClick={() => toggleRoleCollapsed(section.role)}
+                              onClick={() => toggleSectionCollapsed(section.key)}
                               className="flex min-w-0 items-center gap-2 text-left cursor-pointer"
                             >
                               {collapsed ? (
@@ -1294,24 +1410,62 @@ export function NodesPage({
                               ) : (
                                 <ChevronDown className="h-4 w-4 shrink-0 text-[var(--text-secondary)]" strokeWidth={1.75} />
                               )}
-                              <Badge tone={roleBadgeTone(section.role)}>
-                                {section.label}
-                              </Badge>
-                              <span className="truncate text-[12px] text-[var(--text-muted)]">
+                              {isOfflineSec ? (
+                                <Badge tone="err">
+                                  <StatusLed tone="err" pulse className="!h-[5px] !w-[5px]" />
+                                  {section.label}
+                                </Badge>
+                              ) : (
+                                <Badge tone={roleBadgeTone(section.role!)}>
+                                  {section.label}
+                                </Badge>
+                              )}
+                              <span
+                                className="truncate text-[12px]"
+                                style={{
+                                  color: isOfflineSec
+                                    ? 'var(--err-soft-fg)'
+                                    : 'var(--text-muted)',
+                                }}
+                              >
                                 {section.hint}
                               </span>
                             </button>
                             <div className="flex items-center gap-2.5 text-[12px]">
-                              <span className="font-mono tabular text-[var(--text-secondary)]">
-                                在线 {section.onlineCount} / {section.items.length} 台
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => setRoleFilter(section.role)}
-                                className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                              <span
+                                className="font-mono tabular"
+                                style={{
+                                  color: isOfflineSec
+                                    ? 'var(--err-soft-fg)'
+                                    : 'var(--text-secondary)',
+                                }}
                               >
-                                仅看此类
-                              </button>
+                                {isOfflineSec
+                                  ? `共 ${section.items.length} 台离线`
+                                  : `在线 ${section.onlineCount} / ${section.items.length} 台`}
+                              </span>
+                              {isOfflineSec ? (
+                                statusFilter !== 'offline' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setRoleFilter('all');
+                                      setStatusFilter('offline');
+                                    }}
+                                    className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--err-soft-fg)] hover:bg-[var(--err-soft)] cursor-pointer"
+                                  >
+                                    仅看离线
+                                  </button>
+                                )
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setRoleFilter(section.role!)}
+                                  className="rounded-[var(--r-xs)] px-1.5 py-0.5 text-[11.5px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                                >
+                                  仅看此类
+                                </button>
+                              )}
                             </div>
                           </div>
                         </td>

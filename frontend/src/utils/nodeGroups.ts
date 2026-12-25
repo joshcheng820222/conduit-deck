@@ -91,6 +91,18 @@ export interface NodeRoleSection {
   onlineCount: number;
 }
 
+export type NodeSectionKey = 'offline' | NodeRole;
+
+export interface NodeDisplaySection {
+  key: NodeSectionKey;
+  role?: NodeRole;
+  isOfflineGroup?: boolean;
+  label: string;
+  hint: string;
+  items: NodeView[];
+  onlineCount: number;
+}
+
 export function groupNodesByRole(
   nodes: readonly NodeView[],
   sortKey: NodeSortKey = 'name',
@@ -122,5 +134,75 @@ export function groupNodesByRole(
       onlineCount: sorted.filter((n) => n.online).length,
     });
   }
+  return sections;
+}
+
+/**
+ * Pin offline nodes to the top of a flat node list while preserving the active
+ * sort order within offline and online subsets (skipped only when user
+ * explicitly chose `online_name`).
+ */
+export function sortNodesPinOffline(
+  nodes: readonly NodeView[],
+  sortKey: NodeSortKey = 'name',
+  rateMap?: Map<number, NodeLiveRate>,
+): NodeView[] {
+  if (sortKey === 'online_name') {
+    return sortNodes(nodes, sortKey, rateMap);
+  }
+  const offline = sortNodes(
+    nodes.filter((n) => !n.online),
+    sortKey,
+    rateMap,
+  );
+  const online = sortNodes(
+    nodes.filter((n) => n.online),
+    sortKey,
+    rateMap,
+  );
+  return [...offline, ...online];
+}
+
+/**
+ * Group nodes for the "全部" view: extracts any offline nodes into a dedicated
+ * pinned top alert section ("离线节点"), followed by online nodes grouped by
+ * role order (`entry → exit → relay → egress → landing → overseas_direct`).
+ */
+export function groupNodesWithOfflinePinned(
+  nodes: readonly NodeView[],
+  sortKey: NodeSortKey = 'name',
+  rateMap?: Map<number, NodeLiveRate>,
+): NodeDisplaySection[] {
+  const offline: NodeView[] = [];
+  const online: NodeView[] = [];
+  for (const n of nodes) {
+    if (n.online) online.push(n);
+    else offline.push(n);
+  }
+
+  const sections: NodeDisplaySection[] = [];
+  if (offline.length > 0) {
+    sections.push({
+      key: 'offline',
+      isOfflineGroup: true,
+      label: '离线节点',
+      hint: '心跳超时或服务未运行，已置顶展示以便第一时间排查',
+      items: sortNodes(offline, sortKey, rateMap),
+      onlineCount: 0,
+    });
+  }
+
+  for (const roleSec of groupNodesByRole(online, sortKey, rateMap)) {
+    sections.push({
+      key: roleSec.role,
+      role: roleSec.role,
+      isOfflineGroup: false,
+      label: roleSec.label,
+      hint: roleSec.hint,
+      items: roleSec.items,
+      onlineCount: roleSec.onlineCount,
+    });
+  }
+
   return sections;
 }

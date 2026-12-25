@@ -82,3 +82,50 @@ test('sortNodes supports name (default), online_name, rate, rules, and id modes 
     [2, 5, 10],
   );
 });
+
+test('groupNodesWithOfflinePinned pins offline nodes into a dedicated top section without duplicating them', () => {
+  const nodes = [
+    mkNode(1, 'Landing-SG-2', 'landing', true),
+    mkNode(2, 'Landing-JP-1', 'landing', false),
+    mkNode(3, 'Entry-SZ-1', 'entry', true),
+    mkNode(4, 'Entry-GZ-1', 'entry', false),
+    mkNode(5, 'IX-HK-1', 'exit', true),
+  ];
+
+  const sections = ng.groupNodesWithOfflinePinned(nodes, 'name');
+  assert.deepEqual(
+    sections.map((s) => s.key),
+    ['offline', 'entry', 'exit', 'landing'],
+  );
+  assert.equal(sections[0].isOfflineGroup, true);
+  assert.deepEqual(
+    sections[0].items.map((n) => n.name),
+    ['Entry-GZ-1', 'Landing-JP-1'],
+  );
+  // Online role sections must NOT duplicate offline nodes
+  assert.deepEqual(
+    sections[1].items.map((n) => n.name),
+    ['Entry-SZ-1'],
+  );
+  assert.deepEqual(
+    sections[3].items.map((n) => n.name),
+    ['Landing-SG-2'],
+  );
+
+  // When all nodes are online, no offline section is emitted
+  const allOnline = ng.groupNodesWithOfflinePinned(
+    nodes.filter((n) => n.online),
+    'name',
+  );
+  assert.deepEqual(
+    allOnline.map((s) => s.key),
+    ['entry', 'exit', 'landing'],
+  );
+
+  // Single-role flat list also pins offline nodes first (except in explicit online_name mode)
+  const pinnedFlat = ng.sortNodesPinOffline(nodes, 'name');
+  assert.deepEqual(
+    pinnedFlat.slice(0, 2).map((n) => n.name),
+    ['Entry-GZ-1', 'Landing-JP-1'],
+  );
+});
