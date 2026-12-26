@@ -121,6 +121,12 @@ interface WirePath {
   stroke: string;
 }
 
+const PROTOCOL_OPTIONS: { value: Protocol; label: string }[] = [
+  { value: 'tcp_udp', label: 'TCP + UDP' },
+  { value: 'tcp', label: '仅 TCP' },
+  { value: 'udp', label: '仅 UDP' },
+];
+
 const LB_OPTIONS: { value: LoadBalanceStrategy; label: string }[] = [
   { value: 'failover', label: '故障转移' },
   { value: 'round_robin', label: '轮询均衡' },
@@ -1188,9 +1194,11 @@ export function RuleCanvasComposer({
           value={protocol}
           onChange={(e) => onProtocolChange(e.target.value as Protocol)}
         >
-          <option value="tcp+udp">TCP + UDP</option>
-          <option value="tcp">仅 TCP</option>
-          <option value="udp">仅 UDP</option>
+          {PROTOCOL_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
         </select>
 
         <select
