@@ -5,14 +5,15 @@ use std::str::FromStr;
 use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
     filter_displayable_interfaces, infer_country_from_text, normalize_node_country,
-    BlockedProtocol, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
-    LandingProtocolSummary, ListenerError, LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole,
-    NodeTcpState, Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage,
-    RuleMode, RuleTarget, TcpTuningConfig, TrafficCountMode, TrafficQuotaCycle,
+    BlockedProtocol, EdgeRegion, EdgeSite, EdgeTlsCert, ForwardRule, IpStack, IxNodePair,
+    LandingProtocolDeploySpec, LandingProtocolSummary, ListenerError, LoadBalanceStrategy, Node,
+    NodeInterfaceInfo, NodeRole, NodeTcpState, Protocol, ProxyProtocolVersion, RuleGroup,
+    RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, TcpTuningConfig, TrafficCountMode,
+    TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
-    CreateNodeRequest, CreateRuleRequest, McpSettingsView, NodeRuntimeView, NodeStatusReport,
-    NodeView, SiteSettingsView, TelegramLogEntry, TrafficDelta,
+    CreateNodeRequest, CreateRuleRequest, EdgeSiteTrafficDelta, McpSettingsView, NodeEdgeStatus,
+    NodeRuntimeView, NodeStatusReport, NodeView, SiteSettingsView, TelegramLogEntry, TrafficDelta,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
@@ -98,7 +99,8 @@ const NODE_SELECT_COLS: &str = "id, name, role, ip_stack, token, public_ip, priv
     port_range, remark, is_po_intranet, proxy_protocol, proxy_host, proxy_port, \
     proxy_username, proxy_password, disable_terminal, traffic_quota_cycle, traffic_limit_bytes, \
     traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, \
-    landing_desired_protocols_json, tcp_tuning_json, created_at";
+    landing_desired_protocols_json, tcp_tuning_json, edge_enabled, edge_region, edge_http_port, \
+    edge_https_port, created_at";
 
 const RULE_SELECT_COLS: &str = "id, name, enabled, mode, protocol, entry_node_id, listen_port, entry_outbound_ip, \
     exit_node_id, ix_port, exit_outbound_ip, egress_node_id, egress_port, egress_outbound_ip, \
@@ -215,6 +217,10 @@ impl Db {
                 blocked_protocols_json TEXT NOT NULL DEFAULT '[]',
                 landing_desired_protocols_json TEXT NOT NULL DEFAULT '[]',
                 tcp_tuning_json TEXT NOT NULL DEFAULT '',
+                edge_enabled INTEGER NOT NULL DEFAULT 0,
+                edge_region TEXT,
+                edge_http_port INTEGER NOT NULL DEFAULT 80,
+                edge_https_port INTEGER NOT NULL DEFAULT 443,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             "#,
@@ -276,7 +282,8 @@ impl Db {
                 terminal_disabled INTEGER NOT NULL DEFAULT 0,
                 applied_revision INTEGER,
                 landing_protocols_json TEXT NOT NULL DEFAULT '[]',
-                tcp_state_json TEXT NOT NULL DEFAULT ''
+                tcp_state_json TEXT NOT NULL DEFAULT '',
+                edge_status_json TEXT NOT NULL DEFAULT ''
             );
             "#,
         )
@@ -326,6 +333,13 @@ impl Db {
         if !col_names.contains("tcp_state_json") {
             sqlx::query(
                 "ALTER TABLE node_runtime_status ADD COLUMN tcp_state_json TEXT NOT NULL DEFAULT ''",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+        if !col_names.contains("edge_status_json") {
+            sqlx::query(
+                "ALTER TABLE node_runtime_status ADD COLUMN edge_status_json TEXT NOT NULL DEFAULT ''",
             )
             .execute(&self.pool)
             .await?;
@@ -402,6 +416,22 @@ impl Db {
             (
                 "tcp_tuning_json",
                 "ALTER TABLE nodes ADD COLUMN tcp_tuning_json TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "edge_enabled",
+                "ALTER TABLE nodes ADD COLUMN edge_enabled INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "edge_region",
+                "ALTER TABLE nodes ADD COLUMN edge_region TEXT",
+            ),
+            (
+                "edge_http_port",
+                "ALTER TABLE nodes ADD COLUMN edge_http_port INTEGER NOT NULL DEFAULT 80",
+            ),
+            (
+                "edge_https_port",
+                "ALTER TABLE nodes ADD COLUMN edge_https_port INTEGER NOT NULL DEFAULT 443",
             ),
         ] {
             if !node_col_names.contains(col) {
@@ -687,6 +717,64 @@ impl Db {
         .execute(&self.pool)
         .await?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS edge_certs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain TEXT NOT NULL UNIQUE,
+                dns_provider TEXT NOT NULL DEFAULT 'dns_cf',
+                cert_pem TEXT NOT NULL DEFAULT '',
+                key_pem TEXT NOT NULL DEFAULT '',
+                not_after TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS edge_sites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                domains_json TEXT NOT NULL DEFAULT '[]',
+                regions_json TEXT NOT NULL DEFAULT '[]',
+                origin_url TEXT NOT NULL,
+                origin_node_id INTEGER REFERENCES nodes(id) ON DELETE SET NULL,
+                origin_host_header TEXT NOT NULL DEFAULT '',
+                preserve_host INTEGER NOT NULL DEFAULT 0,
+                origin_insecure_tls INTEGER NOT NULL DEFAULT 0,
+                enable_https INTEGER NOT NULL DEFAULT 1,
+                force_https INTEGER NOT NULL DEFAULT 1,
+                enable_websocket INTEGER NOT NULL DEFAULT 1,
+                basic_auth_enabled INTEGER NOT NULL DEFAULT 0,
+                basic_auth_user TEXT NOT NULL DEFAULT '',
+                basic_auth_pass TEXT NOT NULL DEFAULT '',
+                dns_sync_enabled INTEGER NOT NULL DEFAULT 0,
+                dns_sync_status TEXT NOT NULL DEFAULT 'off',
+                dns_last_error TEXT NOT NULL DEFAULT '',
+                dns_synced_ips_json TEXT NOT NULL DEFAULT '[]',
+                cert_id INTEGER REFERENCES edge_certs(id) ON DELETE SET NULL,
+                requests_total INTEGER NOT NULL DEFAULT 0,
+                bytes_in_total INTEGER NOT NULL DEFAULT 0,
+                bytes_out_total INTEGER NOT NULL DEFAULT 0,
+                status_2xx_total INTEGER NOT NULL DEFAULT 0,
+                status_4xx_total INTEGER NOT NULL DEFAULT 0,
+                status_5xx_total INTEGER NOT NULL DEFAULT 0,
+                remark TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
         Ok(())
     }
 
@@ -761,11 +849,23 @@ impl Db {
             .as_ref()
             .and_then(|cfg| serde_json::to_string(cfg).ok())
             .unwrap_or_default();
+        let edge_http_port = if req.edge_http_port == 0 {
+            80
+        } else {
+            req.edge_http_port
+        };
+        let edge_https_port = if req.edge_https_port == 0 {
+            443
+        } else {
+            req.edge_https_port
+        };
+        let edge_region_str = req.edge_region.map(|r| r.as_str().to_string());
         let res = sqlx::query(
             "INSERT INTO nodes (name, role, ip_stack, token, public_ip, private_ip, region, country, line_tag, port_range, remark, \
              is_po_intranet, proxy_protocol, proxy_host, proxy_port, proxy_username, proxy_password, disable_terminal, \
-             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, landing_desired_protocols_json, tcp_tuning_json) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             traffic_quota_cycle, traffic_limit_bytes, traffic_count_mode, traffic_reset_day, traffic_reset_month, blocked_protocols_json, landing_desired_protocols_json, tcp_tuning_json, \
+             edge_enabled, edge_region, edge_http_port, edge_https_port) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(req.name.trim())
         .bind(req.role.as_str())
@@ -793,6 +893,10 @@ impl Db {
         .bind(&blocked_json)
         .bind(&desired_json)
         .bind(&tcp_tuning_json)
+        .bind(if req.edge_enabled { 1i64 } else { 0i64 })
+        .bind(edge_region_str.as_deref())
+        .bind(edge_http_port as i64)
+        .bind(edge_https_port as i64)
         .execute(&self.pool)
         .await?;
         let id = res.last_insert_rowid();
@@ -815,12 +919,24 @@ impl Db {
             .as_ref()
             .and_then(|cfg| serde_json::to_string(cfg).ok())
             .unwrap_or_default();
+        let edge_http_port = if node.edge_http_port == 0 {
+            80
+        } else {
+            node.edge_http_port
+        };
+        let edge_https_port = if node.edge_https_port == 0 {
+            443
+        } else {
+            node.edge_https_port
+        };
+        let edge_region_str = node.edge_region.map(|r| r.as_str().to_string());
         let res = sqlx::query(
             "UPDATE nodes SET name = ?, role = ?, ip_stack = ?, public_ip = ?, private_ip = ?, region = ?, country = ?, line_tag = ?, \
              port_range = ?, remark = ?, is_po_intranet = ?, proxy_protocol = ?, proxy_host = ?, proxy_port = ?, \
              proxy_username = ?, proxy_password = ?, disable_terminal = ?, \
              traffic_quota_cycle = ?, traffic_limit_bytes = ?, traffic_count_mode = ?, \
-             traffic_reset_day = ?, traffic_reset_month = ?, blocked_protocols_json = ?, landing_desired_protocols_json = ?, tcp_tuning_json = ? WHERE id = ?",
+             traffic_reset_day = ?, traffic_reset_month = ?, blocked_protocols_json = ?, landing_desired_protocols_json = ?, tcp_tuning_json = ?, \
+             edge_enabled = ?, edge_region = ?, edge_http_port = ?, edge_https_port = ? WHERE id = ?",
         )
         .bind(&node.name)
         .bind(node.role.as_str())
@@ -847,6 +963,10 @@ impl Db {
         .bind(&blocked_json)
         .bind(&desired_json)
         .bind(&tcp_tuning_json)
+        .bind(if node.edge_enabled { 1i64 } else { 0i64 })
+        .bind(edge_region_str.as_deref())
+        .bind(edge_http_port as i64)
+        .bind(edge_https_port as i64)
         .bind(node.id)
         .execute(&self.pool)
         .await?;
@@ -865,6 +985,30 @@ impl Db {
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_node_edge_config(
+        &self,
+        id: i64,
+        edge_enabled: bool,
+        edge_region: Option<EdgeRegion>,
+        edge_http_port: u16,
+        edge_https_port: u16,
+    ) -> Result<bool, sqlx::Error> {
+        let http_port = if edge_http_port == 0 { 80 } else { edge_http_port };
+        let https_port = if edge_https_port == 0 { 443 } else { edge_https_port };
+        let region_str = edge_region.map(|r| r.as_str().to_string());
+        let res = sqlx::query(
+            "UPDATE nodes SET edge_enabled = ?, edge_region = ?, edge_http_port = ?, edge_https_port = ? WHERE id = ?",
+        )
+        .bind(if edge_enabled { 1i64 } else { 0i64 })
+        .bind(region_str.as_deref())
+        .bind(http_port as i64)
+        .bind(https_port as i64)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -1306,12 +1450,21 @@ impl Db {
             .as_ref()
             .and_then(|s| serde_json::to_string(s).ok())
             .unwrap_or_default();
+        let edge_status_json = report
+            .edge_status
+            .as_ref()
+            .map(|st| {
+                let mut stripped = st.clone();
+                stripped.site_deltas.clear();
+                serde_json::to_string(&stripped).unwrap_or_default()
+            })
+            .unwrap_or_default();
 
         sqlx::query(
             r#"
             INSERT INTO node_runtime_status
-                (node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, uptime_secs, interfaces_json, listener_errors_json, occupied_tcp_ports_json, occupied_udp_ports_json, terminal_disabled, applied_revision, landing_protocols_json, tcp_state_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, uptime_secs, interfaces_json, listener_errors_json, occupied_tcp_ports_json, occupied_udp_ports_json, terminal_disabled, applied_revision, landing_protocols_json, tcp_state_json, edge_status_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(node_id) DO UPDATE SET
                 last_seen = excluded.last_seen,
                 node_version = excluded.node_version,
@@ -1329,7 +1482,8 @@ impl Db {
                 tcp_state_json = CASE
                     WHEN excluded.tcp_state_json != '' THEN excluded.tcp_state_json
                     ELSE node_runtime_status.tcp_state_json
-                END
+                END,
+                edge_status_json = excluded.edge_status_json
             "#,
         )
         .bind(node_id)
@@ -1347,8 +1501,15 @@ impl Db {
         .bind(report.applied_revision.map(|r| r as i64))
         .bind(&landing_json)
         .bind(&tcp_state_json)
+        .bind(&edge_status_json)
         .execute(&self.pool)
         .await?;
+
+        if let Some(edge_status) = report.edge_status.as_ref() {
+            if !edge_status.site_deltas.is_empty() {
+                self.record_edge_site_deltas(&edge_status.site_deltas).await?;
+            }
+        }
 
         Ok(())
     }
@@ -1663,7 +1824,7 @@ impl Db {
         }
         let status_rows = sqlx::query(
             "SELECT node_id, last_seen, node_version, cpu_usage, mem_usage, active_connections, \
-             uptime_secs, interfaces_json, listener_errors_json, terminal_disabled, applied_revision, landing_protocols_json, tcp_state_json \
+             uptime_secs, interfaces_json, listener_errors_json, terminal_disabled, applied_revision, landing_protocols_json, tcp_state_json, edge_status_json \
              FROM node_runtime_status",
         )
         .fetch_all(&self.pool)
@@ -1719,6 +1880,12 @@ impl Db {
             } else {
                 serde_json::from_str(&tcp_state_raw).ok()
             };
+            let edge_status_raw: String = row.get("edge_status_json");
+            let edge_status: Option<NodeEdgeStatus> = if edge_status_raw.trim().is_empty() {
+                None
+            } else {
+                serde_json::from_str(&edge_status_raw).ok()
+            };
             status_map.insert(
                 node_id,
                 NodeRuntimeView {
@@ -1738,6 +1905,7 @@ impl Db {
                     landing_protocols,
                     landing_deploy_job: None,
                     tcp_state,
+                    edge_status,
                 },
             );
         }
@@ -1775,6 +1943,7 @@ impl Db {
                     landing_protocols: vec![],
                     landing_deploy_job: None,
                     tcp_state: None,
+                    edge_status: None,
                 });
                 let paired_ix_node_ids = match node.role {
                     NodeRole::Entry => entry_to_exits.remove(&node.id).unwrap_or_default(),
@@ -2143,6 +2312,372 @@ impl Db {
 
         self.get_mcp_settings().await
     }
+
+    // === Edge TLS Certs ===
+
+    pub async fn list_edge_certs(&self) -> Result<Vec<EdgeTlsCert>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, domain, dns_provider, cert_pem, key_pem, not_after, status, last_error, created_at, updated_at \
+             FROM edge_certs ORDER BY domain ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_edge_cert).collect())
+    }
+
+    pub async fn get_edge_cert(&self, id: i64) -> Result<Option<EdgeTlsCert>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT id, domain, dns_provider, cert_pem, key_pem, not_after, status, last_error, created_at, updated_at \
+             FROM edge_certs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_edge_cert))
+    }
+
+    pub async fn find_edge_cert_by_domain(
+        &self,
+        domain: &str,
+    ) -> Result<Option<EdgeTlsCert>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT id, domain, dns_provider, cert_pem, key_pem, not_after, status, last_error, created_at, updated_at \
+             FROM edge_certs WHERE LOWER(domain) = LOWER(?)",
+        )
+        .bind(domain.trim())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_edge_cert))
+    }
+
+    pub async fn upsert_edge_cert(
+        &self,
+        domain: &str,
+        dns_provider: &str,
+        cert_pem: &str,
+        key_pem: &str,
+        not_after: Option<&str>,
+        status: &str,
+        last_error: &str,
+    ) -> Result<EdgeTlsCert, sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        let norm_domain = domain.trim().to_ascii_lowercase();
+        sqlx::query(
+            "INSERT INTO edge_certs (domain, dns_provider, cert_pem, key_pem, not_after, status, last_error, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(domain) DO UPDATE SET \
+               dns_provider = excluded.dns_provider, \
+               cert_pem = CASE WHEN excluded.cert_pem != '' THEN excluded.cert_pem ELSE edge_certs.cert_pem END, \
+               key_pem = CASE WHEN excluded.key_pem != '' THEN excluded.key_pem ELSE edge_certs.key_pem END, \
+               not_after = COALESCE(excluded.not_after, edge_certs.not_after), \
+               status = excluded.status, \
+               last_error = excluded.last_error, \
+               updated_at = excluded.updated_at",
+        )
+        .bind(&norm_domain)
+        .bind(dns_provider.trim())
+        .bind(cert_pem)
+        .bind(key_pem)
+        .bind(not_after)
+        .bind(status.trim())
+        .bind(last_error)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(self
+            .find_edge_cert_by_domain(&norm_domain)
+            .await?
+            .expect("upserted edge cert exists"))
+    }
+
+    pub async fn update_edge_cert_error(
+        &self,
+        id: i64,
+        status: &str,
+        last_error: &str,
+    ) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE edge_certs SET status = ?, last_error = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status.trim())
+        .bind(last_error)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_edge_cert(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM edge_certs WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // === Edge Sites ===
+
+    pub async fn list_edge_sites(&self) -> Result<Vec<EdgeSite>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, name, enabled, domains_json, regions_json, origin_url, origin_node_id, \
+             origin_host_header, preserve_host, origin_insecure_tls, enable_https, force_https, \
+             enable_websocket, basic_auth_enabled, basic_auth_user, basic_auth_pass, \
+             dns_sync_enabled, dns_sync_status, dns_last_error, dns_synced_ips_json, cert_id, \
+             requests_total, bytes_in_total, bytes_out_total, status_2xx_total, status_4xx_total, \
+             status_5xx_total, remark, created_at, updated_at \
+             FROM edge_sites ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(row_to_edge_site).collect())
+    }
+
+    pub async fn get_edge_site(&self, id: i64) -> Result<Option<EdgeSite>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT id, name, enabled, domains_json, regions_json, origin_url, origin_node_id, \
+             origin_host_header, preserve_host, origin_insecure_tls, enable_https, force_https, \
+             enable_websocket, basic_auth_enabled, basic_auth_user, basic_auth_pass, \
+             dns_sync_enabled, dns_sync_status, dns_last_error, dns_synced_ips_json, cert_id, \
+             requests_total, bytes_in_total, bytes_out_total, status_2xx_total, status_4xx_total, \
+             status_5xx_total, remark, created_at, updated_at \
+             FROM edge_sites WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(row_to_edge_site))
+    }
+
+    pub async fn create_edge_site(&self, site: &EdgeSite) -> Result<EdgeSite, sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        let domains_json = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".into());
+        let regions_json = serde_json::to_string(&site.regions).unwrap_or_else(|_| "[]".into());
+        let synced_ips_json =
+            serde_json::to_string(&site.dns_synced_ips).unwrap_or_else(|_| "[]".into());
+        let res = sqlx::query(
+            "INSERT INTO edge_sites (name, enabled, domains_json, regions_json, origin_url, origin_node_id, \
+             origin_host_header, preserve_host, origin_insecure_tls, enable_https, force_https, \
+             enable_websocket, basic_auth_enabled, basic_auth_user, basic_auth_pass, \
+             dns_sync_enabled, dns_sync_status, dns_last_error, dns_synced_ips_json, cert_id, \
+             remark, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(site.name.trim())
+        .bind(if site.enabled { 1i64 } else { 0i64 })
+        .bind(&domains_json)
+        .bind(&regions_json)
+        .bind(site.origin_url.trim())
+        .bind(site.origin_node_id)
+        .bind(site.origin_host_header.trim())
+        .bind(if site.preserve_host { 1i64 } else { 0i64 })
+        .bind(if site.origin_insecure_tls { 1i64 } else { 0i64 })
+        .bind(if site.enable_https { 1i64 } else { 0i64 })
+        .bind(if site.force_https { 1i64 } else { 0i64 })
+        .bind(if site.enable_websocket { 1i64 } else { 0i64 })
+        .bind(if site.basic_auth_enabled { 1i64 } else { 0i64 })
+        .bind(site.basic_auth_user.trim())
+        .bind(&site.basic_auth_pass)
+        .bind(if site.dns_sync_enabled { 1i64 } else { 0i64 })
+        .bind(if site.dns_sync_status.trim().is_empty() {
+            if site.dns_sync_enabled {
+                "pending"
+            } else {
+                "off"
+            }
+        } else {
+            site.dns_sync_status.trim()
+        })
+        .bind(&site.dns_last_error)
+        .bind(&synced_ips_json)
+        .bind(site.cert_id)
+        .bind(site.remark.trim())
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(self
+            .get_edge_site(res.last_insert_rowid())
+            .await?
+            .expect("inserted edge site exists"))
+    }
+
+    pub async fn update_edge_site(&self, site: &EdgeSite) -> Result<bool, sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        let domains_json = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".into());
+        let regions_json = serde_json::to_string(&site.regions).unwrap_or_else(|_| "[]".into());
+        let res = sqlx::query(
+            "UPDATE edge_sites SET name = ?, enabled = ?, domains_json = ?, regions_json = ?, \
+             origin_url = ?, origin_node_id = ?, origin_host_header = ?, preserve_host = ?, \
+             origin_insecure_tls = ?, enable_https = ?, force_https = ?, enable_websocket = ?, \
+             basic_auth_enabled = ?, basic_auth_user = ?, basic_auth_pass = ?, \
+             dns_sync_enabled = ?, cert_id = ?, remark = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(site.name.trim())
+        .bind(if site.enabled { 1i64 } else { 0i64 })
+        .bind(&domains_json)
+        .bind(&regions_json)
+        .bind(site.origin_url.trim())
+        .bind(site.origin_node_id)
+        .bind(site.origin_host_header.trim())
+        .bind(if site.preserve_host { 1i64 } else { 0i64 })
+        .bind(if site.origin_insecure_tls { 1i64 } else { 0i64 })
+        .bind(if site.enable_https { 1i64 } else { 0i64 })
+        .bind(if site.force_https { 1i64 } else { 0i64 })
+        .bind(if site.enable_websocket { 1i64 } else { 0i64 })
+        .bind(if site.basic_auth_enabled { 1i64 } else { 0i64 })
+        .bind(site.basic_auth_user.trim())
+        .bind(&site.basic_auth_pass)
+        .bind(if site.dns_sync_enabled { 1i64 } else { 0i64 })
+        .bind(site.cert_id)
+        .bind(site.remark.trim())
+        .bind(&now)
+        .bind(site.id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn toggle_edge_site(&self, id: i64) -> Result<Option<EdgeSite>, sqlx::Error> {
+        let Some(mut site) = self.get_edge_site(id).await? else {
+            return Ok(None);
+        };
+        site.enabled = !site.enabled;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE edge_sites SET enabled = ?, updated_at = ? WHERE id = ?")
+            .bind(if site.enabled { 1i64 } else { 0i64 })
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(site))
+    }
+
+    pub async fn delete_edge_site(&self, id: i64) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM edge_sites WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn update_edge_site_dns_state(
+        &self,
+        id: i64,
+        status: &str,
+        last_error: &str,
+        synced_ips: &[String],
+    ) -> Result<(), sqlx::Error> {
+        let now = Utc::now().to_rfc3339();
+        let ips_json = serde_json::to_string(synced_ips).unwrap_or_else(|_| "[]".into());
+        sqlx::query(
+            "UPDATE edge_sites SET dns_sync_status = ?, dns_last_error = ?, dns_synced_ips_json = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(status.trim())
+        .bind(last_error)
+        .bind(&ips_json)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn record_edge_site_deltas(
+        &self,
+        deltas: &[EdgeSiteTrafficDelta],
+    ) -> Result<(), sqlx::Error> {
+        for d in deltas {
+            if d.requests == 0
+                && d.bytes_in == 0
+                && d.bytes_out == 0
+                && d.status_2xx == 0
+                && d.status_4xx == 0
+                && d.status_5xx == 0
+            {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE edge_sites SET \
+                 requests_total = requests_total + ?, \
+                 bytes_in_total = bytes_in_total + ?, \
+                 bytes_out_total = bytes_out_total + ?, \
+                 status_2xx_total = status_2xx_total + ?, \
+                 status_4xx_total = status_4xx_total + ?, \
+                 status_5xx_total = status_5xx_total + ? \
+                 WHERE id = ?",
+            )
+            .bind(i64::try_from(d.requests).unwrap_or(i64::MAX))
+            .bind(i64::try_from(d.bytes_in).unwrap_or(i64::MAX))
+            .bind(i64::try_from(d.bytes_out).unwrap_or(i64::MAX))
+            .bind(i64::try_from(d.status_2xx).unwrap_or(i64::MAX))
+            .bind(i64::try_from(d.status_4xx).unwrap_or(i64::MAX))
+            .bind(i64::try_from(d.status_5xx).unwrap_or(i64::MAX))
+            .bind(d.site_id)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+fn row_to_edge_cert(row: sqlx::sqlite::SqliteRow) -> EdgeTlsCert {
+    EdgeTlsCert {
+        id: row.get("id"),
+        domain: row.get("domain"),
+        dns_provider: row.get("dns_provider"),
+        cert_pem: row.get("cert_pem"),
+        key_pem: row.get("key_pem"),
+        not_after: row.get("not_after"),
+        status: row.get("status"),
+        last_error: row.get("last_error"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+fn row_to_edge_site(row: sqlx::sqlite::SqliteRow) -> EdgeSite {
+    let domains: Vec<String> =
+        serde_json::from_str(row.get::<String, _>("domains_json").as_str()).unwrap_or_default();
+    let regions: Vec<EdgeRegion> =
+        serde_json::from_str(row.get::<String, _>("regions_json").as_str()).unwrap_or_default();
+    let dns_synced_ips: Vec<String> =
+        serde_json::from_str(row.get::<String, _>("dns_synced_ips_json").as_str())
+            .unwrap_or_default();
+    EdgeSite {
+        id: row.get("id"),
+        name: row.get("name"),
+        enabled: row.get::<i64, _>("enabled") != 0,
+        domains,
+        regions,
+        origin_url: row.get("origin_url"),
+        origin_node_id: row.get("origin_node_id"),
+        origin_host_header: row.get("origin_host_header"),
+        preserve_host: row.get::<i64, _>("preserve_host") != 0,
+        origin_insecure_tls: row.get::<i64, _>("origin_insecure_tls") != 0,
+        enable_https: row.get::<i64, _>("enable_https") != 0,
+        force_https: row.get::<i64, _>("force_https") != 0,
+        enable_websocket: row.get::<i64, _>("enable_websocket") != 0,
+        basic_auth_enabled: row.get::<i64, _>("basic_auth_enabled") != 0,
+        basic_auth_user: row.get("basic_auth_user"),
+        basic_auth_pass: row.get("basic_auth_pass"),
+        dns_sync_enabled: row.get::<i64, _>("dns_sync_enabled") != 0,
+        dns_sync_status: row.get("dns_sync_status"),
+        dns_last_error: row.get("dns_last_error"),
+        dns_synced_ips,
+        cert_id: row.get("cert_id"),
+        requests_total: row.get::<i64, _>("requests_total").max(0) as u64,
+        bytes_in_total: row.get::<i64, _>("bytes_in_total").max(0) as u64,
+        bytes_out_total: row.get::<i64, _>("bytes_out_total").max(0) as u64,
+        status_2xx_total: row.get::<i64, _>("status_2xx_total").max(0) as u64,
+        status_4xx_total: row.get::<i64, _>("status_4xx_total").max(0) as u64,
+        status_5xx_total: row.get::<i64, _>("status_5xx_total").max(0) as u64,
+        remark: row.get("remark"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    }
 }
 
 pub fn normalize_opt_ip(opt: &Option<String>) -> Option<String> {
@@ -2212,6 +2747,19 @@ fn row_to_node(row: sqlx::sqlite::SqliteRow) -> Node {
                 serde_json::from_str::<TcpTuningConfig>(&raw).ok()
             }
         },
+        edge_enabled: row.get::<i64, _>("edge_enabled") != 0,
+        edge_region: row
+            .get::<Option<String>, _>("edge_region")
+            .as_deref()
+            .and_then(EdgeRegion::from_db_str),
+        edge_http_port: u16::try_from(row.get::<i64, _>("edge_http_port"))
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(80),
+        edge_https_port: u16::try_from(row.get::<i64, _>("edge_https_port"))
+            .ok()
+            .filter(|&p| p > 0)
+            .unwrap_or(443),
         created_at: row.get("created_at"),
     }
 }
@@ -2432,6 +2980,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         }
     }
 
@@ -3191,6 +3743,7 @@ mod tests {
             landing_protocols: vec![],
             tcp_state: None,
             flow_snapshot: None,
+            edge_status: None,
         };
 
         db.upsert_node_status(node.id, &report).await.unwrap();
@@ -3351,5 +3904,137 @@ mod tests {
                 exit_node_id: exit2.id,
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn edge_certs_sites_and_traffic_deltas_round_trip() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let mut req = sample_node_req("JP-Edge-1", NodeRole::OverseasDirect, "203.0.113.10", "");
+        req.edge_enabled = true;
+        req.edge_region = Some(EdgeRegion::Jp);
+        req.edge_http_port = 8080;
+        req.edge_https_port = 8443;
+        let node = db.create_node(&req, "tok-edge-1").await.unwrap();
+        assert!(node.edge_enabled);
+        assert_eq!(node.edge_region, Some(EdgeRegion::Jp));
+        assert_eq!(node.edge_http_port, 8080);
+        assert_eq!(node.edge_https_port, 8443);
+
+        let cert = db
+            .upsert_edge_cert(
+                "*.example.com",
+                "dns_cf",
+                "CERT-PEM",
+                "KEY-PEM",
+                Some("2027-06-01T00:00:00Z"),
+                "active",
+                "",
+            )
+            .await
+            .unwrap();
+        assert_eq!(cert.domain, "*.example.com");
+        assert_eq!(cert.status, "active");
+
+        let site = db
+            .create_edge_site(&EdgeSite {
+                id: 0,
+                name: "Demo Web".into(),
+                enabled: true,
+                domains: vec!["app.example.com".into()],
+                regions: vec![EdgeRegion::Jp, EdgeRegion::Hk],
+                origin_url: "https://198.51.100.20:8443".into(),
+                origin_node_id: Some(node.id),
+                origin_host_header: "app.example.com".into(),
+                preserve_host: false,
+                origin_insecure_tls: true,
+                enable_https: true,
+                force_https: true,
+                enable_websocket: true,
+                basic_auth_enabled: true,
+                basic_auth_user: "admin".into(),
+                basic_auth_pass: "secret123".into(),
+                dns_sync_enabled: true,
+                dns_sync_status: "pending".into(),
+                dns_last_error: String::new(),
+                dns_synced_ips: Vec::new(),
+                cert_id: Some(cert.id),
+                requests_total: 0,
+                bytes_in_total: 0,
+                bytes_out_total: 0,
+                status_2xx_total: 0,
+                status_4xx_total: 0,
+                status_5xx_total: 0,
+                remark: "edge test".into(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .await
+            .unwrap();
+
+        let report = NodeStatusReport {
+            node_version: "1.9.0".into(),
+            cpu_usage: 1.0,
+            mem_usage: 2.0,
+            active_connections: 0,
+            uptime_secs: 10,
+            interfaces: vec![],
+            listener_errors: vec![],
+            traffic: vec![],
+            occupied_tcp_ports: vec![],
+            occupied_udp_ports: vec![],
+            rule_latencies: vec![],
+            security_health: None,
+            terminal_disabled: false,
+            applied_revision: Some(1),
+            nic_rx_delta: None,
+            nic_tx_delta: None,
+            landing_protocols: vec![],
+            tcp_state: None,
+            flow_snapshot: None,
+            edge_status: Some(NodeEdgeStatus {
+                running: true,
+                http_listening: true,
+                https_listening: true,
+                active_routes: 1,
+                loaded_certs: 1,
+                last_error: None,
+                site_deltas: vec![EdgeSiteTrafficDelta {
+                    site_id: site.id,
+                    requests: 42,
+                    bytes_in: 1200,
+                    bytes_out: 98000,
+                    status_2xx: 40,
+                    status_4xx: 2,
+                    status_5xx: 0,
+                }],
+            }),
+        };
+        db.upsert_node_status(node.id, &report).await.unwrap();
+
+        let updated_site = db.get_edge_site(site.id).await.unwrap().unwrap();
+        assert_eq!(updated_site.requests_total, 42);
+        assert_eq!(updated_site.bytes_in_total, 1200);
+        assert_eq!(updated_site.bytes_out_total, 98000);
+        assert_eq!(updated_site.status_2xx_total, 40);
+        assert_eq!(updated_site.status_4xx_total, 2);
+
+        let views = db.list_node_views().await.unwrap();
+        let edge_st = views
+            .iter()
+            .find(|v| v.node.id == node.id)
+            .unwrap()
+            .runtime
+            .edge_status
+            .as_ref()
+            .unwrap();
+        assert!(edge_st.running);
+        assert!(edge_st.site_deltas.is_empty());
+
+        db.update_edge_site_dns_state(site.id, "synced", "", &["203.0.113.10".into()])
+            .await
+            .unwrap();
+        let synced = db.get_edge_site(site.id).await.unwrap().unwrap();
+        assert_eq!(synced.dns_sync_status, "synced");
+        assert_eq!(synced.dns_synced_ips, vec!["203.0.113.10".to_string()]);
     }
 }

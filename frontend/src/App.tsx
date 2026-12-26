@@ -3,6 +3,7 @@ import {
   Activity,
   Compass,
   GitBranch,
+  Globe,
   Menu,
   Radio,
   Route,
@@ -38,6 +39,7 @@ import {
 import { ToastItem, ToastViewport } from './components/ui';
 import { formatMbps } from './utils/format';
 import { LoginPage } from './pages/LoginPage';
+import { EdgePage } from './pages/EdgePage';
 import { LookingGlassPage } from './pages/LookingGlassPage';
 import { NodesPage } from './pages/NodesPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -50,6 +52,7 @@ type Tab =
   | 'overview'
   | 'rules'
   | 'nodes'
+  | 'edge'
   | 'looking_glass'
   | 'topology'
   | 'flow'
@@ -71,14 +74,15 @@ const NAV_GROUPS: RailNavGroup<Tab>[] = [
     items: [
       { key: 'nodes', label: '节点管理', code: '04', icon: Server },
       { key: 'rules', label: '专线规则', code: '05', icon: Route },
+      { key: 'edge', label: '边缘反代', code: '06', icon: Globe },
     ],
   },
   {
     id: 'tools',
     label: 'Tools · 工具',
     items: [
-      { key: 'looking_glass', label: 'Looking Glass', code: '06', icon: Compass },
-      { key: 'telegram', label: 'Telegram 通知', code: '07', icon: Send },
+      { key: 'looking_glass', label: 'Looking Glass', code: '07', icon: Compass },
+      { key: 'telegram', label: 'Telegram 通知', code: '08', icon: Send },
     ],
   },
 ];
@@ -654,6 +658,15 @@ export default function App() {
                   setIxPairsDrawerOpen(true);
                 }}
                 onChanged={() => fetchOverview(true)}
+                onNotify={notify}
+              />
+            )}
+            {tab === 'edge' && (
+              <EdgePage
+                nodes={nodes}
+                acmeSettings={acmeSettings}
+                onNodesChanged={() => fetchOverview(true)}
+                onOpenSettings={() => setSettingsOpen(true)}
                 onNotify={notify}
               />
             )}

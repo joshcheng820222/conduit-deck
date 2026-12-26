@@ -209,6 +209,10 @@ mod tests {
             blocked_protocols: Vec::new(),
             landing_desired_protocols: Vec::new(),
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
             created_at: String::new(),
         }
     }

@@ -596,6 +596,7 @@ mod tests {
             .apply_config(&NodeConfigResponse {
                 revision: 1,
             peer_ips: Vec::new(),
+            edge: None,
                 listeners: vec![ListenerConfig {
                     rule_id: 7,
                     port: entry_port,
@@ -617,6 +618,7 @@ mod tests {
             .apply_config(&NodeConfigResponse {
                 revision: 1,
             peer_ips: Vec::new(),
+            edge: None,
                 listeners: vec![ListenerConfig {
                     rule_id: 7,
                     port: ix_port,
@@ -667,6 +669,7 @@ mod tests {
         mgr.apply_config(&NodeConfigResponse {
             revision: 1,
             peer_ips: Vec::new(),
+            edge: None,
             listeners: vec![
                 ListenerConfig {
                     rule_id: 10,
@@ -735,6 +738,7 @@ mod tests {
         mgr.apply_config(&NodeConfigResponse {
             revision: 1,
             peer_ips: Vec::new(),
+            edge: None,
             listeners: vec![
                 ListenerConfig {
                     rule_id: 1,
@@ -824,6 +828,7 @@ mod tests {
         mgr.apply_config(&NodeConfigResponse {
             revision: 1,
             peer_ips: Vec::new(),
+            edge: None,
             listeners: vec![ListenerConfig {
                 rule_id: 77,
                 port: listen_port,
@@ -913,6 +918,7 @@ mod tests {
                 revision: rev,
                 listeners,
                 peer_ips: Vec::new(),
+            edge: None,
             })
                 .await;
         }
@@ -1050,6 +1056,7 @@ mod tests {
         mgr.apply_config(&NodeConfigResponse {
             revision: 1,
             peer_ips: Vec::new(),
+            edge: None,
             listeners: vec![ListenerConfig {
                 rule_id: 101,
                 port: pp_port,
@@ -1123,6 +1130,7 @@ mod tests {
         mgr.apply_config(&NodeConfigResponse {
             revision: 2,
             peer_ips: Vec::new(),
+            edge: None,
             listeners: vec![ListenerConfig {
                 rule_id: 102,
                 port: ssf_port,
@@ -1235,6 +1243,7 @@ mod tests {
         mgr.apply_config(&NodeConfigResponse {
             revision: 1,
             peer_ips: Vec::new(),
+            edge: None,
             listeners: vec![
                 ListenerConfig {
                     rule_id: 201,

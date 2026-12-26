@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use crate::models::{
-    BlockedProtocol, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
+    default_edge_http_port, default_edge_https_port, BlockedProtocol, EdgeRegion, EdgeSiteView,
+    EdgeTlsCertView, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
     LandingProtocolDetail, LandingProtocolKind, LandingProtocolSummary, ListenerError,
     LoadBalanceStrategy, Node, NodeFlowSnapshot, NodeInterfaceInfo, NodeRole, NodeTcpState,
     Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode,
@@ -46,11 +47,81 @@ pub struct ListenerConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeEdgeCertBundle {
+    pub domains: Vec<String>,
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeEdgeRoute {
+    pub site_id: i64,
+    pub domains: Vec<String>,
+    pub origin_url: String,
+    #[serde(default)]
+    pub origin_host_header: String,
+    #[serde(default)]
+    pub preserve_host: bool,
+    #[serde(default)]
+    pub origin_insecure_tls: bool,
+    #[serde(default = "default_true_proto")]
+    pub enable_https: bool,
+    #[serde(default = "default_true_proto")]
+    pub force_https: bool,
+    #[serde(default = "default_true_proto")]
+    pub enable_websocket: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basic_auth_header: Option<String>,
+}
+
+fn default_true_proto() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeEdgeConfig {
+    #[serde(default = "default_edge_http_port")]
+    pub http_port: u16,
+    #[serde(default = "default_edge_https_port")]
+    pub https_port: u16,
+    #[serde(default)]
+    pub routes: Vec<NodeEdgeRoute>,
+    #[serde(default)]
+    pub certs: Vec<NodeEdgeCertBundle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EdgeSiteTrafficDelta {
+    pub site_id: i64,
+    pub requests: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub status_2xx: u64,
+    pub status_4xx: u64,
+    pub status_5xx: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct NodeEdgeStatus {
+    pub running: bool,
+    pub http_listening: bool,
+    pub https_listening: bool,
+    pub active_routes: u32,
+    pub loaded_certs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_deltas: Vec<EdgeSiteTrafficDelta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeConfigResponse {
     pub revision: u64,
     pub listeners: Vec<ListenerConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peer_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge: Option<NodeEdgeConfig>,
 }
 
 fn default_diag_protocol() -> Protocol {
@@ -335,6 +406,8 @@ pub struct NodeStatusReport {
     pub tcp_state: Option<NodeTcpState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_snapshot: Option<NodeFlowSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_status: Option<NodeEdgeStatus>,
 }
 
 // === Admin Auth API ===
@@ -419,6 +492,14 @@ pub struct CreateNodeRequest {
     pub paired_ix_node_ids: Option<Vec<i64>>,
     #[serde(default)]
     pub tcp_tuning: Option<TcpTuningConfig>,
+    #[serde(default)]
+    pub edge_enabled: bool,
+    #[serde(default)]
+    pub edge_region: Option<EdgeRegion>,
+    #[serde(default = "default_edge_http_port")]
+    pub edge_http_port: u16,
+    #[serde(default = "default_edge_https_port")]
+    pub edge_https_port: u16,
 }
 
 fn default_port_range() -> String {
@@ -461,6 +542,14 @@ pub struct UpdateNodeRequest {
     pub paired_ix_node_ids: Option<Vec<i64>>,
     #[serde(default)]
     pub tcp_tuning: Option<TcpTuningConfig>,
+    #[serde(default)]
+    pub edge_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub edge_region: Option<Option<EdgeRegion>>,
+    #[serde(default)]
+    pub edge_http_port: Option<u16>,
+    #[serde(default)]
+    pub edge_https_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -537,6 +626,8 @@ pub struct NodeRuntimeView {
     pub landing_deploy_job: Option<LandingDeployJobStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_state: Option<NodeTcpState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_status: Option<NodeEdgeStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -553,6 +644,98 @@ pub struct NodeView {
     /// Empty for other roles or unpaired nodes.
     #[serde(default)]
     pub paired_ix_node_ids: Vec<i64>,
+}
+
+// === Admin Edge Reverse Proxy API ===
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateEdgeSiteRequest {
+    pub name: String,
+    #[serde(default = "default_true_proto")]
+    pub enabled: bool,
+    pub domains: Vec<String>,
+    pub regions: Vec<EdgeRegion>,
+    pub origin_url: String,
+    #[serde(default)]
+    pub origin_node_id: Option<i64>,
+    #[serde(default)]
+    pub origin_host_header: String,
+    #[serde(default)]
+    pub preserve_host: bool,
+    #[serde(default)]
+    pub origin_insecure_tls: bool,
+    #[serde(default = "default_true_proto")]
+    pub enable_https: bool,
+    #[serde(default = "default_true_proto")]
+    pub force_https: bool,
+    #[serde(default = "default_true_proto")]
+    pub enable_websocket: bool,
+    #[serde(default)]
+    pub basic_auth_enabled: bool,
+    #[serde(default)]
+    pub basic_auth_user: String,
+    #[serde(default)]
+    pub basic_auth_pass: Option<String>,
+    #[serde(default)]
+    pub dns_sync_enabled: bool,
+    #[serde(default)]
+    pub cert_id: Option<i64>,
+    #[serde(default)]
+    pub remark: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateNodeEdgeRequest {
+    pub edge_enabled: bool,
+    #[serde(default)]
+    pub edge_region: Option<EdgeRegion>,
+    #[serde(default = "default_edge_http_port")]
+    pub edge_http_port: u16,
+    #[serde(default = "default_edge_https_port")]
+    pub edge_https_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IssueEdgeCertRequest {
+    pub domain: String,
+    #[serde(default)]
+    pub dns_provider: Option<String>,
+    #[serde(default)]
+    pub include_apex: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadEdgeCertRequest {
+    pub domain: String,
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeRegionSummary {
+    pub region: EdgeRegion,
+    pub label: String,
+    pub total_nodes: usize,
+    pub online_nodes: usize,
+    pub healthy_nodes: usize,
+    pub nodes: Vec<NodeView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeOverviewResponse {
+    pub regions: Vec<EdgeRegionSummary>,
+    pub sites: Vec<EdgeSiteView>,
+    pub certs: Vec<EdgeTlsCertView>,
+    pub cf_dns_configured: bool,
+    pub total_requests: u64,
+    pub total_bytes_out: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeNodeUpdateResponse {
+    pub node: NodeView,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 // === Admin Rules API ===

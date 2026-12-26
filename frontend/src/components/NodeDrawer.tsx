@@ -5,6 +5,7 @@ import type {
   AcmeSettingsView,
   BlockedProtocol,
   CreateNodePayload,
+  EdgeRegion,
   IpStack,
   LandingProtocolDeploySpec,
   LandingProtocolKind,
@@ -16,6 +17,12 @@ import type {
   TrafficCountMode,
   TrafficQuotaCycle,
 } from '../api/types';
+import {
+  EDGE_REGIONS,
+  detectEdgePortConflicts,
+  edgeRegionLabel,
+  inferEdgeRegionFromCountry,
+} from '../utils/edge';
 import { Badge, ConfirmDialog, CopyButton, Drawer } from './ui';
 import {
   ALL_COUNTRY_PRESETS,
@@ -173,6 +180,10 @@ export function NodeDrawer({
     tone: 'ok' | 'err';
     text: string;
   } | null>(null);
+  const [edgeEnabled, setEdgeEnabled] = useState(false);
+  const [edgeRegion, setEdgeRegion] = useState<EdgeRegion | null>(null);
+  const [edgeHttpPort, setEdgeHttpPort] = useState('80');
+  const [edgeHttpsPort, setEdgeHttpsPort] = useState('443');
 
   const [trafficQuotaCycle, setTrafficQuotaCycle] = useState<TrafficQuotaCycle>('unlimited');
   const [trafficLimitInput, setTrafficLimitInput] = useState('1000');
@@ -245,6 +256,12 @@ export function NodeDrawer({
         setBufferProfileTouched(false);
       }
       setTcpFeedback(null);
+      setEdgeEnabled(Boolean(editing.edge_enabled));
+      setEdgeRegion(
+        editing.edge_region ?? inferEdgeRegionFromCountry(editing.country) ?? null,
+      );
+      setEdgeHttpPort(String(editing.edge_http_port || 80));
+      setEdgeHttpsPort(String(editing.edge_https_port || 443));
       const cycle = editing.traffic_quota_cycle || 'unlimited';
       setTrafficQuotaCycle(cycle);
       const limitFmt = bytesToUnitInput(editing.traffic_limit_bytes);
@@ -271,6 +288,10 @@ export function NodeDrawer({
       setTcpTuning(defaultTcpTuningForRole('entry'));
       setBufferProfileTouched(false);
       setTcpFeedback(null);
+      setEdgeEnabled(false);
+      setEdgeRegion(null);
+      setEdgeHttpPort('80');
+      setEdgeHttpsPort('443');
       setIpStack('ipv4');
       setPublicIp('');
       setPrivateIp('');
@@ -501,6 +522,33 @@ export function NodeDrawer({
       setUsedBytes = parsedCal;
     }
 
+    const parsedEdgeHttp = Number(edgeHttpPort.trim() || '80');
+    const parsedEdgeHttps = Number(edgeHttpsPort.trim() || '443');
+    const resolvedEdgeRegion = edgeEnabled
+      ? edgeRegion ?? inferEdgeRegionFromCountry(country)
+      : edgeRegion;
+    if (edgeEnabled) {
+      if (!resolvedEdgeRegion) {
+        setError('启用边缘反代节点时请选择所属区域（日本 / 香港 / 美国 / 欧洲）');
+        return;
+      }
+      if (
+        !Number.isInteger(parsedEdgeHttp) ||
+        parsedEdgeHttp < 1 ||
+        parsedEdgeHttp > 65535 ||
+        !Number.isInteger(parsedEdgeHttps) ||
+        parsedEdgeHttps < 1 ||
+        parsedEdgeHttps > 65535
+      ) {
+        setError('边缘 HTTP/HTTPS 端口必须在 1–65535 之间');
+        return;
+      }
+      if (parsedEdgeHttp === parsedEdgeHttps) {
+        setError('边缘 HTTP 与 HTTPS 端口不能相同');
+        return;
+      }
+    }
+
     const payload: CreateNodePayload = {
       name: name.trim(),
       role,
@@ -529,6 +577,11 @@ export function NodeDrawer({
         : [],
       landing_desired_protocols: roleSupportsLandingProtocols(role) ? landingDesired : [],
       tcp_tuning: tcpTuning,
+      edge_enabled: edgeEnabled,
+      edge_region: edgeEnabled ? resolvedEdgeRegion : edgeRegion,
+      edge_http_port: Number.isInteger(parsedEdgeHttp) && parsedEdgeHttp > 0 ? parsedEdgeHttp : 80,
+      edge_https_port:
+        Number.isInteger(parsedEdgeHttps) && parsedEdgeHttps > 0 ? parsedEdgeHttps : 443,
       ...(role === 'entry' || role === 'exit'
         ? { paired_ix_node_ids: pairedIxNodeIds }
         : {}),
@@ -1641,6 +1694,154 @@ export function NodeDrawer({
               </div>
             )}
           </div>
+
+          {/* Native Edge Reverse Proxy Node Opt-in */}
+          {(() => {
+            const hp = Number(edgeHttpPort.trim() || '80');
+            const sp = Number(edgeHttpsPort.trim() || '443');
+            const portConflicts = edgeEnabled
+              ? detectEdgePortConflicts(hp, sp, activeNode?.landing_protocols)
+              : [];
+            const isRecommended = role === 'overseas_direct';
+            return (
+              <div
+                className="rounded-[var(--r-md)] border p-3.5 space-y-3"
+                style={{
+                  borderColor: edgeEnabled
+                    ? 'color-mix(in srgb, var(--accent) 42%, var(--border))'
+                    : isRecommended
+                      ? 'color-mix(in srgb, var(--accent) 26%, var(--border))'
+                      : 'var(--border)',
+                  backgroundColor: edgeEnabled
+                    ? 'var(--accent-soft)'
+                    : 'var(--bg-well)',
+                }}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Globe className="h-3.5 w-3.5 text-[var(--accent-soft-fg)]" strokeWidth={1.8} />
+                      <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                        边缘反代节点 (Edge)
+                      </span>
+                      {isRecommended && <Badge tone="accent">海外直连机推荐</Badge>}
+                      {edgeEnabled && edgeRegion && (
+                        <Badge tone="ok">{edgeRegionLabel(edgeRegion)}</Badge>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[11.5px] text-[var(--text-muted)]">
+                      内置纯 Rust L7 HTTP/HTTPS 反代引擎（TLS/SNI 热加载、WebSocket、Basic Auth），无需额外安装 OpenFlare。
+                    </p>
+                  </div>
+                  <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 select-none">
+                    <input
+                      type="checkbox"
+                      checked={edgeEnabled}
+                      onChange={(ev) => {
+                        const checked = ev.target.checked;
+                        setEdgeEnabled(checked);
+                        if (checked && !edgeRegion) {
+                          setEdgeRegion(inferEdgeRegionFromCountry(country));
+                        }
+                      }}
+                      className="h-4 w-4 accent-[var(--accent)]"
+                    />
+                    <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                      启用
+                    </span>
+                  </label>
+                </div>
+
+                {edgeEnabled && (
+                  <div className="space-y-3 pt-1">
+                    <div>
+                      <div className="mb-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                        所属边缘区域
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {EDGE_REGIONS.map((r) => {
+                          const active = edgeRegion === r.value;
+                          return (
+                            <button
+                              key={r.value}
+                              type="button"
+                              onClick={() => setEdgeRegion(r.value)}
+                              className="rounded-[var(--r-sm)] border px-2 py-1.5 text-[12px] font-medium transition-colors"
+                              style={{
+                                borderColor: active
+                                  ? 'var(--accent)'
+                                  : 'var(--border)',
+                                backgroundColor: active
+                                  ? 'var(--bg-surface)'
+                                  : 'transparent',
+                                color: active
+                                  ? 'var(--accent-soft-fg)'
+                                  : 'var(--text-secondary)',
+                              }}
+                            >
+                              {r.label}
+                              <span className="ml-1 font-mono text-[10px] opacity-70">
+                                {r.code}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="mb-1 block text-[11.5px] text-[var(--text-secondary)]">
+                          HTTP 监听端口
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={edgeHttpPort}
+                          onChange={(e) => setEdgeHttpPort(e.target.value)}
+                          className="rd-input font-mono"
+                          placeholder="80"
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11.5px] text-[var(--text-secondary)]">
+                          HTTPS 监听端口
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={65535}
+                          value={edgeHttpsPort}
+                          onChange={(e) => setEdgeHttpsPort(e.target.value)}
+                          className="rd-input font-mono"
+                          placeholder="443"
+                        />
+                      </div>
+                    </div>
+
+                    {portConflicts.length > 0 && (
+                      <div
+                        className="flex items-start gap-2 rounded-[var(--r-sm)] border px-2.5 py-2 text-[11.5px]"
+                        style={{
+                          borderColor: 'color-mix(in srgb, var(--warn) 38%, transparent)',
+                          backgroundColor: 'var(--warn-soft)',
+                          color: 'var(--warn-soft-fg)',
+                        }}
+                      >
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                        <div className="space-y-0.5">
+                          {portConflicts.map((w) => (
+                            <div key={w}>{w}</div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* TCP Congestion Control (BBR / Qdisc) & Buffer Tuning */}
           {(() => {

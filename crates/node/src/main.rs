@@ -1,5 +1,6 @@
 mod client;
 mod config;
+mod edge;
 mod forwarder;
 mod landing;
 mod metrics;
@@ -21,6 +22,7 @@ use crate::client::{
     load_cached_config, run_poll_and_report_loop, run_ws_loop, ControlClient,
 };
 use crate::config::NodeConfig;
+use crate::edge::EdgeManager;
 use crate::forwarder::manager::ForwarderManager;
 use crate::metrics::{ConnectionTracker, TrafficCounter};
 use crate::probe::{run_probe_loop, LatencyProber};
@@ -79,6 +81,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&connections),
         &cfg,
     )));
+    let edge_manager = Arc::new(Mutex::new(EdgeManager::new(&cfg)));
 
     if let Some(cached) = load_cached_config(&cfg.cache_path) {
         tracing::info!(
@@ -87,6 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg.cache_path.display()
         );
         manager.lock().await.apply_config(&cached).await;
+        edge_manager.lock().await.apply_config(cached.edge.as_ref()).await;
     }
 
     let client = Arc::new(ControlClient::new(cfg.clone()));
@@ -96,6 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ws_task = tokio::spawn(run_ws_loop(
         Arc::clone(&client),
         Arc::clone(&manager),
+        Arc::clone(&edge_manager),
         cfg.cache_path.clone(),
     ));
     let probe_task = tokio::spawn(run_probe_loop(
@@ -106,6 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let poll_task = tokio::spawn(run_poll_and_report_loop(
         Arc::clone(&client),
         Arc::clone(&manager),
+        Arc::clone(&edge_manager),
         Arc::clone(&counter),
         Arc::clone(&connections),
         Arc::clone(&prober),
@@ -167,6 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ws_task.abort();
     probe_task.abort();
     poll_task.abort();
+    edge_manager.lock().await.shutdown().await;
     manager.lock().await.shutdown().await;
     Ok(())
 }

@@ -31,6 +31,137 @@ export interface TcpTuningResult {
 }
 export type LandingProtocolKind = 'ss' | 'socks' | 'snell' | 'anytls' | 'wg';
 export type LandingServiceOp = 'start' | 'stop' | 'restart';
+export type EdgeRegion = 'jp' | 'hk' | 'us' | 'eu';
+
+export interface EdgeSiteTrafficDelta {
+  site_id: number;
+  requests: number;
+  bytes_in: number;
+  bytes_out: number;
+  status_2xx: number;
+  status_4xx: number;
+  status_5xx: number;
+}
+
+export interface NodeEdgeStatus {
+  running: boolean;
+  http_listening: boolean;
+  https_listening: boolean;
+  active_routes: number;
+  loaded_certs: number;
+  last_error?: string | null;
+  site_deltas?: EdgeSiteTrafficDelta[];
+}
+
+export interface EdgeTlsCertView {
+  id: number;
+  domain: string;
+  dns_provider: string;
+  not_after?: string | null;
+  days_remaining?: number | null;
+  status: string;
+  last_error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EdgeSiteView {
+  id: number;
+  name: string;
+  enabled: boolean;
+  domains: string[];
+  regions: EdgeRegion[];
+  origin_url: string;
+  origin_node_id?: number | null;
+  origin_host_header: string;
+  preserve_host: boolean;
+  origin_insecure_tls: boolean;
+  enable_https: boolean;
+  force_https: boolean;
+  enable_websocket: boolean;
+  basic_auth_enabled: boolean;
+  basic_auth_user: string;
+  basic_auth_configured: boolean;
+  dns_sync_enabled: boolean;
+  dns_sync_status: string;
+  dns_last_error: string;
+  dns_synced_ips: string[];
+  cert_id?: number | null;
+  cert_status: string;
+  cert_not_after?: string | null;
+  requests_total: number;
+  bytes_in_total: number;
+  bytes_out_total: number;
+  status_2xx_total: number;
+  status_4xx_total: number;
+  status_5xx_total: number;
+  remark: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EdgeRegionSummary {
+  region: EdgeRegion;
+  label: string;
+  total_nodes: number;
+  online_nodes: number;
+  healthy_nodes: number;
+  nodes: NodeView[];
+}
+
+export interface EdgeOverviewResponse {
+  regions: EdgeRegionSummary[];
+  sites: EdgeSiteView[];
+  certs: EdgeTlsCertView[];
+  cf_dns_configured: boolean;
+  total_requests: number;
+  total_bytes_out: number;
+}
+
+export interface CreateEdgeSitePayload {
+  name: string;
+  enabled: boolean;
+  domains: string[];
+  regions: EdgeRegion[];
+  origin_url: string;
+  origin_node_id?: number | null;
+  origin_host_header: string;
+  preserve_host: boolean;
+  origin_insecure_tls: boolean;
+  enable_https: boolean;
+  force_https: boolean;
+  enable_websocket: boolean;
+  basic_auth_enabled: boolean;
+  basic_auth_user: string;
+  basic_auth_pass?: string | null;
+  dns_sync_enabled: boolean;
+  cert_id?: number | null;
+  remark: string;
+}
+
+export interface UpdateNodeEdgePayload {
+  edge_enabled: boolean;
+  edge_region?: EdgeRegion | null;
+  edge_http_port: number;
+  edge_https_port: number;
+}
+
+export interface IssueEdgeCertPayload {
+  domain: string;
+  dns_provider?: string | null;
+  include_apex?: boolean;
+}
+
+export interface UploadEdgeCertPayload {
+  domain: string;
+  cert_pem: string;
+  key_pem: string;
+}
+
+export interface EdgeNodeUpdateResponse {
+  node: NodeView;
+  warnings: string[];
+}
 
 export interface LandingProtocolDeploySpec {
   protocol: LandingProtocolKind;
@@ -231,6 +362,10 @@ export interface NodeView {
   blocked_protocols?: BlockedProtocol[];
   landing_desired_protocols?: LandingProtocolDeploySpec[];
   tcp_tuning?: TcpTuningConfig | null;
+  edge_enabled?: boolean;
+  edge_region?: EdgeRegion | null;
+  edge_http_port?: number;
+  edge_https_port?: number;
   created_at: string;
   online: boolean;
   ws_connected?: boolean;
@@ -248,6 +383,7 @@ export interface NodeView {
   landing_protocols?: LandingProtocolSummary[];
   landing_deploy_job?: LandingDeployJobStatus | null;
   tcp_state?: NodeTcpState | null;
+  edge_status?: NodeEdgeStatus | null;
   rule_count: number;
   traffic_quota: NodeTrafficQuotaUsage;
   paired_ix_node_ids?: number[];
@@ -551,6 +687,10 @@ export interface CreateNodePayload {
   landing_desired_protocols?: LandingProtocolDeploySpec[];
   paired_ix_node_ids?: number[];
   tcp_tuning?: TcpTuningConfig;
+  edge_enabled?: boolean;
+  edge_region?: EdgeRegion | null;
+  edge_http_port?: number;
+  edge_https_port?: number;
 }
 
 export interface CreateRulePayload {

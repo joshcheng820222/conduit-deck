@@ -1156,6 +1156,254 @@ fn default_reset_month() -> u8 {
     1
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeRegion {
+    Jp,
+    Hk,
+    Us,
+    Eu,
+}
+
+impl EdgeRegion {
+    pub const ALL: [EdgeRegion; 4] = [Self::Jp, Self::Hk, Self::Us, Self::Eu];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Jp => "jp",
+            Self::Hk => "hk",
+            Self::Us => "us",
+            Self::Eu => "eu",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "jp" | "japan" | "日本" => Some(Self::Jp),
+            "hk" | "hong_kong" | "hongkong" | "香港" => Some(Self::Hk),
+            "us" | "usa" | "america" | "美国" => Some(Self::Us),
+            "eu" | "europe" | "欧洲" => Some(Self::Eu),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jp => "日本",
+            Self::Hk => "香港",
+            Self::Us => "美国",
+            Self::Eu => "欧洲",
+        }
+    }
+
+    pub fn infer_from_country(code: &str) -> Option<Self> {
+        match normalize_country_code(code).as_str() {
+            "JP" => Some(Self::Jp),
+            "HK" => Some(Self::Hk),
+            "US" | "CA" => Some(Self::Us),
+            "DE" | "GB" | "NL" | "FR" | "IT" | "CH" | "SE" | "PL" | "AT" => Some(Self::Eu),
+            _ => None,
+        }
+    }
+}
+
+pub fn default_edge_http_port() -> u16 {
+    80
+}
+
+pub fn default_edge_https_port() -> u16 {
+    443
+}
+
+pub fn normalize_edge_domain(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let (is_wildcard, rest) = if let Some(r) = trimmed.strip_prefix("*.") {
+        (true, r)
+    } else {
+        (false, trimmed.as_str())
+    };
+    if rest.is_empty() || !rest.contains('.') || rest.contains('*') {
+        return None;
+    }
+    for label in rest.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return None;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return None;
+        }
+    }
+    if is_wildcard {
+        Some(format!("*.{rest}"))
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+pub fn cert_matches_domain(cert_domain: &str, host: &str) -> bool {
+    let Some(cd) = normalize_edge_domain(cert_domain) else {
+        return false;
+    };
+    let Some(h) = normalize_edge_domain(host) else {
+        return false;
+    };
+    if cd == h {
+        return true;
+    }
+    if let Some(base) = cd.strip_prefix("*.") {
+        if let Some(prefix) = h.strip_suffix(&format!(".{base}")) {
+            return !prefix.is_empty() && !prefix.contains('.');
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeTlsCert {
+    pub id: i64,
+    pub domain: String,
+    pub dns_provider: String,
+    pub cert_pem: String,
+    pub key_pem: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub last_error: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeTlsCertView {
+    pub id: i64,
+    pub domain: String,
+    pub dns_provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days_remaining: Option<i64>,
+    pub status: String,
+    #[serde(default)]
+    pub last_error: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeSite {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub domains: Vec<String>,
+    pub regions: Vec<EdgeRegion>,
+    pub origin_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_node_id: Option<i64>,
+    #[serde(default)]
+    pub origin_host_header: String,
+    #[serde(default)]
+    pub preserve_host: bool,
+    #[serde(default)]
+    pub origin_insecure_tls: bool,
+    #[serde(default = "default_true_bool")]
+    pub enable_https: bool,
+    #[serde(default = "default_true_bool")]
+    pub force_https: bool,
+    #[serde(default = "default_true_bool")]
+    pub enable_websocket: bool,
+    #[serde(default)]
+    pub basic_auth_enabled: bool,
+    #[serde(default)]
+    pub basic_auth_user: String,
+    #[serde(default)]
+    pub basic_auth_pass: String,
+    #[serde(default)]
+    pub dns_sync_enabled: bool,
+    #[serde(default)]
+    pub dns_sync_status: String,
+    #[serde(default)]
+    pub dns_last_error: String,
+    #[serde(default)]
+    pub dns_synced_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_id: Option<i64>,
+    #[serde(default)]
+    pub requests_total: u64,
+    #[serde(default)]
+    pub bytes_in_total: u64,
+    #[serde(default)]
+    pub bytes_out_total: u64,
+    #[serde(default)]
+    pub status_2xx_total: u64,
+    #[serde(default)]
+    pub status_4xx_total: u64,
+    #[serde(default)]
+    pub status_5xx_total: u64,
+    #[serde(default)]
+    pub remark: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeSiteView {
+    pub id: i64,
+    pub name: String,
+    pub enabled: bool,
+    pub domains: Vec<String>,
+    pub regions: Vec<EdgeRegion>,
+    pub origin_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_node_id: Option<i64>,
+    #[serde(default)]
+    pub origin_host_header: String,
+    #[serde(default)]
+    pub preserve_host: bool,
+    #[serde(default)]
+    pub origin_insecure_tls: bool,
+    pub enable_https: bool,
+    pub force_https: bool,
+    pub enable_websocket: bool,
+    pub basic_auth_enabled: bool,
+    pub basic_auth_user: String,
+    pub basic_auth_configured: bool,
+    pub dns_sync_enabled: bool,
+    pub dns_sync_status: String,
+    pub dns_last_error: String,
+    pub dns_synced_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_id: Option<i64>,
+    pub cert_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_not_after: Option<String>,
+    pub requests_total: u64,
+    pub bytes_in_total: u64,
+    pub bytes_out_total: u64,
+    pub status_2xx_total: u64,
+    pub status_4xx_total: u64,
+    pub status_5xx_total: u64,
+    pub remark: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Node {
     pub id: i64,
@@ -1203,6 +1451,14 @@ pub struct Node {
     pub landing_desired_protocols: Vec<LandingProtocolDeploySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_tuning: Option<TcpTuningConfig>,
+    #[serde(default)]
+    pub edge_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_region: Option<EdgeRegion>,
+    #[serde(default = "default_edge_http_port")]
+    pub edge_http_port: u16,
+    #[serde(default = "default_edge_https_port")]
+    pub edge_https_port: u16,
     pub created_at: String,
 }
 
@@ -2198,5 +2454,36 @@ mod tests {
             wg_mtu: Some(1280),
         };
         assert!(validate_landing_deploy_spec(&bad_wg).is_err());
+    }
+
+    #[test]
+    fn edge_region_inference_and_domain_matching_work() {
+        assert_eq!(EdgeRegion::infer_from_country("JP"), Some(EdgeRegion::Jp));
+        assert_eq!(EdgeRegion::infer_from_country("日本"), Some(EdgeRegion::Jp));
+        assert_eq!(EdgeRegion::infer_from_country("HK"), Some(EdgeRegion::Hk));
+        assert_eq!(EdgeRegion::infer_from_country("US"), Some(EdgeRegion::Us));
+        assert_eq!(EdgeRegion::infer_from_country("CA"), Some(EdgeRegion::Us));
+        assert_eq!(EdgeRegion::infer_from_country("DE"), Some(EdgeRegion::Eu));
+        assert_eq!(EdgeRegion::infer_from_country("NL"), Some(EdgeRegion::Eu));
+        assert_eq!(EdgeRegion::infer_from_country("CN"), None);
+        assert_eq!(EdgeRegion::infer_from_country("SG"), None);
+
+        assert_eq!(
+            normalize_edge_domain(" APP.Example.COM. "),
+            Some("app.example.com".to_string())
+        );
+        assert_eq!(
+            normalize_edge_domain("*.example.com"),
+            Some("*.example.com".to_string())
+        );
+        assert_eq!(normalize_edge_domain("*.*.example.com"), None);
+        assert_eq!(normalize_edge_domain("localhost"), None);
+        assert_eq!(normalize_edge_domain("-bad.example.com"), None);
+
+        assert!(cert_matches_domain("app.example.com", "APP.example.com"));
+        assert!(cert_matches_domain("*.example.com", "app.example.com"));
+        assert!(!cert_matches_domain("*.example.com", "example.com"));
+        assert!(!cert_matches_domain("*.example.com", "a.b.example.com"));
+        assert!(!cert_matches_domain("app.example.com", "other.example.com"));
     }
 }

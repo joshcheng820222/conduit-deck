@@ -792,6 +792,10 @@ mod tests {
                     landing_desired_protocols: Vec::new(),
                     paired_ix_node_ids: None,
                     tcp_tuning: None,
+                    edge_enabled: false,
+                    edge_region: None,
+                    edge_http_port: 80,
+                    edge_https_port: 443,
                 },
                 "node-secret-token",
             )
@@ -885,6 +889,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
         state.db.create_node(&exit_req, "tok-exit-mcp").await.unwrap();
         exit_req.name = "OD-GIA-MCP".into();

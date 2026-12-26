@@ -782,6 +782,7 @@ mod tests {
             .apply_config(&NodeConfigResponse {
                 revision: 1,
             peer_ips: Vec::new(),
+            edge: None,
                 listeners: vec![ListenerConfig {
                     rule_id: 88,
                     port: listen_port,

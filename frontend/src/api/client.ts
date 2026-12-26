@@ -3,9 +3,15 @@ import type {
   BatchCreateRulesResponse,
   BatchRuleOperationPayload,
   BatchRuleOperationResponse,
+  CreateEdgeSitePayload,
   CreateNodePayload,
   CreateRulePayload,
+  EdgeNodeUpdateResponse,
+  EdgeOverviewResponse,
+  EdgeSiteView,
+  EdgeTlsCertView,
   ForwardRule,
+  IssueEdgeCertPayload,
   IxNodePair,
   IxPairsResponse,
   LandingActionResult,
@@ -31,8 +37,10 @@ import type {
   TestTelegramPayload,
   UpdateAcmeSettingsPayload,
   UpdateMcpSettingsPayload,
+  UpdateNodeEdgePayload,
   UpdateTelegramSettingsPayload,
   UpgradeNodeResponse,
+  UploadEdgeCertPayload,
 } from './types';
 
 const TOKEN_KEY = 'conduit_deck_jwt';
@@ -314,6 +322,70 @@ export const api = {
   rotateMcpToken() {
     return request<McpSettingsView>('/settings/mcp/rotate-token', {
       method: 'POST',
+    });
+  },
+  edgeOverview() {
+    return request<EdgeOverviewResponse>('/edge/overview');
+  },
+  listEdgeSites() {
+    return request<EdgeSiteView[]>('/edge/sites');
+  },
+  createEdgeSite(payload: CreateEdgeSitePayload) {
+    return request<EdgeSiteView>('/edge/sites', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateEdgeSite(id: number, payload: CreateEdgeSitePayload) {
+    return request<EdgeSiteView>(`/edge/sites/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  toggleEdgeSite(id: number) {
+    return request<EdgeSiteView>(`/edge/sites/${id}/toggle`, {
+      method: 'POST',
+    });
+  },
+  deleteEdgeSite(id: number) {
+    return request<{ ok: boolean }>(`/edge/sites/${id}`, {
+      method: 'DELETE',
+    });
+  },
+  syncEdgeSiteDns(id: number) {
+    return request<EdgeSiteView>(`/edge/sites/${id}/sync-dns`, {
+      method: 'POST',
+    });
+  },
+  listEdgeCerts() {
+    return request<EdgeTlsCertView[]>('/edge/certs');
+  },
+  issueEdgeCert(payload: IssueEdgeCertPayload) {
+    return request<EdgeTlsCertView>('/edge/certs/issue', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  uploadEdgeCert(payload: UploadEdgeCertPayload) {
+    return request<EdgeTlsCertView>('/edge/certs/manual', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  renewEdgeCert(id: number) {
+    return request<EdgeTlsCertView>(`/edge/certs/${id}/renew`, {
+      method: 'POST',
+    });
+  },
+  deleteEdgeCert(id: number) {
+    return request<{ ok: boolean }>(`/edge/certs/${id}`, {
+      method: 'DELETE',
+    });
+  },
+  updateEdgeNode(id: number, payload: UpdateNodeEdgePayload) {
+    return request<EdgeNodeUpdateResponse>(`/edge/nodes/${id}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 };

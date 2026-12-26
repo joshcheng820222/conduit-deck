@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::config::NodeConfig;
+use crate::edge::EdgeManager;
 use crate::forwarder::manager::ForwarderManager;
 use crate::metrics::{
     collect_established_tcp_on_ports, collect_interfaces, collect_occupied_ports,
@@ -187,6 +188,7 @@ async fn handle_ws_stream<S>(
     ws_stream: WebSocketStream<S>,
     client: &Arc<ControlClient>,
     manager: &Arc<Mutex<ForwarderManager>>,
+    edge_manager: &Arc<Mutex<EdgeManager>>,
     cache_path: &Path,
     landing_op_lock: &Arc<Mutex<()>>,
 ) where
@@ -196,6 +198,7 @@ async fn handle_ws_stream<S>(
         ws_stream,
         client,
         manager,
+        edge_manager,
         cache_path,
         landing_op_lock,
         WS_CLIENT_PING_INTERVAL,
@@ -210,6 +213,7 @@ async fn handle_ws_stream_with_timeouts<S>(
     ws_stream: WebSocketStream<S>,
     client: &Arc<ControlClient>,
     manager: &Arc<Mutex<ForwarderManager>>,
+    edge_manager: &Arc<Mutex<EdgeManager>>,
     cache_path: &Path,
     landing_op_lock: &Arc<Mutex<()>>,
     ping_interval: Duration,
@@ -278,12 +282,14 @@ async fn handle_ws_stream_with_timeouts<S>(
                             Ok(WsServerMessage::ConfigSnapshot(cfg)) => {
                                 client.update_known_peer_ips(&cfg.peer_ips);
                                 manager.lock().await.apply_config(&cfg).await;
+                                edge_manager.lock().await.apply_config(cfg.edge.as_ref()).await;
                                 save_cached_config(cache_path, &cfg);
                             }
                             Ok(WsServerMessage::ConfigChanged) => {
                                 if let Ok(cfg) = client.fetch_config().await {
                                     client.update_known_peer_ips(&cfg.peer_ips);
                                     manager.lock().await.apply_config(&cfg).await;
+                                    edge_manager.lock().await.apply_config(cfg.edge.as_ref()).await;
                                     save_cached_config(cache_path, &cfg);
                                 }
                             }
@@ -457,6 +463,7 @@ async fn handle_ws_handshake_outcome<S, R, E>(
     backoff_secs: &mut u64,
     client: &Arc<ControlClient>,
     manager: &Arc<Mutex<ForwarderManager>>,
+    edge_manager: &Arc<Mutex<EdgeManager>>,
     cache_path: &Path,
     landing_op_lock: &Arc<Mutex<()>>,
 ) where
@@ -467,7 +474,15 @@ async fn handle_ws_handshake_outcome<S, R, E>(
         Ok(Ok((ws_stream, _))) => {
             tracing::info!("websocket connected to {}{}", ws_url, via_label);
             *backoff_secs = 1;
-            handle_ws_stream(ws_stream, client, manager, cache_path, landing_op_lock).await;
+            handle_ws_stream(
+                ws_stream,
+                client,
+                manager,
+                edge_manager,
+                cache_path,
+                landing_op_lock,
+            )
+            .await;
             tracing::warn!("websocket disconnected");
         }
         Ok(Err(e)) => {
@@ -487,6 +502,7 @@ async fn handle_ws_handshake_outcome<S, R, E>(
 pub async fn run_ws_loop(
     client: Arc<ControlClient>,
     manager: Arc<Mutex<ForwarderManager>>,
+    edge_manager: Arc<Mutex<EdgeManager>>,
     cache_path: std::path::PathBuf,
 ) {
     let mut backoff_secs = 1u64;
@@ -525,6 +541,7 @@ pub async fn run_ws_loop(
                             &mut backoff_secs,
                             &client,
                             &manager,
+                            &edge_manager,
                             &cache_path,
                             &landing_op_lock,
                         )
@@ -543,6 +560,7 @@ pub async fn run_ws_loop(
                             &mut backoff_secs,
                             &client,
                             &manager,
+                            &edge_manager,
                             &cache_path,
                             &landing_op_lock,
                         )
@@ -560,9 +578,11 @@ pub async fn run_ws_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_poll_and_report_loop(
     client: Arc<ControlClient>,
     manager: Arc<Mutex<ForwarderManager>>,
+    edge_manager: Arc<Mutex<EdgeManager>>,
     counter: Arc<TrafficCounter>,
     connections: Arc<ConnectionTracker>,
     prober: Arc<LatencyProber>,
@@ -582,6 +602,7 @@ pub async fn run_poll_and_report_loop(
             Ok(cfg) => {
                 client.update_known_peer_ips(&cfg.peer_ips);
                 manager.lock().await.apply_config(&cfg).await;
+                edge_manager.lock().await.apply_config(cfg.edge.as_ref()).await;
                 save_cached_config(&cache_path, &cfg);
             }
             Err(e) => {
@@ -622,6 +643,7 @@ pub async fn run_poll_and_report_loop(
         let known_peers = client.snapshot_known_peer_ips();
         let flow_snapshot = Some(net_flow.sample(&listen_tcp_set, &known_peers, &interfaces));
         let tcp_state = Some(crate::tcp_tuning::inspect_tcp_state());
+        let edge_status = edge_manager.lock().await.snapshot_status();
         let report = NodeStatusReport {
             node_version: env!("CARGO_PKG_VERSION").to_string(),
             cpu_usage,
@@ -642,6 +664,7 @@ pub async fn run_poll_and_report_loop(
             landing_protocols,
             tcp_state,
             flow_snapshot,
+            edge_status,
         };
 
         match client.report_status(&report).await {
@@ -666,6 +689,7 @@ mod tests {
     fn make_test_ws_deps() -> (
         Arc<ControlClient>,
         Arc<Mutex<ForwarderManager>>,
+        Arc<Mutex<EdgeManager>>,
         std::path::PathBuf,
     ) {
         let cfg = NodeConfig {
@@ -685,8 +709,9 @@ mod tests {
             Arc::new(ConnectionTracker::new()),
             &cfg,
         )));
+        let edge_manager = Arc::new(Mutex::new(EdgeManager::new(&cfg)));
         let client = Arc::new(ControlClient::new(cfg));
-        (client, manager, cache_path)
+        (client, manager, edge_manager, cache_path)
     }
 
     #[tokio::test]
@@ -706,7 +731,7 @@ mod tests {
         let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
             .unwrap();
-        let (client, manager, cache_path) = make_test_ws_deps();
+        let (client, manager, edge_manager, cache_path) = make_test_ws_deps();
         let op_lock = Arc::new(Mutex::new(()));
 
         let started = tokio::time::Instant::now();
@@ -716,6 +741,7 @@ mod tests {
                 ws_stream,
                 &client,
                 &manager,
+                &edge_manager,
                 &cache_path,
                 &op_lock,
                 Duration::from_millis(50),
@@ -761,7 +787,7 @@ mod tests {
         let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
             .unwrap();
-        let (client, manager, cache_path) = make_test_ws_deps();
+        let (client, manager, edge_manager, cache_path) = make_test_ws_deps();
         let op_lock = Arc::new(Mutex::new(()));
 
         let started = tokio::time::Instant::now();
@@ -771,6 +797,7 @@ mod tests {
                 ws_stream,
                 &client,
                 &manager,
+                &edge_manager,
                 &cache_path,
                 &op_lock,
                 Duration::from_millis(50),
@@ -815,7 +842,7 @@ mod tests {
         let (ws_stream, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
             .unwrap();
-        let (client, manager, cache_path) = make_test_ws_deps();
+        let (client, manager, edge_manager, cache_path) = make_test_ws_deps();
         let op_lock = Arc::new(Mutex::new(()));
 
         let started = tokio::time::Instant::now();
@@ -825,6 +852,7 @@ mod tests {
                 ws_stream,
                 &client,
                 &manager,
+                &edge_manager,
                 &cache_path,
                 &op_lock,
                 Duration::from_secs(60),

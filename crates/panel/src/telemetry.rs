@@ -1952,6 +1952,10 @@ mod tests {
                 blocked_protocols: vec![],
                 landing_desired_protocols: vec![],
                 tcp_tuning: None,
+                edge_enabled: false,
+                edge_region: None,
+                edge_http_port: 80,
+                edge_https_port: 443,
                 created_at: String::new(),
             },
             runtime: NodeRuntimeView {
@@ -1971,6 +1975,7 @@ mod tests {
                 landing_protocols: vec![],
                 landing_deploy_job: None,
                 tcp_state: None,
+                edge_status: None,
             },
             rule_count: 1,
             traffic_quota: NodeTrafficQuotaUsage::default(),

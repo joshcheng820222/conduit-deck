@@ -3,6 +3,8 @@ mod auth;
 mod compiler;
 mod config;
 mod db;
+mod edge_acme;
+mod edge_dns;
 mod egress_atlas;
 mod hub;
 mod mcp;
@@ -52,6 +54,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         landing_jobs: Arc::new(RwLock::new(std::collections::HashMap::new())),
         landing_auto_deploying: Arc::new(Mutex::new(std::collections::HashSet::new())),
     };
+
+    edge_acme::spawn_edge_cert_renew_loop(state.clone());
+    edge_dns::spawn_edge_dns_reconcile_loop(state.clone());
 
     let app = build_router(
         state,

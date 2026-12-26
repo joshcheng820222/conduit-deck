@@ -21,7 +21,7 @@ RUN CC_x86_64_unknown_linux_musl=musl-gcc \
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates curl openssl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

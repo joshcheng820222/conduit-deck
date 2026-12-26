@@ -14,10 +14,11 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use conduit_deck_shared::base64::{decode as base64_decode, encode as base64_encode};
 use conduit_deck_shared::models::{
-    acme_provider_env_keys, acme_provider_required_keys, is_acme_cert_mode,
-    is_supported_acme_dns_provider, normalize_country_code, normalize_node_country,
-    validate_landing_deploy_spec, validate_sni, validate_tcp_tuning, validate_wg_peer_name,
-    BlockedProtocol, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
+    acme_provider_env_keys, acme_provider_required_keys, cert_matches_domain, is_acme_cert_mode,
+    is_supported_acme_dns_provider, normalize_country_code, normalize_edge_domain,
+    normalize_node_country, validate_landing_deploy_spec, validate_sni, validate_tcp_tuning,
+    validate_wg_peer_name, BlockedProtocol, EdgeRegion, EdgeSite, EdgeSiteView, EdgeTlsCert,
+    EdgeTlsCertView, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
     LandingProtocolKind, LandingProtocolSummary, LoadBalanceStrategy, Node, NodeRole, Protocol,
     RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, TcpTuningConfig, TcpTuningResult,
     MAX_EXTRA_EGRESS_STAGES,
@@ -25,16 +26,17 @@ use conduit_deck_shared::models::{
 use conduit_deck_shared::protocol::{
     AcmeSettingsView, BatchCreateRulesRequest, BatchCreateRulesResponse, BatchDiagnoseRequest,
     BatchRuleAction, BatchRuleOperationRequest, BatchRuleOperationResponse, ChangePasswordRequest,
-    CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec, IxPairsResponse,
-    LandingAction, LandingActionResult, LandingDeployBatchRequest, LandingDeployJobStatus,
-    LandingNodeStateResponse, LandingServiceControlRequest, LandingUninstallRequest,
-    LandingUpdateRequest, LandingWgPeerRequest, LatencyHistoryResponse, LiveMeshSnapshotResponse,
-    LiveTrafficResponse, LoginRequest, LoginResponse, LookingGlassRequest, LookingGlassResponse,
-    LookingGlassResultItem,
-    McpSettingsView, NodeConfigResponse, NodeStatusReport, NodeView, OverviewResponse,
-    SiteSettingsView, TelegramSettingsView, TestTelegramRequest, UpdateAcmeSettingsRequest,
-    UpdateIxPairsRequest, UpdateMcpSettingsRequest, UpdateNodeRequest, UpdateRuleRequest,
-    UpdateSiteSettingsRequest, UpdateTelegramSettingsRequest, WsNodeMessage, WsServerMessage,
+    CreateEdgeSiteRequest, CreateNodeRequest, CreateRuleRequest, DiagTargetResult, DiagTargetSpec,
+    EdgeNodeUpdateResponse, EdgeOverviewResponse, EdgeRegionSummary, IssueEdgeCertRequest,
+    IxPairsResponse, LandingAction, LandingActionResult, LandingDeployBatchRequest,
+    LandingDeployJobStatus, LandingNodeStateResponse, LandingServiceControlRequest,
+    LandingUninstallRequest, LandingUpdateRequest, LandingWgPeerRequest, LatencyHistoryResponse,
+    LiveMeshSnapshotResponse, LiveTrafficResponse, LoginRequest, LoginResponse, LookingGlassRequest,
+    LookingGlassResponse, LookingGlassResultItem, McpSettingsView, NodeConfigResponse,
+    NodeStatusReport, NodeView, OverviewResponse, SiteSettingsView, TelegramSettingsView,
+    TestTelegramRequest, UpdateAcmeSettingsRequest, UpdateIxPairsRequest, UpdateMcpSettingsRequest,
+    UpdateNodeEdgeRequest, UpdateNodeRequest, UpdateRuleRequest, UpdateSiteSettingsRequest,
+    UpdateTelegramSettingsRequest, UploadEdgeCertRequest, WsNodeMessage, WsServerMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -44,11 +46,15 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::auth;
 use crate::compiler::{
-    auto_assign_port, check_port_available, compile_node_listeners_for_version, egress_hop_host,
-    format_host_port, ix_hop_host, node_supports_landing, node_supports_smart_lb,
-    node_supports_tcp_tuning, validate_optional_ipv4,
+    auto_assign_port, check_edge_port_conflicts, check_port_available, compile_node_edge_config,
+    compile_node_listeners_for_version, egress_hop_host, format_host_port, ix_hop_host,
+    node_supports_landing, node_supports_smart_lb, node_supports_tcp_tuning, validate_optional_ipv4,
 };
 use crate::db::{normalize_opt_ip, AcmeSettingsRecord, Db, TelegramSettingsRecord};
+use crate::edge_acme::{
+    days_remaining_from_not_after, issue_or_renew_cert, parse_cert_not_after_and_validate,
+};
+use crate::edge_dns::{is_cf_dns_configured, sync_site_dns};
 use crate::hub::WsHub;
 use crate::notifier::{
     mask_bot_token, normalize_report_times, parse_report_time, resolve_effective_report_times,
@@ -155,10 +161,17 @@ impl AppState {
         }
         let mut peer_ips: Vec<String> = peer_set.into_iter().collect();
         peer_ips.sort();
+        let edge_sites = self.db.list_edge_sites().await?;
+        let edge_certs = self.db.list_edge_certs().await?;
+        let edge = nodes
+            .iter()
+            .find(|n| n.id == node_id)
+            .and_then(|n| compile_node_edge_config(n, &edge_sites, &edge_certs));
         Ok(NodeConfigResponse {
             revision: self.current_revision(),
             listeners,
             peer_ips,
+            edge,
         })
     }
 }
@@ -339,6 +352,20 @@ pub fn build_router(
         .route("/rules/{id}/toggle", post(toggle_rule))
         .route("/rules/{id}/diagnose", post(diagnose_rule))
         .route("/looking-glass/probe", post(looking_glass_probe))
+        .route("/edge/overview", get(edge_overview))
+        .route("/edge/sites", get(list_edge_sites).post(create_edge_site))
+        .route(
+            "/edge/sites/{id}",
+            axum::routing::put(update_edge_site).delete(delete_edge_site),
+        )
+        .route("/edge/sites/{id}/toggle", post(toggle_edge_site))
+        .route("/edge/sites/{id}/sync-dns", post(sync_edge_site_dns))
+        .route("/edge/certs", get(list_edge_certs))
+        .route("/edge/certs/issue", post(issue_edge_cert))
+        .route("/edge/certs/manual", post(upload_manual_edge_cert))
+        .route("/edge/certs/{id}/renew", post(renew_edge_cert))
+        .route("/edge/certs/{id}", axum::routing::delete(delete_edge_cert))
+        .route("/edge/nodes/{id}", post(update_edge_node))
         .route("/node/config", get(node_config))
         .route("/node/ws", get(node_ws))
         .route("/node/report", post(node_report))
@@ -405,6 +432,602 @@ async fn serve_ss_rust_script(
 
 async fn health() -> Json<serde_json::Value> {
     Json(json!({ "ok": true }))
+}
+
+// === Edge Reverse Proxy Admin API ===
+
+fn build_edge_cert_view(cert: &EdgeTlsCert) -> EdgeTlsCertView {
+    let days_remaining = days_remaining_from_not_after(cert.not_after.as_deref());
+    let status = if cert.status == "active" {
+        match days_remaining {
+            Some(d) if d <= 0 => "expired".to_string(),
+            Some(d) if d <= 30 => "expiring".to_string(),
+            _ => "active".to_string(),
+        }
+    } else {
+        cert.status.clone()
+    };
+    EdgeTlsCertView {
+        id: cert.id,
+        domain: cert.domain.clone(),
+        dns_provider: cert.dns_provider.clone(),
+        not_after: cert.not_after.clone(),
+        days_remaining,
+        status,
+        last_error: cert.last_error.clone(),
+        created_at: cert.created_at.clone(),
+        updated_at: cert.updated_at.clone(),
+    }
+}
+
+fn find_matching_edge_cert<'a>(
+    site: &EdgeSite,
+    certs: &'a [EdgeTlsCert],
+) -> Option<&'a EdgeTlsCert> {
+    if let Some(cid) = site.cert_id {
+        if let Some(c) = certs.iter().find(|c| c.id == cid) {
+            return Some(c);
+        }
+    }
+    for domain in &site.domains {
+        if let Some(c) = certs
+            .iter()
+            .find(|c| c.status == "active" && c.domain.eq_ignore_ascii_case(domain))
+        {
+            return Some(c);
+        }
+        if let Some(c) = certs
+            .iter()
+            .find(|c| c.status == "active" && cert_matches_domain(&c.domain, domain))
+        {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn build_edge_site_view(site: &EdgeSite, certs: &[EdgeTlsCert]) -> EdgeSiteView {
+    let (cert_status, cert_not_after) = if !site.enable_https {
+        ("off".to_string(), None)
+    } else if let Some(c) = find_matching_edge_cert(site, certs) {
+        let view = build_edge_cert_view(c);
+        (view.status, view.not_after)
+    } else {
+        ("missing".to_string(), None)
+    };
+    EdgeSiteView {
+        id: site.id,
+        name: site.name.clone(),
+        enabled: site.enabled,
+        domains: site.domains.clone(),
+        regions: site.regions.clone(),
+        origin_url: site.origin_url.clone(),
+        origin_node_id: site.origin_node_id,
+        origin_host_header: site.origin_host_header.clone(),
+        preserve_host: site.preserve_host,
+        origin_insecure_tls: site.origin_insecure_tls,
+        enable_https: site.enable_https,
+        force_https: site.force_https,
+        enable_websocket: site.enable_websocket,
+        basic_auth_enabled: site.basic_auth_enabled,
+        basic_auth_user: site.basic_auth_user.clone(),
+        basic_auth_configured: !site.basic_auth_pass.is_empty(),
+        dns_sync_enabled: site.dns_sync_enabled,
+        dns_sync_status: site.dns_sync_status.clone(),
+        dns_last_error: site.dns_last_error.clone(),
+        dns_synced_ips: site.dns_synced_ips.clone(),
+        cert_id: site.cert_id,
+        cert_status,
+        cert_not_after,
+        requests_total: site.requests_total,
+        bytes_in_total: site.bytes_in_total,
+        bytes_out_total: site.bytes_out_total,
+        status_2xx_total: site.status_2xx_total,
+        status_4xx_total: site.status_4xx_total,
+        status_5xx_total: site.status_5xx_total,
+        remark: site.remark.clone(),
+        created_at: site.created_at.clone(),
+        updated_at: site.updated_at.clone(),
+    }
+}
+
+async fn notify_all_edge_nodes(state: &AppState, extra_ids: &[i64]) {
+    state.bump_revision();
+    let mut ids: HashSet<i64> = extra_ids.iter().copied().collect();
+    if let Ok(nodes) = state.db.list_nodes().await {
+        for n in nodes {
+            if n.edge_enabled {
+                ids.insert(n.id);
+            }
+        }
+    }
+    let list: Vec<i64> = ids.into_iter().collect();
+    if !list.is_empty() {
+        state.hub.notify_nodes(&list).await;
+    }
+}
+
+fn spawn_dns_sync_for_site(state: AppState, site_id: i64) {
+    tokio::spawn(async move {
+        if !is_cf_dns_configured(&state.db).await {
+            return;
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_default();
+        if let Err(e) = sync_site_dns(&state.db, site_id, &client).await {
+            tracing::warn!("edge DNS sync failed for site #{}: {}", site_id, e);
+        }
+    });
+}
+
+fn spawn_dns_sync_for_all_sites(state: AppState) {
+    tokio::spawn(async move {
+        if !is_cf_dns_configured(&state.db).await {
+            return;
+        }
+        let Ok(sites) = state.db.list_edge_sites().await else {
+            return;
+        };
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_default();
+        for site in sites {
+            if site.enabled && site.dns_sync_enabled {
+                if let Err(e) = sync_site_dns(&state.db, site.id, &client).await {
+                    tracing::warn!("edge DNS sync failed for site #{}: {}", site.id, e);
+                }
+            }
+        }
+    });
+}
+
+fn validate_edge_site_request(
+    req: &CreateEdgeSiteRequest,
+    existing_pass: Option<&str>,
+) -> Result<(Vec<String>, Vec<EdgeRegion>, String), AppError> {
+    if req.name.trim().is_empty() {
+        return Err(AppError::bad_request("站点名称不能为空"));
+    }
+    let mut domains = Vec::new();
+    for raw in &req.domains {
+        let Some(norm) = normalize_edge_domain(raw) else {
+            return Err(AppError::bad_request(format!("无效域名: '{}'", raw.trim())));
+        };
+        if !domains.contains(&norm) {
+            domains.push(norm);
+        }
+    }
+    if domains.is_empty() {
+        return Err(AppError::bad_request("请至少填写一个有效域名"));
+    }
+    let mut regions = Vec::new();
+    for &r in &req.regions {
+        if !regions.contains(&r) {
+            regions.push(r);
+        }
+    }
+    if regions.is_empty() {
+        return Err(AppError::bad_request(
+            "请至少选择一个边缘区域（日本 / 香港 / 美国 / 欧洲）",
+        ));
+    }
+    let origin = req.origin_url.trim();
+    if !(origin.starts_with("http://") || origin.starts_with("https://")) {
+        return Err(AppError::bad_request(
+            "源站地址必须以 http:// 或 https:// 开头",
+        ));
+    }
+    if reqwest::Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| !h.is_empty()))
+        != Some(true)
+    {
+        return Err(AppError::bad_request(format!("无效源站地址: '{origin}'")));
+    }
+
+    let resolved_pass = if !req.basic_auth_enabled {
+        match req.basic_auth_pass.as_deref() {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => existing_pass.unwrap_or("").to_string(),
+        }
+    } else {
+        if req.basic_auth_user.trim().is_empty() {
+            return Err(AppError::bad_request("启用 Basic Auth 时必须填写用户名"));
+        }
+        let pass = match req.basic_auth_pass.as_deref() {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => existing_pass.unwrap_or("").to_string(),
+        };
+        if pass.is_empty() {
+            return Err(AppError::bad_request("启用 Basic Auth 时必须设置密码"));
+        }
+        pass
+    };
+
+    Ok((domains, regions, resolved_pass))
+}
+
+async fn edge_overview(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<EdgeOverviewResponse>, AppError> {
+    let mut node_views = state.db.list_node_views().await?;
+    attach_node_live_state(&state, &mut node_views).await;
+    let sites = state.db.list_edge_sites().await?;
+    let certs = state.db.list_edge_certs().await?;
+    let cf_dns_configured = is_cf_dns_configured(&state.db).await;
+
+    let mut regions = Vec::with_capacity(EdgeRegion::ALL.len());
+    for region in EdgeRegion::ALL {
+        let nodes_in_region: Vec<NodeView> = node_views
+            .iter()
+            .filter(|v| v.node.edge_enabled && v.node.edge_region == Some(region))
+            .cloned()
+            .collect();
+        let total_nodes = nodes_in_region.len();
+        let online_nodes = nodes_in_region.iter().filter(|v| v.runtime.online).count();
+        let healthy_nodes = nodes_in_region
+            .iter()
+            .filter(|v| {
+                v.runtime.online
+                    && v.runtime
+                        .edge_status
+                        .as_ref()
+                        .is_some_and(|st| st.running && (st.http_listening || st.https_listening))
+            })
+            .count();
+        regions.push(EdgeRegionSummary {
+            region,
+            label: region.label().to_string(),
+            total_nodes,
+            online_nodes,
+            healthy_nodes,
+            nodes: nodes_in_region,
+        });
+    }
+
+    let site_views: Vec<EdgeSiteView> = sites
+        .iter()
+        .map(|s| build_edge_site_view(s, &certs))
+        .collect();
+    let cert_views: Vec<EdgeTlsCertView> = certs.iter().map(build_edge_cert_view).collect();
+    let total_requests = sites.iter().map(|s| s.requests_total).sum();
+    let total_bytes_out = sites.iter().map(|s| s.bytes_out_total).sum();
+
+    Ok(Json(EdgeOverviewResponse {
+        regions,
+        sites: site_views,
+        certs: cert_views,
+        cf_dns_configured,
+        total_requests,
+        total_bytes_out,
+    }))
+}
+
+async fn list_edge_sites(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<EdgeSiteView>>, AppError> {
+    let sites = state.db.list_edge_sites().await?;
+    let certs = state.db.list_edge_certs().await?;
+    Ok(Json(
+        sites
+            .iter()
+            .map(|s| build_edge_site_view(s, &certs))
+            .collect(),
+    ))
+}
+
+async fn create_edge_site(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<CreateEdgeSiteRequest>,
+) -> Result<(StatusCode, Json<EdgeSiteView>), AppError> {
+    let (domains, regions, resolved_pass) = validate_edge_site_request(&req, None)?;
+    if let Some(cid) = req.cert_id {
+        if state.db.get_edge_cert(cid).await?.is_none() {
+            return Err(AppError::bad_request("指定的证书不存在"));
+        }
+    }
+    let site = state
+        .db
+        .create_edge_site(&EdgeSite {
+            id: 0,
+            name: req.name.trim().to_string(),
+            enabled: req.enabled,
+            domains,
+            regions,
+            origin_url: req.origin_url.trim().to_string(),
+            origin_node_id: req.origin_node_id,
+            origin_host_header: req.origin_host_header.trim().to_string(),
+            preserve_host: req.preserve_host,
+            origin_insecure_tls: req.origin_insecure_tls,
+            enable_https: req.enable_https,
+            force_https: req.force_https,
+            enable_websocket: req.enable_websocket,
+            basic_auth_enabled: req.basic_auth_enabled,
+            basic_auth_user: req.basic_auth_user.trim().to_string(),
+            basic_auth_pass: resolved_pass,
+            dns_sync_enabled: req.dns_sync_enabled,
+            dns_sync_status: if req.dns_sync_enabled {
+                "pending".to_string()
+            } else {
+                "off".to_string()
+            },
+            dns_last_error: String::new(),
+            dns_synced_ips: Vec::new(),
+            cert_id: req.cert_id,
+            requests_total: 0,
+            bytes_in_total: 0,
+            bytes_out_total: 0,
+            status_2xx_total: 0,
+            status_4xx_total: 0,
+            status_5xx_total: 0,
+            remark: req.remark.trim().to_string(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        })
+        .await?;
+
+    notify_all_edge_nodes(&state, &[]).await;
+    if site.enabled && site.dns_sync_enabled {
+        spawn_dns_sync_for_site(state.clone(), site.id);
+    }
+    let certs = state.db.list_edge_certs().await?;
+    Ok((StatusCode::CREATED, Json(build_edge_site_view(&site, &certs))))
+}
+
+async fn update_edge_site(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<CreateEdgeSiteRequest>,
+) -> Result<Json<EdgeSiteView>, AppError> {
+    let Some(mut existing) = state.db.get_edge_site(id).await? else {
+        return Err(AppError::not_found("站点不存在"));
+    };
+    let (domains, regions, resolved_pass) =
+        validate_edge_site_request(&req, Some(&existing.basic_auth_pass))?;
+    if let Some(cid) = req.cert_id {
+        if state.db.get_edge_cert(cid).await?.is_none() {
+            return Err(AppError::bad_request("指定的证书不存在"));
+        }
+    }
+    existing.name = req.name.trim().to_string();
+    existing.enabled = req.enabled;
+    existing.domains = domains;
+    existing.regions = regions;
+    existing.origin_url = req.origin_url.trim().to_string();
+    existing.origin_node_id = req.origin_node_id;
+    existing.origin_host_header = req.origin_host_header.trim().to_string();
+    existing.preserve_host = req.preserve_host;
+    existing.origin_insecure_tls = req.origin_insecure_tls;
+    existing.enable_https = req.enable_https;
+    existing.force_https = req.force_https;
+    existing.enable_websocket = req.enable_websocket;
+    existing.basic_auth_enabled = req.basic_auth_enabled;
+    existing.basic_auth_user = req.basic_auth_user.trim().to_string();
+    existing.basic_auth_pass = resolved_pass;
+    existing.dns_sync_enabled = req.dns_sync_enabled;
+    existing.cert_id = req.cert_id;
+    existing.remark = req.remark.trim().to_string();
+
+    state.db.update_edge_site(&existing).await?;
+    notify_all_edge_nodes(&state, &[]).await;
+    if existing.enabled && existing.dns_sync_enabled {
+        spawn_dns_sync_for_site(state.clone(), existing.id);
+    }
+    let updated = state
+        .db
+        .get_edge_site(id)
+        .await?
+        .ok_or_else(|| AppError::not_found("站点不存在"))?;
+    let certs = state.db.list_edge_certs().await?;
+    Ok(Json(build_edge_site_view(&updated, &certs)))
+}
+
+async fn toggle_edge_site(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<EdgeSiteView>, AppError> {
+    let Some(site) = state.db.toggle_edge_site(id).await? else {
+        return Err(AppError::not_found("站点不存在"));
+    };
+    notify_all_edge_nodes(&state, &[]).await;
+    if site.enabled && site.dns_sync_enabled {
+        spawn_dns_sync_for_site(state.clone(), site.id);
+    }
+    let certs = state.db.list_edge_certs().await?;
+    Ok(Json(build_edge_site_view(&site, &certs)))
+}
+
+async fn delete_edge_site(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    if !state.db.delete_edge_site(id).await? {
+        return Err(AppError::not_found("站点不存在"));
+    }
+    notify_all_edge_nodes(&state, &[]).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn sync_edge_site_dns(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<EdgeSiteView>, AppError> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap_or_default();
+    if let Err(e) = sync_site_dns(&state.db, id, &client).await {
+        return Err(AppError::bad_request(e));
+    }
+    let updated = state
+        .db
+        .get_edge_site(id)
+        .await?
+        .ok_or_else(|| AppError::not_found("站点不存在"))?;
+    let certs = state.db.list_edge_certs().await?;
+    Ok(Json(build_edge_site_view(&updated, &certs)))
+}
+
+async fn list_edge_certs(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<EdgeTlsCertView>>, AppError> {
+    let certs = state.db.list_edge_certs().await?;
+    Ok(Json(certs.iter().map(build_edge_cert_view).collect()))
+}
+
+async fn issue_edge_cert(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<IssueEdgeCertRequest>,
+) -> Result<Json<EdgeTlsCertView>, AppError> {
+    let cert = issue_or_renew_cert(
+        &state.db,
+        &req.domain,
+        req.dns_provider.as_deref(),
+        req.include_apex,
+    )
+    .await
+    .map_err(AppError::bad_request)?;
+    notify_all_edge_nodes(&state, &[]).await;
+    Ok(Json(build_edge_cert_view(&cert)))
+}
+
+async fn upload_manual_edge_cert(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Json(req): Json<UploadEdgeCertRequest>,
+) -> Result<Json<EdgeTlsCertView>, AppError> {
+    let domain = normalize_edge_domain(&req.domain)
+        .ok_or_else(|| AppError::bad_request(format!("无效域名: '{}'", req.domain.trim())))?;
+    let not_after = parse_cert_not_after_and_validate(&req.cert_pem, &req.key_pem)
+        .await
+        .map_err(AppError::bad_request)?;
+    let cert = state
+        .db
+        .upsert_edge_cert(
+            &domain,
+            "manual",
+            req.cert_pem.trim(),
+            req.key_pem.trim(),
+            not_after.as_deref(),
+            "active",
+            "",
+        )
+        .await?;
+    notify_all_edge_nodes(&state, &[]).await;
+    Ok(Json(build_edge_cert_view(&cert)))
+}
+
+async fn renew_edge_cert(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<EdgeTlsCertView>, AppError> {
+    let Some(existing) = state.db.get_edge_cert(id).await? else {
+        return Err(AppError::not_found("证书不存在"));
+    };
+    if existing.dns_provider == "manual" {
+        return Err(AppError::bad_request(
+            "手动上传的证书不支持自动续期，请重新上传新证书",
+        ));
+    }
+    let cert = issue_or_renew_cert(&state.db, &existing.domain, Some(&existing.dns_provider), false)
+        .await
+        .map_err(AppError::bad_request)?;
+    notify_all_edge_nodes(&state, &[]).await;
+    Ok(Json(build_edge_cert_view(&cert)))
+}
+
+async fn delete_edge_cert(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    if !state.db.delete_edge_cert(id).await? {
+        return Err(AppError::not_found("证书不存在"));
+    }
+    notify_all_edge_nodes(&state, &[]).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn update_edge_node(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(req): Json<UpdateNodeEdgeRequest>,
+) -> Result<Json<EdgeNodeUpdateResponse>, AppError> {
+    let Some(node) = state.db.get_node(id).await? else {
+        return Err(AppError::not_found("节点不存在"));
+    };
+    let http_port = if req.edge_http_port == 0 {
+        80
+    } else {
+        req.edge_http_port
+    };
+    let https_port = if req.edge_https_port == 0 {
+        443
+    } else {
+        req.edge_https_port
+    };
+    let region = if req.edge_enabled {
+        let r = req
+            .edge_region
+            .or_else(|| EdgeRegion::infer_from_country(&node.country));
+        if r.is_none() {
+            return Err(AppError::bad_request(
+                "启用边缘节点时必须选择所属区域（日本 / 香港 / 美国 / 欧洲）",
+            ));
+        }
+        if http_port == https_port {
+            return Err(AppError::bad_request("边缘 HTTP 与 HTTPS 端口不能相同"));
+        }
+        r
+    } else {
+        req.edge_region
+    };
+
+    let mut warnings = Vec::new();
+    if req.edge_enabled {
+        let rules = state.db.list_rules().await?;
+        let views_before = state.db.list_node_views().await?;
+        let lp = views_before
+            .iter()
+            .find(|v| v.node.id == id)
+            .map(|v| v.runtime.landing_protocols.clone())
+            .unwrap_or_default();
+        warnings = check_edge_port_conflicts(&node, http_port, https_port, &rules, &lp);
+    }
+
+    state
+        .db
+        .update_node_edge_config(id, req.edge_enabled, region, http_port, https_port)
+        .await?;
+    state.bump_revision();
+    state.hub.notify_nodes(&[id]).await;
+    spawn_dns_sync_for_all_sites(state.clone());
+
+    let views = state.db.list_node_views().await?;
+    let mut view = views
+        .into_iter()
+        .find(|v| v.node.id == id)
+        .ok_or_else(|| AppError::not_found("节点不存在"))?;
+    attach_node_live_state(&state, std::slice::from_mut(&mut view)).await;
+
+    Ok(Json(EdgeNodeUpdateResponse {
+        node: view,
+        warnings,
+    }))
 }
 
 fn client_ip_key(headers: &HeaderMap) -> String {
@@ -1262,6 +1885,32 @@ async fn create_node(
         None => TcpTuningConfig::default_for_role(req.role),
     };
     req.tcp_tuning = Some(resolved_tcp_tuning);
+    req.edge_http_port = if req.edge_http_port == 0 {
+        80
+    } else {
+        req.edge_http_port
+    };
+    req.edge_https_port = if req.edge_https_port == 0 {
+        443
+    } else {
+        req.edge_https_port
+    };
+    if req.edge_enabled {
+        if req.edge_region.is_none() {
+            req.edge_region = req
+                .country
+                .as_deref()
+                .and_then(EdgeRegion::infer_from_country);
+        }
+        if req.edge_region.is_none() {
+            return Err(AppError::bad_request(
+                "启用边缘节点时必须选择所属区域（日本 / 香港 / 美国 / 欧洲）",
+            ));
+        }
+        if req.edge_http_port == req.edge_https_port {
+            return Err(AppError::bad_request("边缘 HTTP 与 HTTPS 端口不能相同"));
+        }
+    }
     let validated_paired_ids = if let Some(ref target_ids) = req.paired_ix_node_ids {
         if matches!(req.role, NodeRole::Entry | NodeRole::Exit) {
             let all_nodes = state.db.list_nodes().await?;
@@ -1404,6 +2053,46 @@ async fn update_node(
         let validated = validate_tcp_tuning(cfg).map_err(AppError::bad_request)?;
         node.tcp_tuning = Some(validated);
     }
+    let prev_edge = (
+        node.edge_enabled,
+        node.edge_region,
+        node.edge_http_port,
+        node.edge_https_port,
+        node.public_ip.clone(),
+    );
+    if let Some(en) = req.edge_enabled {
+        node.edge_enabled = en;
+    }
+    if let Some(region_opt) = req.edge_region {
+        node.edge_region = region_opt;
+    }
+    if let Some(hp) = req.edge_http_port {
+        node.edge_http_port = if hp == 0 { 80 } else { hp };
+    }
+    if let Some(sp) = req.edge_https_port {
+        node.edge_https_port = if sp == 0 { 443 } else { sp };
+    }
+    if node.edge_enabled {
+        if node.edge_region.is_none() {
+            node.edge_region = EdgeRegion::infer_from_country(&node.country);
+        }
+        if node.edge_region.is_none() {
+            return Err(AppError::bad_request(
+                "启用边缘节点时必须选择所属区域（日本 / 香港 / 美国 / 欧洲）",
+            ));
+        }
+        if node.edge_http_port == node.edge_https_port {
+            return Err(AppError::bad_request("边缘 HTTP 与 HTTPS 端口不能相同"));
+        }
+    }
+    let edge_changed = prev_edge
+        != (
+            node.edge_enabled,
+            node.edge_region,
+            node.edge_http_port,
+            node.edge_https_port,
+            node.public_ip.clone(),
+        );
 
     validate_and_normalize_node_proxy(ProxyFields {
         is_po_intranet: node.is_po_intranet,
@@ -1476,6 +2165,9 @@ async fn update_node(
 
     if egress_hop_host(&node) != prev_landing_host {
         sync_landing_targets_for_node(&state, &node, None).await?;
+    }
+    if edge_changed {
+        spawn_dns_sync_for_all_sites(state.clone());
     }
 
     let views = state.db.list_node_views().await?;
@@ -1583,8 +2275,16 @@ async fn delete_node(
             "该节点正被 {refs} 条转发规则引用，请先删除或修改相关规则"
         )));
     }
+    let was_edge = state
+        .db
+        .get_node(id)
+        .await?
+        .is_some_and(|n| n.edge_enabled);
     if !state.db.delete_node(id).await? {
         return Err(AppError::not_found("节点不存在"));
+    }
+    if was_edge {
+        spawn_dns_sync_for_all_sites(state.clone());
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -4996,6 +5696,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
                 },
                 "tok-v6",
             )
@@ -5045,6 +5749,10 @@ mod tests {
             blocked_protocols: Vec::new(),
             landing_desired_protocols: Vec::new(),
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
             created_at: String::new(),
         };
 
@@ -5160,6 +5868,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         let entry1 = db.create_node(&mk_node("Entry-1", NodeRole::Entry, "1.1.1.1", "10.0.0.1", "20000-20005"), "t1").await.unwrap();
@@ -5370,6 +6082,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
                 },
                 "tok-q",
             )
@@ -5610,6 +6326,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         let entry = db
@@ -5727,6 +6447,7 @@ mod tests {
             landing_protocols: Vec::new(),
             tcp_state: None,
             flow_snapshot: None,
+            edge_status: None,
         };
 
         let _ = node_report(
@@ -5891,6 +6612,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
             }
         };
 
@@ -6139,6 +6864,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", ""), "te1").await.unwrap();
@@ -6305,6 +7034,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", ""), "te1").await.unwrap();
@@ -6388,6 +7121,7 @@ mod tests {
             landing_protocols: Vec::new(),
             tcp_state: None,
             flow_snapshot: None,
+            edge_status: None,
         };
 
         for (node, up, down, target, rtt) in [
@@ -6491,6 +7225,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         let e1 = db.create_node(&mk_node("E1", NodeRole::Entry, "1.1.1.1", "10.0.0.1"), "te1").await.unwrap();
@@ -6657,6 +7395,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
                 },
                 "tok-smart",
             )
@@ -6720,6 +7462,7 @@ mod tests {
             landing_protocols: Vec::new(),
             tcp_state: None,
             flow_snapshot: None,
+            edge_status: None,
         };
 
         // 1.2.0 node report -> downgraded to Failover, no ConfigChanged notification.
@@ -6838,6 +7581,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
                 },
                 token,
             )
@@ -7041,6 +7788,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         // 1. OverseasDirect defaults to empty blocked_protocols and counts under entry_nodes
@@ -7221,6 +7972,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         // 1. Entry defaults to CN when country omitted; Landing defaults to "" when omitted.
@@ -7397,6 +8152,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         let (_, Json(entry_view)) = create_node(
@@ -7445,6 +8204,7 @@ mod tests {
                 }],
                 tcp_state: None,
             flow_snapshot: None,
+            edge_status: None,
             }
         };
 
@@ -7641,6 +8401,10 @@ mod tests {
             landing_desired_protocols: vec![ss_spec.clone(), snell_spec.clone()],
             paired_ix_node_ids: None,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
         let (_, Json(od_view)) = create_node(AdminAuth, State(state.clone()), Json(create_req))
             .await
@@ -7744,6 +8508,7 @@ mod tests {
                 }],
                 tcp_state: None,
             flow_snapshot: None,
+            edge_status: None,
             }),
         )
         .await
@@ -7814,6 +8579,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: paired,
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         let (_, Json(exit1)) = create_node(
@@ -8058,6 +8827,10 @@ mod tests {
             landing_desired_protocols: Vec::new(),
             paired_ix_node_ids: None,
             tcp_tuning: tcp,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
         };
 
         // Entry node defaults to fq + bbr + balanced (16MB)
@@ -8147,6 +8920,7 @@ mod tests {
                 landing_protocols: vec![],
                 tcp_state: Some(live_state.clone()),
             flow_snapshot: None,
+            edge_status: None,
             }),
         )
         .await
@@ -8155,5 +8929,152 @@ mod tests {
         let nodes = list_nodes(AdminAuth, State(state.clone())).await.unwrap().0;
         let found = nodes.iter().find(|n| n.node.id == entry_view.node.id).unwrap();
         assert_eq!(found.runtime.tcp_state, Some(live_state));
+    }
+
+    #[tokio::test]
+    async fn edge_api_creates_sites_infers_region_and_compiles_node_edge_config() {
+        let db = Db::connect(":memory:").await.unwrap();
+        let state = AppState {
+            db: db.clone(),
+            hub: WsHub::new(),
+            jwt_secret: "secret".into(),
+            revision: Arc::new(AtomicU64::new(1)),
+            login_throttle: LoginThrottle::default(),
+            install_script_path: PathBuf::from("scripts/install-node.sh"),
+            ss_rust_script_path: PathBuf::from("missing/ss-rust.sh"),
+            telemetry: TrafficTelemetry::new(),
+            notifier: TelegramNotifier::new(db.clone()),
+            landing_jobs: Arc::new(RwLock::new(HashMap::new())),
+            landing_auto_deploying: Arc::new(Mutex::new(HashSet::new())),
+        };
+
+        // Creating an overseas_direct node with edge_enabled=true and country="JP" auto-infers EdgeRegion::Jp
+        let (_, Json(jp_view)) = create_node(
+            AdminAuth,
+            State(state.clone()),
+            Json(CreateNodeRequest {
+                name: "JP-Edge".into(),
+                role: NodeRole::OverseasDirect,
+                ip_stack: IpStack::Ipv4,
+                public_ip: "203.0.113.10".into(),
+                private_ip: String::new(),
+                region: "JP".into(),
+                country: Some("JP".into()),
+                line_tag: String::new(),
+                port_range: "10000-60000".into(),
+                remark: String::new(),
+                is_po_intranet: false,
+                proxy_protocol: String::new(),
+                proxy_host: String::new(),
+                proxy_port: None,
+                proxy_username: String::new(),
+                proxy_password: String::new(),
+                disable_terminal: false,
+                traffic_quota_cycle: conduit_deck_shared::models::TrafficQuotaCycle::Unlimited,
+                traffic_limit_bytes: None,
+                traffic_count_mode: conduit_deck_shared::models::TrafficCountMode::Bidirectional,
+                traffic_reset_day: 1,
+                traffic_reset_month: 1,
+                initial_used_bytes: None,
+                blocked_protocols: None,
+                landing_desired_protocols: Vec::new(),
+                paired_ix_node_ids: None,
+                tcp_tuning: None,
+                edge_enabled: true,
+                edge_region: None,
+                edge_http_port: 80,
+                edge_https_port: 443,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(jp_view.node.edge_enabled);
+        assert_eq!(jp_view.node.edge_region, Some(EdgeRegion::Jp));
+
+        // Create edge site targeting JP only
+        let (status, Json(site_view)) = create_edge_site(
+            AdminAuth,
+            State(state.clone()),
+            Json(CreateEdgeSiteRequest {
+                name: "Blog".into(),
+                enabled: true,
+                domains: vec!["Blog.Example.com.".into()],
+                regions: vec![EdgeRegion::Jp],
+                origin_url: "https://198.51.100.50:443".into(),
+                origin_node_id: None,
+                origin_host_header: "blog.example.com".into(),
+                preserve_host: false,
+                origin_insecure_tls: true,
+                enable_https: true,
+                force_https: true,
+                enable_websocket: true,
+                basic_auth_enabled: true,
+                basic_auth_user: "owner".into(),
+                basic_auth_pass: Some("s3cr3t".into()),
+                dns_sync_enabled: false,
+                cert_id: None,
+                remark: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(site_view.domains, vec!["blog.example.com"]);
+        assert!(site_view.basic_auth_configured);
+        assert_eq!(site_view.cert_status, "missing");
+
+        // Node config includes the compiled edge route
+        let cfg = state.build_node_config(jp_view.node.id).await.unwrap();
+        let edge_cfg = cfg.edge.expect("edge config present");
+        assert_eq!(edge_cfg.routes.len(), 1);
+        assert_eq!(edge_cfg.routes[0].domains, vec!["blog.example.com"]);
+        assert!(edge_cfg.routes[0].basic_auth_header.is_some());
+
+        // Overview aggregates 4 regions cleanly
+        let Json(overview) = edge_overview(AdminAuth, State(state.clone())).await.unwrap();
+        assert_eq!(overview.regions.len(), 4);
+        assert_eq!(overview.regions[0].region, EdgeRegion::Jp);
+        assert_eq!(overview.regions[0].total_nodes, 1);
+        assert_eq!(overview.sites.len(), 1);
+
+        // Updating without basic_auth_pass preserves the existing secret
+        let Json(updated_view) = update_edge_site(
+            AdminAuth,
+            State(state.clone()),
+            Path(site_view.id),
+            Json(CreateEdgeSiteRequest {
+                name: "Blog v2".into(),
+                enabled: true,
+                domains: vec!["blog.example.com".into()],
+                regions: vec![EdgeRegion::Jp, EdgeRegion::Hk],
+                origin_url: "https://198.51.100.50:443".into(),
+                origin_node_id: None,
+                origin_host_header: "blog.example.com".into(),
+                preserve_host: false,
+                origin_insecure_tls: true,
+                enable_https: true,
+                force_https: true,
+                enable_websocket: true,
+                basic_auth_enabled: true,
+                basic_auth_user: "owner".into(),
+                basic_auth_pass: None,
+                dns_sync_enabled: false,
+                cert_id: None,
+                remark: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated_view.name, "Blog v2");
+        assert!(updated_view.basic_auth_configured);
+        let stored = state.db.get_edge_site(site_view.id).await.unwrap().unwrap();
+        assert_eq!(stored.basic_auth_pass, "s3cr3t");
+
+        // Deleting removes the route from node config
+        let _ = delete_edge_site(AdminAuth, State(state.clone()), Path(site_view.id))
+            .await
+            .unwrap();
+        let cfg_after = state.build_node_config(jp_view.node.id).await.unwrap();
+        assert!(cfg_after.edge.unwrap().routes.is_empty());
     }
 }

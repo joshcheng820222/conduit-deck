@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Copy,
   Gauge,
+  Globe,
   Layers,
   LayoutGrid,
   Link2,
@@ -61,6 +62,7 @@ import { resolveNodeCountry } from '../utils/country';
 import { countTotalIxPairs } from '../utils/ixPairs';
 import { CountryLabel } from '../components/CountryFlag';
 import { LANDING_PROTOCOL_META } from '../utils/landingShare';
+import { edgeRegionLabel } from '../utils/edge';
 import {
   TCP_BUFFER_PROFILE_OPTIONS,
   TCP_COMMON_CC_OPTIONS,
@@ -110,7 +112,7 @@ interface NodesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.8.0';
+const TARGET_NODE_VERSION = '1.9.0';
 const WS_DISCONNECTED_BADGE_TOOLTIP =
   'HTTP 心跳正常，但 WebSocket 控制通道未连接；远程终端、规则诊断与一键升级暂不可用，请重启节点服务或升级至 v1.3.1+';
 const WS_DISCONNECTED_ACTION_TOOLTIP =
@@ -945,6 +947,25 @@ export function NodesPage({
                         )}
                         {n.region && <Badge tone="neutral">{n.region}</Badge>}
                         {n.line_tag && <Badge tone="neutral">{n.line_tag}</Badge>}
+                        {n.edge_enabled && (
+                          <Badge
+                            tone={
+                              n.edge_status?.last_error
+                                ? 'warn'
+                                : n.edge_status?.running
+                                  ? 'accent'
+                                  : 'neutral'
+                            }
+                            title={
+                              n.edge_status?.last_error
+                                ? `边缘异常: ${n.edge_status.last_error}`
+                                : `边缘节点已启用 · 路由 ${n.edge_status?.active_routes ?? 0} 条 · 证书 ${n.edge_status?.loaded_certs ?? 0} 张`
+                            }
+                          >
+                            <Globe className="h-2.5 w-2.5" strokeWidth={2} />
+                            Edge · {edgeRegionLabel(n.edge_region)}
+                          </Badge>
+                        )}
                         {tcpBadge && (
                           <Badge
                             tone={tcpBadge.tone}
@@ -1521,6 +1542,25 @@ export function NodesPage({
                         {n.ip_stack === 'ipv6' && <Badge tone="neutral">IPv6</Badge>}
                         {n.ip_stack === 'dual' && <Badge tone="ok">双栈</Badge>}
                         {n.is_po_intranet && <Badge tone="warn">PO 内网</Badge>}
+                        {n.edge_enabled && (
+                          <Badge
+                            tone={
+                              n.edge_status?.last_error
+                                ? 'warn'
+                                : n.edge_status?.running
+                                  ? 'accent'
+                                  : 'neutral'
+                            }
+                            title={
+                              n.edge_status?.last_error
+                                ? `边缘异常: ${n.edge_status.last_error}`
+                                : `边缘节点已启用 · 路由 ${n.edge_status?.active_routes ?? 0} 条 · 证书 ${n.edge_status?.loaded_certs ?? 0} 张`
+                            }
+                          >
+                            <Globe className="h-2.5 w-2.5" strokeWidth={2} />
+                            Edge · {edgeRegionLabel(n.edge_region)}
+                          </Badge>
+                        )}
                         {wsDisconnected && (
                           <Badge
                             tone="warn"

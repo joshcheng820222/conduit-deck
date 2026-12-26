@@ -2,10 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 
 use conduit_deck_shared::models::{
-    BlockedProtocol, ForwardRule, LoadBalanceStrategy, Node, Protocol, ProxyProtocolVersion,
+    cert_matches_domain, BlockedProtocol, EdgeSite, EdgeTlsCert, ForwardRule,
+    LandingProtocolSummary, LoadBalanceStrategy, Node, Protocol, ProxyProtocolVersion,
     RuleHopEndpoint, RuleMode,
 };
-use conduit_deck_shared::protocol::{ListenerConfig, ProxyProtocolConfig};
+use conduit_deck_shared::protocol::{
+    ListenerConfig, NodeEdgeCertBundle, NodeEdgeConfig, NodeEdgeRoute, ProxyProtocolConfig,
+};
 
 pub fn format_host_port(host: &str, port: u16) -> String {
     let h = host.trim();
@@ -444,6 +447,169 @@ pub fn compile_node_listeners_for_version(
     listeners
 }
 
+/// Compile the active Edge L7 reverse-proxy configuration for a node.
+/// Returns `None` if edge mode is disabled or no region is assigned.
+pub fn compile_node_edge_config(
+    node: &Node,
+    sites: &[EdgeSite],
+    certs: &[EdgeTlsCert],
+) -> Option<NodeEdgeConfig> {
+    if !node.edge_enabled {
+        return None;
+    }
+    let region = node.edge_region?;
+    let http_port = if node.edge_http_port == 0 {
+        80
+    } else {
+        node.edge_http_port
+    };
+    let https_port = if node.edge_https_port == 0 {
+        443
+    } else {
+        node.edge_https_port
+    };
+
+    let mut routes = Vec::new();
+    let mut included_cert_idx: HashMap<i64, usize> = HashMap::new();
+    let mut cert_bundles: Vec<NodeEdgeCertBundle> = Vec::new();
+
+    for site in sites {
+        if !site.enabled || !site.regions.contains(&region) || site.domains.is_empty() {
+            continue;
+        }
+        let basic_auth_header = if site.basic_auth_enabled
+            && !site.basic_auth_user.trim().is_empty()
+        {
+            let creds = format!("{}:{}", site.basic_auth_user, site.basic_auth_pass);
+            Some(format!(
+                "Basic {}",
+                conduit_deck_shared::base64::encode(creds.as_bytes())
+            ))
+        } else {
+            None
+        };
+
+        routes.push(NodeEdgeRoute {
+            site_id: site.id,
+            domains: site.domains.clone(),
+            origin_url: site.origin_url.clone(),
+            origin_host_header: site.origin_host_header.clone(),
+            preserve_host: site.preserve_host,
+            origin_insecure_tls: site.origin_insecure_tls,
+            enable_https: site.enable_https,
+            force_https: site.force_https,
+            enable_websocket: site.enable_websocket,
+            basic_auth_header,
+        });
+
+        if site.enable_https {
+            for domain in &site.domains {
+                let matched = site
+                    .cert_id
+                    .and_then(|cid| {
+                        certs
+                            .iter()
+                            .find(|c| c.id == cid && !c.cert_pem.is_empty() && !c.key_pem.is_empty())
+                    })
+                    .or_else(|| {
+                        certs.iter().find(|c| {
+                            c.status == "active"
+                                && !c.cert_pem.is_empty()
+                                && !c.key_pem.is_empty()
+                                && c.domain.eq_ignore_ascii_case(domain)
+                        })
+                    })
+                    .or_else(|| {
+                        certs.iter().find(|c| {
+                            c.status == "active"
+                                && !c.cert_pem.is_empty()
+                                && !c.key_pem.is_empty()
+                                && cert_matches_domain(&c.domain, domain)
+                        })
+                    });
+
+                if let Some(cert) = matched {
+                    let dom_lower = domain.to_ascii_lowercase();
+                    if let Some(&idx) = included_cert_idx.get(&cert.id) {
+                        if !cert_bundles[idx]
+                            .domains
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&dom_lower))
+                        {
+                            cert_bundles[idx].domains.push(dom_lower);
+                        }
+                    } else {
+                        let mut bundle_domains = vec![cert.domain.to_ascii_lowercase()];
+                        if !bundle_domains
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&dom_lower))
+                        {
+                            bundle_domains.push(dom_lower);
+                        }
+                        let idx = cert_bundles.len();
+                        included_cert_idx.insert(cert.id, idx);
+                        cert_bundles.push(NodeEdgeCertBundle {
+                            domains: bundle_domains,
+                            cert_pem: cert.cert_pem.clone(),
+                            key_pem: cert.key_pem.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Some(NodeEdgeConfig {
+        http_port,
+        https_port,
+        routes,
+        certs: cert_bundles,
+    })
+}
+
+/// Detect port conflicts between Edge HTTP/HTTPS ports and existing forwarding
+/// rules or installed landing protocols on the same node.
+pub fn check_edge_port_conflicts(
+    node: &Node,
+    http_port: u16,
+    https_port: u16,
+    rules: &[ForwardRule],
+    landing_protocols: &[LandingProtocolSummary],
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+    let check_ports = if http_port == https_port {
+        vec![http_port]
+    } else {
+        vec![http_port, https_port]
+    };
+
+    for port in &check_ports {
+        for r in rules {
+            if !r.enabled || !matches!(r.protocol, Protocol::Tcp | Protocol::TcpUdp) {
+                continue;
+            }
+            if r.port_bindings()
+                .into_iter()
+                .any(|(nid, p)| nid == node.id && p == *port)
+            {
+                conflicts.push(format!(
+                    "端口 {port} 已被转发规则「{}」(#{}) 占用",
+                    r.name, r.id
+                ));
+            }
+        }
+        for lp in landing_protocols {
+            if lp.installed && lp.port == *port {
+                conflicts.push(format!(
+                    "端口 {port} 已被本机协议 {:?} 占用",
+                    lp.protocol
+                ));
+            }
+        }
+    }
+    conflicts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,6 +644,10 @@ mod tests {
             blocked_protocols: Vec::new(),
             landing_desired_protocols: Vec::new(),
             tcp_tuning: None,
+            edge_enabled: false,
+            edge_region: None,
+            edge_http_port: 80,
+            edge_https_port: 443,
             created_at: String::new(),
         }
     }
@@ -1129,5 +1299,107 @@ mod tests {
             vec![BlockedProtocol::Socks, BlockedProtocol::Http]
         );
         assert!(l_exit[1].blocked_protocols.is_empty());
+    }
+
+    #[test]
+    fn compile_node_edge_config_filters_by_region_matches_wildcard_certs_and_encodes_auth() {
+        use conduit_deck_shared::models::EdgeRegion;
+
+        let mut jp = sample_node(10, NodeRole::OverseasDirect, "203.0.113.10", "");
+        jp.edge_enabled = true;
+        jp.edge_region = Some(EdgeRegion::Jp);
+        let mut us = sample_node(11, NodeRole::OverseasDirect, "203.0.113.11", "");
+        us.edge_enabled = true;
+        us.edge_region = Some(EdgeRegion::Us);
+        let plain = sample_node(12, NodeRole::OverseasDirect, "203.0.113.12", "");
+
+        let certs = vec![EdgeTlsCert {
+            id: 1,
+            domain: "*.example.com".into(),
+            dns_provider: "dns_cf".into(),
+            cert_pem: "CERT".into(),
+            key_pem: "KEY".into(),
+            not_after: None,
+            status: "active".into(),
+            last_error: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+        let sites = vec![EdgeSite {
+            id: 100,
+            name: "Web".into(),
+            enabled: true,
+            domains: vec!["app.example.com".into()],
+            regions: vec![EdgeRegion::Jp],
+            origin_url: "http://198.51.100.5:8080".into(),
+            origin_node_id: None,
+            origin_host_header: String::new(),
+            preserve_host: false,
+            origin_insecure_tls: false,
+            enable_https: true,
+            force_https: true,
+            enable_websocket: true,
+            basic_auth_enabled: true,
+            basic_auth_user: "ops".into(),
+            basic_auth_pass: "pw".into(),
+            dns_sync_enabled: false,
+            dns_sync_status: "off".into(),
+            dns_last_error: String::new(),
+            dns_synced_ips: vec![],
+            cert_id: None,
+            requests_total: 0,
+            bytes_in_total: 0,
+            bytes_out_total: 0,
+            status_2xx_total: 0,
+            status_4xx_total: 0,
+            status_5xx_total: 0,
+            remark: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        }];
+
+        assert!(compile_node_edge_config(&plain, &sites, &certs).is_none());
+
+        let jp_cfg = compile_node_edge_config(&jp, &sites, &certs).unwrap();
+        assert_eq!(jp_cfg.http_port, 80);
+        assert_eq!(jp_cfg.https_port, 443);
+        assert_eq!(jp_cfg.routes.len(), 1);
+        assert_eq!(jp_cfg.certs.len(), 1);
+        assert_eq!(
+            jp_cfg.certs[0].domains,
+            vec!["*.example.com".to_string(), "app.example.com".to_string()]
+        );
+        assert_eq!(
+            jp_cfg.routes[0].basic_auth_header.as_deref(),
+            Some("Basic b3BzOnB3")
+        );
+
+        // Explicit cert_id pointing to a wildcard cert also includes the apex domain
+        let mut apex_site = sites[0].clone();
+        apex_site.id = 101;
+        apex_site.domains = vec!["example.com".into()];
+        apex_site.cert_id = Some(1);
+        let jp_apex_cfg =
+            compile_node_edge_config(&jp, &[sites[0].clone(), apex_site], &certs).unwrap();
+        assert_eq!(jp_apex_cfg.certs.len(), 1);
+        assert!(jp_apex_cfg.certs[0]
+            .domains
+            .contains(&"example.com".to_string()));
+
+        let us_cfg = compile_node_edge_config(&us, &sites, &certs).unwrap();
+        assert!(us_cfg.routes.is_empty());
+        assert!(us_cfg.certs.is_empty());
+
+        let lp = LandingProtocolSummary {
+            protocol: conduit_deck_shared::models::LandingProtocolKind::Anytls,
+            installed: true,
+            running: true,
+            port: 443,
+            transport: Protocol::Tcp,
+            detail: String::new(),
+        };
+        let conflicts = check_edge_port_conflicts(&jp, 80, 443, &[], &[lp]);
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].contains("443"));
     }
 }
