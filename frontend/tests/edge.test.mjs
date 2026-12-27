@@ -61,3 +61,24 @@ test('detectEdgePortConflicts detects matching ports and installed landing servi
   assert.equal(conflicts.length, 1);
   assert.match(conflicts[0], /ANYTLS/);
 });
+
+test('defaultEdgeWafConfig keeps all WAF toggles off and helpers count/format cleanly', () => {
+  const waf = edge.defaultEdgeWafConfig();
+  assert.equal(waf.enabled, false);
+  assert.equal(waf.rate_limit_enabled, false);
+  assert.equal(waf.block_sensitive_paths, false);
+  assert.equal(waf.block_sqli_xss_traversal, false);
+  assert.equal(waf.block_bad_ua, false);
+  assert.equal(waf.pow_enabled, false);
+  assert.equal(edge.countActiveWafFeatures(waf), 0);
+
+  waf.enabled = true;
+  waf.block_sensitive_paths = true;
+  waf.pow_enabled = true;
+  waf.ip_blacklist = ['198.51.100.1'];
+  assert.equal(edge.countActiveWafFeatures(waf), 3);
+  assert.deepEqual(edge.parseLinesInput('1.1.1.1\n2.2.2.2, 1.1.1.1; '), ['1.1.1.1', '2.2.2.2']);
+  assert.equal(edge.formatWafRuleLabel('attack_pattern'), 'SQLi/XSS/穿越');
+  assert.equal(edge.formatWafActionBadge('block').tone, 'err');
+  assert.equal(edge.formatWafActionBadge('observe').tone, 'warn');
+});

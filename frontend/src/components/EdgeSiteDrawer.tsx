@@ -1,14 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Globe, Lock, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, Globe, Lock, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   CreateEdgeSitePayload,
   EdgeRegion,
   EdgeSiteView,
   EdgeTlsCertView,
+  EdgeWafConfig,
   NodeView,
 } from '../api/types';
-import { EDGE_REGIONS, formatEdgeCertStatus, parseDomainsInput } from '../utils/edge';
+import {
+  EDGE_REGIONS,
+  defaultEdgeWafConfig,
+  formatEdgeCertStatus,
+  parseDomainsInput,
+  parseLinesInput,
+} from '../utils/edge';
 import { Badge, Drawer } from './ui';
 
 interface EdgeSiteDrawerProps {
@@ -51,6 +58,12 @@ export function EdgeSiteDrawer({
   const [basicAuthPass, setBasicAuthPass] = useState('');
   const [dnsSyncEnabled, setDnsSyncEnabled] = useState(false);
   const [certId, setCertId] = useState<number | null>(null);
+  const [wafConfig, setWafConfig] = useState<EdgeWafConfig>(() => defaultEdgeWafConfig());
+  const [wafWhitelistText, setWafWhitelistText] = useState('');
+  const [wafBlacklistText, setWafBlacklistText] = useState('');
+  const [wafCustomPathsText, setWafCustomPathsText] = useState('');
+  const [wafCustomUasText, setWafCustomUasText] = useState('');
+  const [wafMaxBodyMb, setWafMaxBodyMb] = useState('0');
   const [remark, setRemark] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -76,6 +89,13 @@ export function EdgeSiteDrawer({
       setBasicAuthPass('');
       setDnsSyncEnabled(editing.dns_sync_enabled);
       setCertId(editing.cert_id ?? null);
+      const w = editing.waf_config ? { ...defaultEdgeWafConfig(), ...editing.waf_config } : defaultEdgeWafConfig();
+      setWafConfig(w);
+      setWafWhitelistText((w.ip_whitelist ?? []).join('\n'));
+      setWafBlacklistText((w.ip_blacklist ?? []).join('\n'));
+      setWafCustomPathsText((w.custom_blocked_paths ?? []).join('\n'));
+      setWafCustomUasText((w.custom_blocked_uas ?? []).join('\n'));
+      setWafMaxBodyMb(w.max_body_bytes > 0 ? String(Math.round((w.max_body_bytes / (1024 * 1024)) * 100) / 100) : '0');
       setRemark(editing.remark || '');
     } else {
       setName('');
@@ -95,6 +115,12 @@ export function EdgeSiteDrawer({
       setBasicAuthPass('');
       setDnsSyncEnabled(cfDnsConfigured);
       setCertId(null);
+      setWafConfig(defaultEdgeWafConfig());
+      setWafWhitelistText('');
+      setWafBlacklistText('');
+      setWafCustomPathsText('');
+      setWafCustomUasText('');
+      setWafMaxBodyMb('0');
       setRemark('');
     }
   }, [open, editing, cfDnsConfigured]);
@@ -165,6 +191,25 @@ export function EdgeSiteDrawer({
       }
     }
 
+    const maxBodyMbNum = Number(wafMaxBodyMb.trim() || '0');
+    const maxBodyBytes =
+      Number.isFinite(maxBodyMbNum) && maxBodyMbNum > 0
+        ? Math.round(maxBodyMbNum * 1024 * 1024)
+        : 0;
+    const finalWaf: EdgeWafConfig = {
+      ...wafConfig,
+      rate_limit_rps: Math.max(1, Math.round(Number(wafConfig.rate_limit_rps) || 20)),
+      rate_limit_burst: Math.max(1, Math.round(Number(wafConfig.rate_limit_burst) || 40)),
+      rate_limit_ban_secs: Math.max(0, Math.round(Number(wafConfig.rate_limit_ban_secs) || 0)),
+      max_body_bytes: maxBodyBytes,
+      pow_difficulty: Math.min(6, Math.max(1, Math.round(Number(wafConfig.pow_difficulty) || 4))),
+      pow_ttl_secs: Math.min(604800, Math.max(60, Math.round(Number(wafConfig.pow_ttl_secs) || 3600))),
+      ip_whitelist: parseLinesInput(wafWhitelistText),
+      ip_blacklist: parseLinesInput(wafBlacklistText),
+      custom_blocked_paths: parseLinesInput(wafCustomPathsText),
+      custom_blocked_uas: parseLinesInput(wafCustomUasText),
+    };
+
     const payload: CreateEdgeSitePayload = {
       name: name.trim(),
       enabled,
@@ -183,6 +228,7 @@ export function EdgeSiteDrawer({
       basic_auth_pass: basicAuthPass ? basicAuthPass : null,
       dns_sync_enabled: dnsSyncEnabled,
       cert_id: certId,
+      waf_config: finalWaf,
       remark: remark.trim(),
     };
 
@@ -530,6 +576,325 @@ export function EdgeSiteDrawer({
               >
                 去系统设置填写
               </button>
+            </div>
+          )}
+        </div>
+
+        {/* Optional L7 WAF Protection (all switches OFF by default) */}
+        <div
+          className="rounded-[var(--r-md)] border p-3.5 space-y-3"
+          style={{
+            borderColor: wafConfig.enabled
+              ? 'color-mix(in srgb, var(--accent) 40%, var(--border))'
+              : 'var(--border)',
+            backgroundColor: wafConfig.enabled
+              ? 'color-mix(in srgb, var(--accent-soft) 55%, var(--bg-well))'
+              : 'var(--bg-well)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-[12px] font-semibold text-[var(--text-primary)]">
+              <ShieldAlert className="h-3.5 w-3.5 text-[var(--accent-soft-fg)]" />
+              WAF 应用层防护
+              <Badge tone={wafConfig.enabled ? (wafConfig.mode === 'observe' ? 'warn' : 'ok') : 'neutral'}>
+                {wafConfig.enabled ? (wafConfig.mode === 'observe' ? '仅观察' : '已开启') : '默认关闭'}
+              </Badge>
+            </div>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] select-none">
+              <input
+                type="checkbox"
+                checked={wafConfig.enabled}
+                onChange={(e) => setWafConfig((p) => ({ ...p, enabled: e.target.checked }))}
+                className="h-3.5 w-3.5 accent-[var(--accent)]"
+              />
+              启用 WAF
+            </label>
+          </div>
+          <p className="text-[11.5px] text-[var(--text-muted)]">
+            所有防护项均默认关闭，可按站点需要单独勾选（纯 Rust 内置执行，无需额外 Redis）。
+          </p>
+
+          {wafConfig.enabled && (
+            <div className="space-y-3 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="rd-seg">
+                  <button
+                    type="button"
+                    data-active={wafConfig.mode === 'block'}
+                    onClick={() => setWafConfig((p) => ({ ...p, mode: 'block' }))}
+                    className="rd-seg-btn"
+                  >
+                    拦截模式 (Block)
+                  </button>
+                  <button
+                    type="button"
+                    data-active={wafConfig.mode === 'observe'}
+                    onClick={() => setWafConfig((p) => ({ ...p, mode: 'observe' }))}
+                    className="rd-seg-btn"
+                  >
+                    仅观察 (Observe)
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setWafConfig((p) => ({
+                      ...p,
+                      rate_limit_enabled: true,
+                      block_sensitive_paths: true,
+                      block_sqli_xss_traversal: true,
+                      block_bad_ua: true,
+                    }))
+                  }
+                  className="rd-btn-secondary h-7 px-2.5 text-[11.5px]"
+                >
+                  一键勾选推荐基础规则
+                </button>
+              </div>
+
+              {/* Built-in rules */}
+              <div className="space-y-1.5 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5">
+                <div className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                  内置规则集（ACME HTTP-01 验证路径自动豁免）
+                </div>
+                <div className="flex flex-wrap gap-x-4 gap-y-2">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-primary)] select-none">
+                    <input
+                      type="checkbox"
+                      checked={wafConfig.block_sensitive_paths}
+                      onChange={(e) =>
+                        setWafConfig((p) => ({ ...p, block_sensitive_paths: e.target.checked }))
+                      }
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    敏感路径探测 (.env/.git/wp-login)
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-primary)] select-none">
+                    <input
+                      type="checkbox"
+                      checked={wafConfig.block_sqli_xss_traversal}
+                      onChange={(e) =>
+                        setWafConfig((p) => ({ ...p, block_sqli_xss_traversal: e.target.checked }))
+                      }
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    SQLi / XSS / 路径穿越
+                  </label>
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] text-[var(--text-primary)] select-none">
+                    <input
+                      type="checkbox"
+                      checked={wafConfig.block_bad_ua}
+                      onChange={(e) =>
+                        setWafConfig((p) => ({ ...p, block_bad_ua: e.target.checked }))
+                      }
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    扫描器 / 空 User-Agent
+                  </label>
+                </div>
+              </div>
+
+              {/* Rate limit */}
+              <div className="space-y-2 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    单 IP 限流防 CC
+                  </span>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] select-none">
+                    <input
+                      type="checkbox"
+                      checked={wafConfig.rate_limit_enabled}
+                      onChange={(e) =>
+                        setWafConfig((p) => ({ ...p, rate_limit_enabled: e.target.checked }))
+                      }
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
+                    />
+                    启用
+                  </label>
+                </div>
+                {wafConfig.rate_limit_enabled && (
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="mb-0.5 block text-[11px] text-[var(--text-muted)]">
+                        速率 (RPS)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100000}
+                        value={wafConfig.rate_limit_rps}
+                        onChange={(e) =>
+                          setWafConfig((p) => ({ ...p, rate_limit_rps: Number(e.target.value) }))
+                        }
+                        className="rd-input h-8 font-mono text-[12px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[11px] text-[var(--text-muted)]">
+                        突发上限 (Burst)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={200000}
+                        value={wafConfig.rate_limit_burst}
+                        onChange={(e) =>
+                          setWafConfig((p) => ({ ...p, rate_limit_burst: Number(e.target.value) }))
+                        }
+                        className="rd-input h-8 font-mono text-[12px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-0.5 block text-[11px] text-[var(--text-muted)]">
+                        自动封禁 (秒, 0不封)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={86400}
+                        value={wafConfig.rate_limit_ban_secs}
+                        onChange={(e) =>
+                          setWafConfig((p) => ({
+                            ...p,
+                            rate_limit_ban_secs: Number(e.target.value),
+                          }))
+                        }
+                        className="rd-input h-8 font-mono text-[12px]"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Body limit + PoW */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-[150px_1fr]">
+                <div className="rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5">
+                  <label className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    最大请求体 (MB)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={2048}
+                    step="0.5"
+                    value={wafMaxBodyMb}
+                    onChange={(e) => setWafMaxBodyMb(e.target.value)}
+                    placeholder="0 不限"
+                    className="rd-input h-8 font-mono text-[12px]"
+                  />
+                  <div className="mt-1 text-[10.5px] text-[var(--text-muted)]">0 表示不限制</div>
+                </div>
+
+                <div className="space-y-2 rounded-[var(--r-sm)] border border-[var(--border)] bg-[var(--bg-surface-solid)] p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11.5px] font-medium text-[var(--text-secondary)]">
+                      PoW 无状态浏览器算力挑战
+                    </span>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] select-none">
+                      <input
+                        type="checkbox"
+                        checked={wafConfig.pow_enabled}
+                        onChange={(e) =>
+                          setWafConfig((p) => ({ ...p, pow_enabled: e.target.checked }))
+                        }
+                        className="h-3.5 w-3.5 accent-[var(--accent)]"
+                      />
+                      启用
+                    </label>
+                  </div>
+                  {wafConfig.pow_enabled && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label className="mb-0.5 block text-[11px] text-[var(--text-muted)]">
+                          难度 (1-6)
+                        </label>
+                        <select
+                          value={wafConfig.pow_difficulty}
+                          onChange={(e) =>
+                            setWafConfig((p) => ({ ...p, pow_difficulty: Number(e.target.value) }))
+                          }
+                          className="rd-input h-8 font-mono text-[12px]"
+                        >
+                          <option value={3}>3 (极快)</option>
+                          <option value={4}>4 (推荐)</option>
+                          <option value={5}>5 (较强)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-0.5 block text-[11px] text-[var(--text-muted)]">
+                          Cookie 有效 (秒)
+                        </label>
+                        <input
+                          type="number"
+                          min={60}
+                          max={604800}
+                          value={wafConfig.pow_ttl_secs}
+                          onChange={(e) =>
+                            setWafConfig((p) => ({ ...p, pow_ttl_secs: Number(e.target.value) }))
+                          }
+                          className="rd-input h-8 font-mono text-[12px]"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* IP whitelist / blacklist */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    IP / CIDR 白名单（每行一个，跳过所有检查）
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={wafWhitelistText}
+                    onChange={(e) => setWafWhitelistText(e.target.value)}
+                    placeholder="10.0.0.0/8"
+                    className="rd-input font-mono text-[11.5px]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    IP / CIDR 黑名单（每行一个）
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={wafBlacklistText}
+                    onChange={(e) => setWafBlacklistText(e.target.value)}
+                    placeholder="198.51.100.0/24"
+                    className="rd-input font-mono text-[11.5px]"
+                  />
+                </div>
+              </div>
+
+              {/* Custom paths / UAs */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    自定义拦截路径前缀（可选）
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={wafCustomPathsText}
+                    onChange={(e) => setWafCustomPathsText(e.target.value)}
+                    placeholder="/debug/"
+                    className="rd-input font-mono text-[11.5px]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-[var(--text-secondary)]">
+                    自定义拦截 UA 关键词（可选）
+                  </label>
+                  <textarea
+                    rows={2}
+                    value={wafCustomUasText}
+                    onChange={(e) => setWafCustomUasText(e.target.value)}
+                    placeholder="badbot"
+                    className="rd-input font-mono text-[11.5px]"
+                  />
+                </div>
+              </div>
             </div>
           )}
         </div>

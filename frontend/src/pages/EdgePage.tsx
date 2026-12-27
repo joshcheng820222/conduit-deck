@@ -8,6 +8,7 @@ import {
   Plus,
   RefreshCw,
   Server,
+  ShieldAlert,
   ShieldCheck,
   Trash2,
   Upload,
@@ -19,15 +20,19 @@ import type {
   EdgeRegion,
   EdgeSiteView,
   EdgeTlsCertView,
+  EdgeWafEvent,
   NodeView,
 } from '../api/types';
 import { ACME_DNS_PROVIDER_LIST } from '../utils/acmeProviders';
 import {
   EDGE_REGIONS,
+  countActiveWafFeatures,
   detectEdgePortConflicts,
   edgeRegionLabel,
   formatDnsSyncStatus,
   formatEdgeCertStatus,
+  formatWafActionBadge,
+  formatWafRuleLabel,
   inferEdgeRegionFromCountry,
 } from '../utils/edge';
 import { formatBytes, roleLabel } from '../utils/format';
@@ -50,7 +55,7 @@ interface EdgePageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-type EdgeSubTab = 'sites' | 'nodes' | 'certs';
+type EdgeSubTab = 'sites' | 'nodes' | 'certs' | 'waf';
 
 export function EdgePage({
   nodes,
@@ -94,6 +99,11 @@ export function EdgePage({
   const [renewingCertId, setRenewingCertId] = useState<number | null>(null);
   const [deletingCert, setDeletingCert] = useState<EdgeTlsCertView | null>(null);
 
+  const [wafEvents, setWafEvents] = useState<EdgeWafEvent[]>([]);
+  const [wafLoading, setWafLoading] = useState(false);
+  const [wafSiteFilter, setWafSiteFilter] = useState<number | ''>('');
+  const [confirmClearWaf, setConfirmClearWaf] = useState(false);
+
   const fetchEdge = useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
@@ -116,6 +126,47 @@ export function EdgePage({
     const timer = setInterval(() => fetchEdge(true), 8000);
     return () => clearInterval(timer);
   }, [fetchEdge]);
+
+  const fetchWafEvents = useCallback(
+    async (silent = false) => {
+      if (!silent) setWafLoading(true);
+      try {
+        const list = await api.listEdgeWafEvents({
+          site_id: wafSiteFilter === '' ? undefined : wafSiteFilter,
+          limit: 150,
+        });
+        setWafEvents(list);
+      } catch (err) {
+        if (!silent) {
+          onNotify('err', err instanceof Error ? err.message : '加载 WAF 日志失败');
+        }
+      } finally {
+        if (!silent) setWafLoading(false);
+      }
+    },
+    [wafSiteFilter, onNotify],
+  );
+
+  useEffect(() => {
+    if (subTab !== 'waf') return;
+    fetchWafEvents();
+    const timer = setInterval(() => fetchWafEvents(true), 8000);
+    return () => clearInterval(timer);
+  }, [subTab, fetchWafEvents]);
+
+  const handleClearWafEvents = async () => {
+    setBusyDelete(true);
+    try {
+      await api.clearEdgeWafEvents(wafSiteFilter === '' ? undefined : wafSiteFilter);
+      onNotify('ok', '已清空 WAF 日志');
+      setConfirmClearWaf(false);
+      fetchWafEvents(true);
+    } catch (err) {
+      onNotify('err', err instanceof Error ? err.message : '清空 WAF 日志失败');
+    } finally {
+      setBusyDelete(false);
+    }
+  };
 
   useEffect(() => {
     if (!issueProvider && acmeSettings?.provider) {
@@ -412,7 +463,8 @@ export function EdgePage({
             {(overview?.total_requests ?? 0).toLocaleString()}
           </div>
           <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-            {sites.filter((s) => s.enabled).length} / {sites.length} 站点启用
+            WAF 拦截 {(overview?.total_waf_blocked ?? 0).toLocaleString()} · 挑战{' '}
+            {(overview?.total_waf_challenged ?? 0).toLocaleString()}
           </div>
         </div>
 
@@ -459,6 +511,14 @@ export function EdgePage({
             <ShieldCheck className="h-3.5 w-3.5" />
             TLS 证书 ({certs.length})
           </button>
+          <button
+            type="button"
+            className={subTab === 'waf' ? 'is-active' : ''}
+            onClick={() => setSubTab('waf')}
+          >
+            <ShieldAlert className="h-3.5 w-3.5" />
+            WAF 拦截日志
+          </button>
         </div>
 
         {subTab === 'sites' && (
@@ -468,6 +528,42 @@ export function EdgePage({
             placeholder="搜索域名 / 名称 / 源站..."
             className="rd-input w-full sm:w-[240px]"
           />
+        )}
+        {subTab === 'waf' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={wafSiteFilter}
+              onChange={(e) =>
+                setWafSiteFilter(e.target.value ? Number(e.target.value) : '')
+              }
+              className="rd-input w-auto min-w-[160px]"
+            >
+              <option value="">全部站点</option>
+              {sites.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => fetchWafEvents()}
+              disabled={wafLoading}
+              className="rd-btn-secondary"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${wafLoading ? 'animate-spin' : ''}`} />
+              刷新
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmClearWaf(true)}
+              disabled={wafEvents.length === 0}
+              className="rd-btn-secondary"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              清空日志
+            </button>
+          </div>
         )}
         {subTab === 'certs' && (
           <div className="flex items-center gap-2">
@@ -545,6 +641,20 @@ export function EdgePage({
                                 Auth
                               </Badge>
                             )}
+                            {(() => {
+                              const n = countActiveWafFeatures(site.waf_config);
+                              if (!site.waf_config?.enabled) return null;
+                              const isObs = site.waf_config.mode === 'observe';
+                              return (
+                                <Badge
+                                  tone={isObs ? 'warn' : 'ok'}
+                                  title={`WAF 拦截 ${site.waf_blocked_total ?? 0} · 挑战 ${site.waf_challenged_total ?? 0} · 观察 ${site.waf_observed_total ?? 0}`}
+                                >
+                                  <ShieldAlert className="h-2.5 w-2.5" />
+                                  {isObs ? `观察 ${n}` : `WAF ${n}`}
+                                </Badge>
+                              );
+                            })()}
                           </div>
                           <div className="mt-1 flex flex-wrap gap-1 pl-4 font-mono text-[11px] text-[var(--text-muted)]">
                             {site.domains.map((d) => (
@@ -882,6 +992,73 @@ export function EdgePage({
         </div>
       )}
 
+      {/* Tab 4: WAF Events */}
+      {subTab === 'waf' && (
+        <div className="rd-surface rd-sheen overflow-hidden">
+          {wafEvents.length === 0 ? (
+            <EmptyState
+              icon={<ShieldAlert className="h-5 w-5" />}
+              title="暂无 WAF 拦截或观察记录"
+              description="在站点的编辑抽屉中按需开启 WAF 防护规则后，命中事件会随节点心跳实时汇总至此。"
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="rd-table w-full text-left text-[12px]">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>站点 / 节点</th>
+                    <th>来源 IP</th>
+                    <th>请求</th>
+                    <th>命中规则</th>
+                    <th>动作</th>
+                    <th>User-Agent</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {wafEvents.map((ev) => {
+                    const act = formatWafActionBadge(ev.action);
+                    return (
+                      <tr key={ev.id}>
+                        <td className="font-mono text-[11px] text-[var(--text-muted)] whitespace-nowrap">
+                          {ev.created_at.replace('T', ' ').slice(0, 19)}
+                        </td>
+                        <td className="whitespace-nowrap">
+                          <div className="font-medium text-[var(--text-primary)]">
+                            {ev.site_name || `#${ev.site_id}`}
+                          </div>
+                          <div className="text-[10.5px] text-[var(--text-muted)]">
+                            {ev.node_name || `节点 #${ev.node_id}`}
+                          </div>
+                        </td>
+                        <td className="font-mono text-[11.5px] text-[var(--text-primary)] whitespace-nowrap">
+                          {ev.client_ip}
+                        </td>
+                        <td className="font-mono text-[11px] max-w-[260px] truncate" title={`${ev.method} ${ev.host}${ev.path}`}>
+                          <span className="text-[var(--text-muted)]">{ev.method}</span>{' '}
+                          <span className="text-[var(--text-secondary)]">{ev.path}</span>
+                        </td>
+                        <td>
+                          <Badge tone="neutral">{formatWafRuleLabel(ev.rule)}</Badge>
+                        </td>
+                        <td className="whitespace-nowrap">
+                          <Badge tone={act.tone}>
+                            {act.label} {ev.status}
+                          </Badge>
+                        </td>
+                        <td className="max-w-[180px] truncate font-mono text-[10.5px] text-[var(--text-muted)]" title={ev.user_agent}>
+                          {ev.user_agent || '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Site Drawer */}
       <EdgeSiteDrawer
         open={siteDrawerOpen}
@@ -1178,6 +1355,19 @@ export function EdgePage({
         busy={busyDelete}
         onConfirm={handleDeleteCert}
         onCancel={() => setDeletingCert(null)}
+      />
+
+      <ConfirmDialog
+        open={confirmClearWaf}
+        title="确认清空 WAF 拦截日志？"
+        description={
+          wafSiteFilter === ''
+            ? '将删除所有站点的 WAF 事件日志（不影响站点累计拦截计数）。'
+            : '将删除当前筛选站点的 WAF 事件日志（不影响站点累计拦截计数）。'
+        }
+        busy={busyDelete}
+        onConfirm={handleClearWafEvents}
+        onCancel={() => setConfirmClearWaf(false)}
       />
     </div>
   );

@@ -1353,6 +1353,14 @@ pub struct EdgeSite {
     #[serde(default)]
     pub status_5xx_total: u64,
     #[serde(default)]
+    pub waf_config: EdgeWafConfig,
+    #[serde(default)]
+    pub waf_blocked_total: u64,
+    #[serde(default)]
+    pub waf_challenged_total: u64,
+    #[serde(default)]
+    pub waf_observed_total: u64,
+    #[serde(default)]
     pub remark: String,
     pub created_at: String,
     pub updated_at: String,
@@ -1395,6 +1403,14 @@ pub struct EdgeSiteView {
     pub status_2xx_total: u64,
     pub status_4xx_total: u64,
     pub status_5xx_total: u64,
+    #[serde(default)]
+    pub waf_config: EdgeWafConfig,
+    #[serde(default)]
+    pub waf_blocked_total: u64,
+    #[serde(default)]
+    pub waf_challenged_total: u64,
+    #[serde(default)]
+    pub waf_observed_total: u64,
     pub remark: String,
     pub created_at: String,
     pub updated_at: String,
@@ -1402,6 +1418,253 @@ pub struct EdgeSiteView {
 
 fn default_true_bool() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeWafMode {
+    #[default]
+    Block,
+    Observe,
+}
+
+impl EdgeWafMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Observe => "observe",
+        }
+    }
+}
+
+fn default_waf_rps() -> u32 {
+    20
+}
+
+fn default_waf_burst() -> u32 {
+    40
+}
+
+fn default_waf_ban_secs() -> u32 {
+    60
+}
+
+fn default_waf_pow_difficulty() -> u8 {
+    4
+}
+
+fn default_waf_pow_ttl_secs() -> u32 {
+    3600
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeWafConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: EdgeWafMode,
+    #[serde(default)]
+    pub rate_limit_enabled: bool,
+    #[serde(default = "default_waf_rps")]
+    pub rate_limit_rps: u32,
+    #[serde(default = "default_waf_burst")]
+    pub rate_limit_burst: u32,
+    #[serde(default = "default_waf_ban_secs")]
+    pub rate_limit_ban_secs: u32,
+    #[serde(default)]
+    pub ip_whitelist: Vec<String>,
+    #[serde(default)]
+    pub ip_blacklist: Vec<String>,
+    #[serde(default)]
+    pub max_body_bytes: u64,
+    #[serde(default)]
+    pub block_sensitive_paths: bool,
+    #[serde(default)]
+    pub block_sqli_xss_traversal: bool,
+    #[serde(default)]
+    pub block_bad_ua: bool,
+    #[serde(default)]
+    pub custom_blocked_paths: Vec<String>,
+    #[serde(default)]
+    pub custom_blocked_uas: Vec<String>,
+    #[serde(default)]
+    pub pow_enabled: bool,
+    #[serde(default = "default_waf_pow_difficulty")]
+    pub pow_difficulty: u8,
+    #[serde(default = "default_waf_pow_ttl_secs")]
+    pub pow_ttl_secs: u32,
+}
+
+impl Default for EdgeWafConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: EdgeWafMode::Block,
+            rate_limit_enabled: false,
+            rate_limit_rps: default_waf_rps(),
+            rate_limit_burst: default_waf_burst(),
+            rate_limit_ban_secs: default_waf_ban_secs(),
+            ip_whitelist: Vec::new(),
+            ip_blacklist: Vec::new(),
+            max_body_bytes: 0,
+            block_sensitive_paths: false,
+            block_sqli_xss_traversal: false,
+            block_bad_ua: false,
+            custom_blocked_paths: Vec::new(),
+            custom_blocked_uas: Vec::new(),
+            pow_enabled: false,
+            pow_difficulty: default_waf_pow_difficulty(),
+            pow_ttl_secs: default_waf_pow_ttl_secs(),
+        }
+    }
+}
+
+fn validate_ip_or_cidr(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("IP/CIDR 不能为空".to_string());
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: std::net::IpAddr = ip_part
+            .trim()
+            .parse()
+            .map_err(|_| format!("无效 IP/CIDR: '{trimmed}'"))?;
+        let prefix: u8 = prefix_part
+            .trim()
+            .parse()
+            .map_err(|_| format!("无效 CIDR 前缀长度: '{trimmed}'"))?;
+        let max_prefix = match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(format!("CIDR 前缀长度超出范围: '{trimmed}'"));
+        }
+        Ok(format!("{ip}/{prefix}"))
+    } else {
+        let ip: std::net::IpAddr = trimmed
+            .parse()
+            .map_err(|_| format!("无效 IP 地址: '{trimmed}'"))?;
+        Ok(ip.to_string())
+    }
+}
+
+pub fn validate_edge_waf_config(cfg: &EdgeWafConfig) -> Result<EdgeWafConfig, String> {
+    let mut out = cfg.clone();
+
+    if out.rate_limit_enabled {
+        if !(1..=100_000).contains(&out.rate_limit_rps) {
+            return Err("限流速率 (RPS) 必须在 1–100000 之间".to_string());
+        }
+        if !(1..=200_000).contains(&out.rate_limit_burst) {
+            return Err("突发请求上限 (Burst) 必须在 1–200000 之间".to_string());
+        }
+    }
+    if out.rate_limit_ban_secs > 86_400 {
+        return Err("自动封禁时长不能超过 86400 秒 (24 小时)".to_string());
+    }
+    if out.max_body_bytes > 2 * 1024 * 1024 * 1024 {
+        return Err("最大请求体上限不能超过 2GB".to_string());
+    }
+    if !(1..=6).contains(&out.pow_difficulty) {
+        return Err("PoW 挑战难度必须在 1–6 之间（推荐 4）".to_string());
+    }
+    if !(60..=604_800).contains(&out.pow_ttl_secs) {
+        return Err("PoW Cookie 有效期必须在 60–604800 秒之间".to_string());
+    }
+
+    let mut clean_wl = Vec::new();
+    for raw in &out.ip_whitelist {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let norm = validate_ip_or_cidr(t)?;
+        if !clean_wl.contains(&norm) {
+            clean_wl.push(norm);
+        }
+    }
+    if clean_wl.len() > 200 {
+        return Err("IP 白名单最多支持 200 条".to_string());
+    }
+    out.ip_whitelist = clean_wl;
+
+    let mut clean_bl = Vec::new();
+    for raw in &out.ip_blacklist {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let norm = validate_ip_or_cidr(t)?;
+        if !clean_bl.contains(&norm) {
+            clean_bl.push(norm);
+        }
+    }
+    if clean_bl.len() > 200 {
+        return Err("IP 黑名单最多支持 200 条".to_string());
+    }
+    out.ip_blacklist = clean_bl;
+
+    let mut clean_paths = Vec::new();
+    for raw in &out.custom_blocked_paths {
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        if t.len() > 200 {
+            return Err("自定义拦截路径单条长度不能超过 200 字符".to_string());
+        }
+        if !clean_paths.contains(&t) {
+            clean_paths.push(t);
+        }
+    }
+    if clean_paths.len() > 200 {
+        return Err("自定义拦截路径最多支持 200 条".to_string());
+    }
+    out.custom_blocked_paths = clean_paths;
+
+    let mut clean_uas = Vec::new();
+    for raw in &out.custom_blocked_uas {
+        let t = raw.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        if t.len() > 200 {
+            return Err("自定义拦截 User-Agent 单条长度不能超过 200 字符".to_string());
+        }
+        if !clean_uas.contains(&t) {
+            clean_uas.push(t);
+        }
+    }
+    if clean_uas.len() > 200 {
+        return Err("自定义拦截 User-Agent 最多支持 200 条".to_string());
+    }
+    out.custom_blocked_uas = clean_uas;
+
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgeWafEvent {
+    #[serde(default)]
+    pub id: i64,
+    pub site_id: i64,
+    #[serde(default)]
+    pub site_name: String,
+    #[serde(default)]
+    pub node_id: i64,
+    #[serde(default)]
+    pub node_name: String,
+    pub client_ip: String,
+    pub host: String,
+    pub method: String,
+    pub path: String,
+    pub rule: String,
+    pub action: String,
+    pub status: u16,
+    #[serde(default)]
+    pub user_agent: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2485,5 +2748,36 @@ mod tests {
         assert!(!cert_matches_domain("*.example.com", "example.com"));
         assert!(!cert_matches_domain("*.example.com", "a.b.example.com"));
         assert!(!cert_matches_domain("app.example.com", "other.example.com"));
+    }
+
+    #[test]
+    fn edge_waf_config_defaults_off_and_validates_cidrs() {
+        let def = EdgeWafConfig::default();
+        assert!(!def.enabled);
+        assert_eq!(def.mode, EdgeWafMode::Block);
+        assert!(!def.rate_limit_enabled);
+        assert!(!def.block_sensitive_paths);
+        assert!(!def.block_sqli_xss_traversal);
+        assert!(!def.block_bad_ua);
+        assert!(!def.pow_enabled);
+        assert_eq!(def.max_body_bytes, 0);
+
+        let mut ok_cfg = def.clone();
+        ok_cfg.enabled = true;
+        ok_cfg.ip_whitelist = vec!["1.2.3.4".into(), "10.0.0.0/8".into(), "2001:db8::/32".into()];
+        ok_cfg.ip_blacklist = vec!["198.51.100.7".into()];
+        ok_cfg.custom_blocked_paths = vec![" /Secret/ ".into()];
+        ok_cfg.custom_blocked_uas = vec![" BadBot ".into()];
+        let validated = validate_edge_waf_config(&ok_cfg).unwrap();
+        assert_eq!(validated.custom_blocked_paths, vec!["/secret/"]);
+        assert_eq!(validated.custom_blocked_uas, vec!["badbot"]);
+
+        let mut bad_cidr = def.clone();
+        bad_cidr.ip_blacklist = vec!["1.2.3.4/33".into()];
+        assert!(validate_edge_waf_config(&bad_cidr).is_err());
+
+        let mut bad_ip = def;
+        bad_ip.ip_whitelist = vec!["not-an-ip".into()];
+        assert!(validate_edge_waf_config(&bad_ip).is_err());
     }
 }

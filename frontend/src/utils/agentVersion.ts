@@ -1,4 +1,4 @@
-export const FALLBACK_UPSTREAM_AGENT_VERSION = '1.9.0';
+export const FALLBACK_UPSTREAM_AGENT_VERSION = '1.10.0';
 
 export function normalizeAgentVersion(raw?: string | null): string | null {
   if (!raw) return null;

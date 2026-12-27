@@ -16,9 +16,10 @@ use conduit_deck_shared::base64::{decode as base64_decode, encode as base64_enco
 use conduit_deck_shared::models::{
     acme_provider_env_keys, acme_provider_required_keys, cert_matches_domain, is_acme_cert_mode,
     is_supported_acme_dns_provider, normalize_country_code, normalize_edge_domain,
-    normalize_node_country, validate_landing_deploy_spec, validate_sni, validate_tcp_tuning,
-    validate_wg_peer_name, BlockedProtocol, EdgeRegion, EdgeSite, EdgeSiteView, EdgeTlsCert,
-    EdgeTlsCertView, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
+    normalize_node_country, validate_edge_waf_config, validate_landing_deploy_spec, validate_sni,
+    validate_tcp_tuning, validate_wg_peer_name, BlockedProtocol, EdgeRegion, EdgeSite,
+    EdgeSiteView, EdgeTlsCert, EdgeTlsCertView, EdgeWafEvent, ForwardRule, IpStack, IxNodePair,
+    LandingProtocolDeploySpec,
     LandingProtocolKind, LandingProtocolSummary, LoadBalanceStrategy, Node, NodeRole, Protocol,
     RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, TcpTuningConfig, TcpTuningResult,
     MAX_EXTRA_EGRESS_STAGES,
@@ -197,6 +198,12 @@ impl AppState {
         self.revision.load(Ordering::SeqCst)
     }
 
+    pub fn derive_edge_pow_secret(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(format!("conduit-deck-edge-pow:{}", self.jwt_secret).as_bytes());
+        hex::encode(digest)
+    }
+
     pub async fn build_node_config(&self, node_id: i64) -> Result<NodeConfigResponse, AppError> {
         let nodes = self.db.list_nodes().await?;
         let rules = self.db.list_rules().await?;
@@ -221,10 +228,11 @@ impl AppState {
         peer_ips.sort();
         let edge_sites = self.db.list_edge_sites().await?;
         let edge_certs = self.db.list_edge_certs().await?;
+        let pow_secret = self.derive_edge_pow_secret();
         let edge = nodes
             .iter()
             .find(|n| n.id == node_id)
-            .and_then(|n| compile_node_edge_config(n, &edge_sites, &edge_certs));
+            .and_then(|n| compile_node_edge_config(n, &edge_sites, &edge_certs, &pow_secret));
         Ok(NodeConfigResponse {
             revision: self.current_revision(),
             listeners,
@@ -424,6 +432,8 @@ pub fn build_router(
         .route("/edge/certs/{id}/renew", post(renew_edge_cert))
         .route("/edge/certs/{id}", axum::routing::delete(delete_edge_cert))
         .route("/edge/nodes/{id}", post(update_edge_node))
+        .route("/edge/waf/events", get(list_edge_waf_events))
+        .route("/edge/waf/events/clear", post(clear_edge_waf_events))
         .route("/node/config", get(node_config))
         .route("/node/ws", get(node_ws))
         .route("/node/report", post(node_report))
@@ -583,6 +593,10 @@ fn build_edge_site_view(site: &EdgeSite, certs: &[EdgeTlsCert]) -> EdgeSiteView 
         status_2xx_total: site.status_2xx_total,
         status_4xx_total: site.status_4xx_total,
         status_5xx_total: site.status_5xx_total,
+        waf_config: site.waf_config.clone(),
+        waf_blocked_total: site.waf_blocked_total,
+        waf_challenged_total: site.waf_challenged_total,
+        waf_observed_total: site.waf_observed_total,
         remark: site.remark.clone(),
         created_at: site.created_at.clone(),
         updated_at: site.updated_at.clone(),
@@ -754,6 +768,8 @@ async fn edge_overview(
     let cert_views: Vec<EdgeTlsCertView> = certs.iter().map(build_edge_cert_view).collect();
     let total_requests = sites.iter().map(|s| s.requests_total).sum();
     let total_bytes_out = sites.iter().map(|s| s.bytes_out_total).sum();
+    let total_waf_blocked = sites.iter().map(|s| s.waf_blocked_total).sum();
+    let total_waf_challenged = sites.iter().map(|s| s.waf_challenged_total).sum();
 
     Ok(Json(EdgeOverviewResponse {
         regions,
@@ -762,6 +778,8 @@ async fn edge_overview(
         cf_dns_configured,
         total_requests,
         total_bytes_out,
+        total_waf_blocked,
+        total_waf_challenged,
     }))
 }
 
@@ -785,6 +803,7 @@ async fn create_edge_site(
     Json(req): Json<CreateEdgeSiteRequest>,
 ) -> Result<(StatusCode, Json<EdgeSiteView>), AppError> {
     let (domains, regions, resolved_pass) = validate_edge_site_request(&req, None)?;
+    let waf_config = validate_edge_waf_config(&req.waf_config).map_err(AppError::bad_request)?;
     if let Some(cid) = req.cert_id {
         if state.db.get_edge_cert(cid).await?.is_none() {
             return Err(AppError::bad_request("指定的证书不存在"));
@@ -824,6 +843,10 @@ async fn create_edge_site(
             status_2xx_total: 0,
             status_4xx_total: 0,
             status_5xx_total: 0,
+            waf_config,
+            waf_blocked_total: 0,
+            waf_challenged_total: 0,
+            waf_observed_total: 0,
             remark: req.remark.trim().to_string(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -849,6 +872,7 @@ async fn update_edge_site(
     };
     let (domains, regions, resolved_pass) =
         validate_edge_site_request(&req, Some(&existing.basic_auth_pass))?;
+    let waf_config = validate_edge_waf_config(&req.waf_config).map_err(AppError::bad_request)?;
     if let Some(cid) = req.cert_id {
         if state.db.get_edge_cert(cid).await?.is_none() {
             return Err(AppError::bad_request("指定的证书不存在"));
@@ -871,6 +895,7 @@ async fn update_edge_site(
     existing.basic_auth_pass = resolved_pass;
     existing.dns_sync_enabled = req.dns_sync_enabled;
     existing.cert_id = req.cert_id;
+    existing.waf_config = waf_config;
     existing.remark = req.remark.trim().to_string();
 
     state.db.update_edge_site(&existing).await?;
@@ -1016,6 +1041,33 @@ async fn delete_edge_cert(
         return Err(AppError::not_found("证书不存在"));
     }
     notify_all_edge_nodes(&state, &[]).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+struct EdgeWafEventsQuery {
+    site_id: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn list_edge_waf_events(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<EdgeWafEventsQuery>,
+) -> Result<Json<Vec<EdgeWafEvent>>, AppError> {
+    let events = state
+        .db
+        .list_edge_waf_events(q.site_id, q.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(events))
+}
+
+async fn clear_edge_waf_events(
+    _auth: AdminAuth,
+    State(state): State<AppState>,
+    Query(q): Query<EdgeWafEventsQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    state.db.clear_edge_waf_events(q.site_id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -9072,6 +9124,13 @@ mod tests {
                 basic_auth_pass: Some("s3cr3t".into()),
                 dns_sync_enabled: false,
                 cert_id: None,
+                waf_config: conduit_deck_shared::models::EdgeWafConfig {
+                    enabled: true,
+                    block_sensitive_paths: true,
+                    pow_enabled: true,
+                    ip_blacklist: vec!["203.0.113.99/32".into()],
+                    ..conduit_deck_shared::models::EdgeWafConfig::default()
+                },
                 remark: String::new(),
             }),
         )
@@ -9081,13 +9140,86 @@ mod tests {
         assert_eq!(site_view.domains, vec!["blog.example.com"]);
         assert!(site_view.basic_auth_configured);
         assert_eq!(site_view.cert_status, "missing");
+        assert!(site_view.waf_config.enabled);
+        assert!(site_view.waf_config.pow_enabled);
 
-        // Node config includes the compiled edge route
+        // Node config includes the compiled edge route + derived PoW secret
         let cfg = state.build_node_config(jp_view.node.id).await.unwrap();
         let edge_cfg = cfg.edge.expect("edge config present");
         assert_eq!(edge_cfg.routes.len(), 1);
         assert_eq!(edge_cfg.routes[0].domains, vec!["blog.example.com"]);
         assert!(edge_cfg.routes[0].basic_auth_header.is_some());
+        assert!(!edge_cfg.routes[0].pow_secret.is_empty());
+
+        // Invalid CIDR in WAF config is rejected with 400
+        let bad_waf = create_edge_site(
+            AdminAuth,
+            State(state.clone()),
+            Json(CreateEdgeSiteRequest {
+                name: "BadWaf".into(),
+                enabled: true,
+                domains: vec!["bad.example.com".into()],
+                regions: vec![EdgeRegion::Jp],
+                origin_url: "http://198.51.100.50:80".into(),
+                origin_node_id: None,
+                origin_host_header: String::new(),
+                preserve_host: false,
+                origin_insecure_tls: false,
+                enable_https: false,
+                force_https: false,
+                enable_websocket: false,
+                basic_auth_enabled: false,
+                basic_auth_user: String::new(),
+                basic_auth_pass: None,
+                dns_sync_enabled: false,
+                cert_id: None,
+                waf_config: conduit_deck_shared::models::EdgeWafConfig {
+                    enabled: true,
+                    ip_blacklist: vec!["999.999.999.999".into()],
+                    ..conduit_deck_shared::models::EdgeWafConfig::default()
+                },
+                remark: String::new(),
+            }),
+        )
+        .await;
+        assert!(bad_waf.is_err());
+
+        // WAF events endpoint returns recorded events
+        state
+            .db
+            .insert_edge_waf_events(
+                jp_view.node.id,
+                &[EdgeWafEvent {
+                    id: 0,
+                    site_id: site_view.id,
+                    site_name: String::new(),
+                    node_id: jp_view.node.id,
+                    node_name: String::new(),
+                    client_ip: "203.0.113.99".into(),
+                    host: "blog.example.com".into(),
+                    method: "GET".into(),
+                    path: "/.env".into(),
+                    rule: "sensitive_path".into(),
+                    action: "block".into(),
+                    status: 403,
+                    user_agent: "curl".into(),
+                    created_at: String::new(),
+                }],
+            )
+            .await
+            .unwrap();
+        let Json(ev_list) = list_edge_waf_events(
+            AdminAuth,
+            State(state.clone()),
+            Query(EdgeWafEventsQuery {
+                site_id: Some(site_view.id),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ev_list.len(), 1);
+        assert_eq!(ev_list[0].rule, "sensitive_path");
 
         // Overview aggregates 4 regions cleanly
         let Json(overview) = edge_overview(AdminAuth, State(state.clone())).await.unwrap();
@@ -9119,6 +9251,7 @@ mod tests {
                 basic_auth_pass: None,
                 dns_sync_enabled: false,
                 cert_id: None,
+                waf_config: conduit_deck_shared::models::EdgeWafConfig::default(),
                 remark: String::new(),
             }),
         )

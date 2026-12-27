@@ -38,5 +38,6 @@ test('isAgentVersionOutdated compares normalized current and upstream versions',
   assert.equal(av.isAgentVersionOutdated('1.9.0', '1.9.0'), false);
   assert.equal(av.isAgentVersionOutdated(null, '1.9.0'), true);
   assert.equal(av.isAgentVersionOutdated('', '1.9.0'), true);
-  assert.equal(av.isAgentVersionOutdated('v1.9.0', null), false);
+  assert.equal(av.isAgentVersionOutdated(`v${av.FALLBACK_UPSTREAM_AGENT_VERSION}`, null), false);
+  assert.equal(av.isAgentVersionOutdated('v1.9.0', null), true);
 });

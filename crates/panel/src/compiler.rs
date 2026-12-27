@@ -453,6 +453,7 @@ pub fn compile_node_edge_config(
     node: &Node,
     sites: &[EdgeSite],
     certs: &[EdgeTlsCert],
+    pow_secret: &str,
 ) -> Option<NodeEdgeConfig> {
     if !node.edge_enabled {
         return None;
@@ -489,6 +490,12 @@ pub fn compile_node_edge_config(
             None
         };
 
+        let route_pow_secret = if site.waf_config.enabled && site.waf_config.pow_enabled {
+            pow_secret.to_string()
+        } else {
+            String::new()
+        };
+
         routes.push(NodeEdgeRoute {
             site_id: site.id,
             domains: site.domains.clone(),
@@ -500,6 +507,8 @@ pub fn compile_node_edge_config(
             force_https: site.force_https,
             enable_websocket: site.enable_websocket,
             basic_auth_header,
+            waf: site.waf_config.clone(),
+            pow_secret: route_pow_secret,
         });
 
         if site.enable_https {
@@ -1353,17 +1362,22 @@ mod tests {
             status_2xx_total: 0,
             status_4xx_total: 0,
             status_5xx_total: 0,
+            waf_config: conduit_deck_shared::models::EdgeWafConfig::default(),
+            waf_blocked_total: 0,
+            waf_challenged_total: 0,
+            waf_observed_total: 0,
             remark: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
         }];
 
-        assert!(compile_node_edge_config(&plain, &sites, &certs).is_none());
+        assert!(compile_node_edge_config(&plain, &sites, &certs, "pow-sec").is_none());
 
-        let jp_cfg = compile_node_edge_config(&jp, &sites, &certs).unwrap();
+        let jp_cfg = compile_node_edge_config(&jp, &sites, &certs, "pow-sec").unwrap();
         assert_eq!(jp_cfg.http_port, 80);
         assert_eq!(jp_cfg.https_port, 443);
         assert_eq!(jp_cfg.routes.len(), 1);
+        assert!(jp_cfg.routes[0].pow_secret.is_empty());
         assert_eq!(jp_cfg.certs.len(), 1);
         assert_eq!(
             jp_cfg.certs[0].domains,
@@ -1379,14 +1393,18 @@ mod tests {
         apex_site.id = 101;
         apex_site.domains = vec!["example.com".into()];
         apex_site.cert_id = Some(1);
+        apex_site.waf_config.enabled = true;
+        apex_site.waf_config.pow_enabled = true;
         let jp_apex_cfg =
-            compile_node_edge_config(&jp, &[sites[0].clone(), apex_site], &certs).unwrap();
+            compile_node_edge_config(&jp, &[sites[0].clone(), apex_site], &certs, "pow-sec")
+                .unwrap();
         assert_eq!(jp_apex_cfg.certs.len(), 1);
         assert!(jp_apex_cfg.certs[0]
             .domains
             .contains(&"example.com".to_string()));
+        assert_eq!(jp_apex_cfg.routes[1].pow_secret, "pow-sec");
 
-        let us_cfg = compile_node_edge_config(&us, &sites, &certs).unwrap();
+        let us_cfg = compile_node_edge_config(&us, &sites, &certs, "pow-sec").unwrap();
         assert!(us_cfg.routes.is_empty());
         assert!(us_cfg.certs.is_empty());
 

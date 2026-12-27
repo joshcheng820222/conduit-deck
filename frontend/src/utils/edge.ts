@@ -1,4 +1,4 @@
-import type { EdgeRegion, LandingProtocolSummary } from '../api/types';
+import type { EdgeRegion, EdgeWafConfig, LandingProtocolSummary } from '../api/types';
 
 export interface EdgeRegionMeta {
   value: EdgeRegion;
@@ -126,5 +126,94 @@ export function formatDnsSyncStatus(status: string): {
     case 'off':
     default:
       return { label: '未开启', tone: 'muted' };
+  }
+}
+
+export function defaultEdgeWafConfig(): EdgeWafConfig {
+  return {
+    enabled: false,
+    mode: 'block',
+    rate_limit_enabled: false,
+    rate_limit_rps: 20,
+    rate_limit_burst: 40,
+    rate_limit_ban_secs: 60,
+    ip_whitelist: [],
+    ip_blacklist: [],
+    max_body_bytes: 0,
+    block_sensitive_paths: false,
+    block_sqli_xss_traversal: false,
+    block_bad_ua: false,
+    custom_blocked_paths: [],
+    custom_blocked_uas: [],
+    pow_enabled: false,
+    pow_difficulty: 4,
+    pow_ttl_secs: 3600,
+  };
+}
+
+export function parseLinesInput(raw: string): string[] {
+  const out: string[] = [];
+  for (const part of raw.split(/[\n,;，；]+/)) {
+    const t = part.trim();
+    if (t && !out.includes(t)) {
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+export function countActiveWafFeatures(waf?: EdgeWafConfig | null): number {
+  if (!waf || !waf.enabled) return 0;
+  let count = 0;
+  if (waf.rate_limit_enabled) count += 1;
+  if (waf.ip_whitelist.length > 0 || waf.ip_blacklist.length > 0) count += 1;
+  if (waf.max_body_bytes > 0) count += 1;
+  if (waf.block_sensitive_paths || waf.custom_blocked_paths.length > 0) count += 1;
+  if (waf.block_sqli_xss_traversal) count += 1;
+  if (waf.block_bad_ua || waf.custom_blocked_uas.length > 0) count += 1;
+  if (waf.pow_enabled) count += 1;
+  return count;
+}
+
+export function formatWafRuleLabel(rule: string): string {
+  switch (rule) {
+    case 'ip_blacklist':
+      return 'IP 黑名单';
+    case 'body_too_large':
+      return '请求体超限';
+    case 'rate_limit':
+      return '触发限流';
+    case 'rate_limit_ban':
+      return '限流封禁';
+    case 'sensitive_path':
+      return '敏感路径探测';
+    case 'custom_path':
+      return '自定义路径';
+    case 'attack_pattern':
+      return 'SQLi/XSS/穿越';
+    case 'bad_ua':
+      return '扫描器 UA';
+    case 'custom_ua':
+      return '自定义 UA';
+    case 'pow_challenge':
+      return 'PoW 挑战';
+    default:
+      return rule || '未知规则';
+  }
+}
+
+export function formatWafActionBadge(action: string): {
+  label: string;
+  tone: 'err' | 'warn' | 'accent' | 'neutral';
+} {
+  switch (action) {
+    case 'block':
+      return { label: '拦截', tone: 'err' };
+    case 'challenge':
+      return { label: '挑战', tone: 'accent' };
+    case 'observe':
+      return { label: '观察', tone: 'warn' };
+    default:
+      return { label: action || '未知', tone: 'neutral' };
   }
 }

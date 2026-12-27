@@ -2,11 +2,11 @@ use std::collections::HashMap;
 
 use crate::models::{
     default_edge_http_port, default_edge_https_port, BlockedProtocol, EdgeRegion, EdgeSiteView,
-    EdgeTlsCertView, ForwardRule, IpStack, IxNodePair, LandingProtocolDeploySpec,
-    LandingProtocolDetail, LandingProtocolKind, LandingProtocolSummary, ListenerError,
-    LoadBalanceStrategy, Node, NodeFlowSnapshot, NodeInterfaceInfo, NodeRole, NodeTcpState,
-    Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode,
-    RuleTarget, TcpTuningConfig, TcpTuningResult, TrafficCountMode, TrafficQuotaCycle,
+    EdgeTlsCertView, EdgeWafConfig, EdgeWafEvent, ForwardRule, IpStack, IxNodePair,
+    LandingProtocolDeploySpec, LandingProtocolDetail, LandingProtocolKind, LandingProtocolSummary,
+    ListenerError, LoadBalanceStrategy, Node, NodeFlowSnapshot, NodeInterfaceInfo, NodeRole,
+    NodeTcpState, Protocol, ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage,
+    RuleMode, RuleTarget, TcpTuningConfig, TcpTuningResult, TrafficCountMode, TrafficQuotaCycle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,10 @@ pub struct NodeEdgeRoute {
     pub enable_websocket: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basic_auth_header: Option<String>,
+    #[serde(default)]
+    pub waf: EdgeWafConfig,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pow_secret: String,
 }
 
 fn default_true_proto() -> bool {
@@ -99,6 +103,12 @@ pub struct EdgeSiteTrafficDelta {
     pub status_2xx: u64,
     pub status_4xx: u64,
     pub status_5xx: u64,
+    #[serde(default)]
+    pub waf_blocked: u64,
+    #[serde(default)]
+    pub waf_challenged: u64,
+    #[serde(default)]
+    pub waf_observed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -112,6 +122,8 @@ pub struct NodeEdgeStatus {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub site_deltas: Vec<EdgeSiteTrafficDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waf_events: Vec<EdgeWafEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -681,6 +693,8 @@ pub struct CreateEdgeSiteRequest {
     #[serde(default)]
     pub cert_id: Option<i64>,
     #[serde(default)]
+    pub waf_config: EdgeWafConfig,
+    #[serde(default)]
     pub remark: String,
 }
 
@@ -729,6 +743,10 @@ pub struct EdgeOverviewResponse {
     pub cf_dns_configured: bool,
     pub total_requests: u64,
     pub total_bytes_out: u64,
+    #[serde(default)]
+    pub total_waf_blocked: u64,
+    #[serde(default)]
+    pub total_waf_challenged: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

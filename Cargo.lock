@@ -238,24 +238,29 @@ dependencies = [
 
 [[package]]
 name = "conduit-deck-node"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "bytes",
  "conduit-deck-shared",
  "dashmap",
  "futures-util",
+ "hex",
+ "hmac",
  "http",
  "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
  "if-addrs",
+ "ipnet",
  "libc",
+ "percent-encoding",
  "reqwest",
  "rustls",
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2",
  "socket2 0.5.10",
  "sysinfo",
  "tokio",
@@ -268,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-deck-panel"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "axum",
  "bcrypt",
@@ -276,10 +281,12 @@ dependencies = [
  "conduit-deck-shared",
  "futures-util",
  "getrandom 0.2.17",
+ "hex",
  "jsonwebtoken",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "tokio",
  "tower-http",
@@ -290,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-deck-shared"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "serde",
  "serde_json",

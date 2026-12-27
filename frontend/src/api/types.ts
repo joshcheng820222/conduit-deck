@@ -32,6 +32,44 @@ export interface TcpTuningResult {
 export type LandingProtocolKind = 'ss' | 'socks' | 'snell' | 'anytls' | 'wg';
 export type LandingServiceOp = 'start' | 'stop' | 'restart';
 export type EdgeRegion = 'jp' | 'hk' | 'us' | 'eu';
+export type EdgeWafMode = 'block' | 'observe';
+
+export interface EdgeWafConfig {
+  enabled: boolean;
+  mode: EdgeWafMode;
+  rate_limit_enabled: boolean;
+  rate_limit_rps: number;
+  rate_limit_burst: number;
+  rate_limit_ban_secs: number;
+  ip_whitelist: string[];
+  ip_blacklist: string[];
+  max_body_bytes: number;
+  block_sensitive_paths: boolean;
+  block_sqli_xss_traversal: boolean;
+  block_bad_ua: boolean;
+  custom_blocked_paths: string[];
+  custom_blocked_uas: string[];
+  pow_enabled: boolean;
+  pow_difficulty: number;
+  pow_ttl_secs: number;
+}
+
+export interface EdgeWafEvent {
+  id: number;
+  site_id: number;
+  site_name: string;
+  node_id: number;
+  node_name: string;
+  client_ip: string;
+  host: string;
+  method: string;
+  path: string;
+  rule: string;
+  action: string;
+  status: number;
+  user_agent: string;
+  created_at: string;
+}
 
 export interface EdgeSiteTrafficDelta {
   site_id: number;
@@ -41,6 +79,9 @@ export interface EdgeSiteTrafficDelta {
   status_2xx: number;
   status_4xx: number;
   status_5xx: number;
+  waf_blocked?: number;
+  waf_challenged?: number;
+  waf_observed?: number;
 }
 
 export interface NodeEdgeStatus {
@@ -51,6 +92,7 @@ export interface NodeEdgeStatus {
   loaded_certs: number;
   last_error?: string | null;
   site_deltas?: EdgeSiteTrafficDelta[];
+  waf_events?: EdgeWafEvent[];
 }
 
 export interface EdgeTlsCertView {
@@ -95,6 +137,10 @@ export interface EdgeSiteView {
   status_2xx_total: number;
   status_4xx_total: number;
   status_5xx_total: number;
+  waf_config?: EdgeWafConfig;
+  waf_blocked_total?: number;
+  waf_challenged_total?: number;
+  waf_observed_total?: number;
   remark: string;
   created_at: string;
   updated_at: string;
@@ -116,6 +162,8 @@ export interface EdgeOverviewResponse {
   cf_dns_configured: boolean;
   total_requests: number;
   total_bytes_out: number;
+  total_waf_blocked?: number;
+  total_waf_challenged?: number;
 }
 
 export interface CreateEdgeSitePayload {
@@ -136,6 +184,7 @@ export interface CreateEdgeSitePayload {
   basic_auth_pass?: string | null;
   dns_sync_enabled: boolean;
   cert_id?: number | null;
+  waf_config?: EdgeWafConfig;
   remark: string;
 }
 

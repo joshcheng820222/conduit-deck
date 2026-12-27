@@ -10,6 +10,7 @@ import type {
   EdgeOverviewResponse,
   EdgeSiteView,
   EdgeTlsCertView,
+  EdgeWafEvent,
   ForwardRule,
   IssueEdgeCertPayload,
   IxNodePair,
@@ -386,6 +387,19 @@ export const api = {
     return request<EdgeNodeUpdateResponse>(`/edge/nodes/${id}`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+  listEdgeWafEvents(params?: { site_id?: number; limit?: number }) {
+    const q = new URLSearchParams();
+    if (params?.site_id) q.set('site_id', String(params.site_id));
+    if (params?.limit) q.set('limit', String(params.limit));
+    const qs = q.toString();
+    return request<EdgeWafEvent[]>(`/edge/waf/events${qs ? `?${qs}` : ''}`);
+  },
+  clearEdgeWafEvents(site_id?: number) {
+    const qs = site_id ? `?site_id=${site_id}` : '';
+    return request<{ ok: boolean }>(`/edge/waf/events/clear${qs}`, {
+      method: 'POST',
     });
   },
 };

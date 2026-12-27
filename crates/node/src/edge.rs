@@ -11,8 +11,9 @@ use conduit_deck_shared::protocol::{
     EdgeSiteTrafficDelta, NodeEdgeCertBundle, NodeEdgeConfig, NodeEdgeRoute, NodeEdgeStatus,
 };
 use http::header::{
-    AUTHORIZATION, CONNECTION, HOST, LOCATION, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TE,
-    TRAILER, TRANSFER_ENCODING, UPGRADE, WWW_AUTHENTICATE,
+    AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, LOCATION, PROXY_AUTHENTICATE,
+    PROXY_AUTHORIZATION, RETRY_AFTER, SET_COOKIE, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
@@ -36,6 +37,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::NodeConfig;
+use crate::edge_waf::{CompiledSiteWaf, EdgeWafEngine, WafDecision};
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type ProxyClient = Client<HttpsConnector<HttpConnector>, ProxyBody>;
@@ -152,8 +154,8 @@ impl ResolvesServerCert for DynamicSniResolver {
 
 #[derive(Default)]
 struct EdgeRoutingTable {
-    exact: HashMap<String, Arc<NodeEdgeRoute>>,
-    wildcards: HashMap<String, Arc<NodeEdgeRoute>>,
+    exact: HashMap<String, (Arc<NodeEdgeRoute>, Arc<CompiledSiteWaf>)>,
+    wildcards: HashMap<String, (Arc<NodeEdgeRoute>, Arc<CompiledSiteWaf>)>,
     route_count: u32,
 }
 
@@ -162,6 +164,11 @@ impl EdgeRoutingTable {
         let mut table = Self::default();
         for route in routes {
             let shared = Arc::new(route.clone());
+            let waf = Arc::new(CompiledSiteWaf::compile(
+                route.site_id,
+                &route.waf,
+                &route.pow_secret,
+            ));
             for raw in &route.domains {
                 let norm = raw.trim().trim_end_matches('.').to_ascii_lowercase();
                 if norm.is_empty() {
@@ -170,9 +177,11 @@ impl EdgeRoutingTable {
                 if let Some(base) = norm.strip_prefix("*.") {
                     table
                         .wildcards
-                        .insert(base.to_string(), Arc::clone(&shared));
+                        .insert(base.to_string(), (Arc::clone(&shared), Arc::clone(&waf)));
                 } else {
-                    table.exact.insert(norm, Arc::clone(&shared));
+                    table
+                        .exact
+                        .insert(norm, (Arc::clone(&shared), Arc::clone(&waf)));
                 }
             }
             table.route_count += 1;
@@ -180,17 +189,17 @@ impl EdgeRoutingTable {
         table
     }
 
-    fn lookup(&self, host: &str) -> Option<Arc<NodeEdgeRoute>> {
+    fn lookup(&self, host: &str) -> Option<(Arc<NodeEdgeRoute>, Arc<CompiledSiteWaf>)> {
         let norm = normalize_host(host);
         if norm.is_empty() {
             return None;
         }
         if let Some(r) = self.exact.get(&norm) {
-            return Some(Arc::clone(r));
+            return Some((Arc::clone(&r.0), Arc::clone(&r.1)));
         }
         if let Some((_, parent)) = norm.split_once('.') {
             if let Some(r) = self.wildcards.get(parent) {
-                return Some(Arc::clone(r));
+                return Some((Arc::clone(&r.0), Arc::clone(&r.1)));
             }
         }
         None
@@ -205,6 +214,9 @@ struct SiteCounters {
     status_2xx: AtomicU64,
     status_4xx: AtomicU64,
     status_5xx: AtomicU64,
+    waf_blocked: AtomicU64,
+    waf_challenged: AtomicU64,
+    waf_observed: AtomicU64,
 }
 
 impl SiteCounters {
@@ -216,6 +228,9 @@ impl SiteCounters {
             status_2xx: AtomicU64::new(0),
             status_4xx: AtomicU64::new(0),
             status_5xx: AtomicU64::new(0),
+            waf_blocked: AtomicU64::new(0),
+            waf_challenged: AtomicU64::new(0),
+            waf_observed: AtomicU64::new(0),
         }
     }
 }
@@ -255,12 +270,18 @@ impl EdgeMetricsStore {
             let status_2xx = c.status_2xx.swap(0, Ordering::Relaxed);
             let status_4xx = c.status_4xx.swap(0, Ordering::Relaxed);
             let status_5xx = c.status_5xx.swap(0, Ordering::Relaxed);
+            let waf_blocked = c.waf_blocked.swap(0, Ordering::Relaxed);
+            let waf_challenged = c.waf_challenged.swap(0, Ordering::Relaxed);
+            let waf_observed = c.waf_observed.swap(0, Ordering::Relaxed);
             if requests > 0
                 || bytes_in > 0
                 || bytes_out > 0
                 || status_2xx > 0
                 || status_4xx > 0
                 || status_5xx > 0
+                || waf_blocked > 0
+                || waf_challenged > 0
+                || waf_observed > 0
             {
                 out.push(EdgeSiteTrafficDelta {
                     site_id,
@@ -270,6 +291,9 @@ impl EdgeMetricsStore {
                     status_2xx,
                     status_4xx,
                     status_5xx,
+                    waf_blocked,
+                    waf_challenged,
+                    waf_observed,
                 });
             }
         }
@@ -404,6 +428,7 @@ struct SharedEdgeContext {
     routes: RwLock<EdgeRoutingTable>,
     sni: Arc<DynamicSniResolver>,
     metrics: EdgeMetricsStore,
+    waf: EdgeWafEngine,
     https_port: AtomicU64,
     client_verified: ProxyClient,
     client_insecure: ProxyClient,
@@ -421,6 +446,7 @@ impl SharedEdgeContext {
             routes: RwLock::new(EdgeRoutingTable::default()),
             sni,
             metrics: EdgeMetricsStore::default(),
+            waf: EdgeWafEngine::new(),
             https_port: AtomicU64::new(443),
             client_verified: build_proxy_client(false, true),
             client_insecure: build_proxy_client(true, true),
@@ -589,6 +615,7 @@ impl EdgeManager {
         let loaded_certs = self.ctx.loaded_certs.load(Ordering::Relaxed) as u32;
         let last_error = self.ctx.last_error.read().ok().and_then(|g| g.clone());
         let site_deltas = self.ctx.metrics.drain_deltas();
+        let waf_events = self.ctx.waf.drain_events();
 
         Some(NodeEdgeStatus {
             running: http_listening || https_listening,
@@ -598,6 +625,7 @@ impl EdgeManager {
             loaded_certs,
             last_error,
             site_deltas,
+            waf_events,
         })
     }
 
@@ -827,8 +855,8 @@ async fn handle_request(
     is_https: bool,
 ) -> Result<Response<ProxyBody>, hyper::Error> {
     let raw_host = extract_request_host(&req);
-    let route = match ctx.routes.read().ok().and_then(|t| t.lookup(&raw_host)) {
-        Some(r) => r,
+    let (route, compiled_waf) = match ctx.routes.read().ok().and_then(|t| t.lookup(&raw_host)) {
+        Some(pair) => pair,
         None => return Ok(simple_response(StatusCode::NOT_FOUND, "Edge site not found\n")),
     };
 
@@ -859,6 +887,109 @@ async fn handle_request(
             resp.headers_mut().insert(LOCATION, val);
         }
         return Ok(resp);
+    }
+
+    // Opt-in L7 WAF evaluation (no-op when disabled)
+    let req_method = req.method().as_str().to_string();
+    let req_pq = req
+        .uri()
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/")
+        .to_string();
+    match ctx.waf.evaluate_request(
+        &compiled_waf,
+        peer_ip,
+        &raw_host,
+        &req_method,
+        &req_pq,
+        req.headers(),
+    ) {
+        WafDecision::Allow => {}
+        WafDecision::Observe { .. } => {
+            counters.waf_observed.fetch_add(1, Ordering::Relaxed);
+        }
+        WafDecision::Block {
+            status,
+            body,
+            retry_after,
+            ..
+        } => {
+            counters.waf_blocked.fetch_add(1, Ordering::Relaxed);
+            record_status(&counters, status);
+            let mut resp = simple_response(status, body);
+            if let Some(secs) = retry_after {
+                if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+                    resp.headers_mut().insert(RETRY_AFTER, val);
+                }
+            }
+            return Ok(resp);
+        }
+        WafDecision::PowChallenge { html } => {
+            counters.waf_challenged.fetch_add(1, Ordering::Relaxed);
+            record_status(&counters, StatusCode::SERVICE_UNAVAILABLE);
+            let mut resp = Response::new(
+                Full::new(Bytes::from(html))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            );
+            *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            return Ok(resp);
+        }
+        WafDecision::PowVerifyEndpoint => {
+            let mut buf = Vec::new();
+            let mut body_stream = req.into_body();
+            while let Some(frame_res) = body_stream.frame().await {
+                let Ok(frame) = frame_res else {
+                    record_status(&counters, StatusCode::BAD_REQUEST);
+                    return Ok(simple_response(StatusCode::BAD_REQUEST, "Bad body\n"));
+                };
+                if let Some(data) = frame.data_ref() {
+                    if buf.len().saturating_add(data.len()) > 4096 {
+                        record_status(&counters, StatusCode::PAYLOAD_TOO_LARGE);
+                        return Ok(simple_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "PoW body too large\n",
+                        ));
+                    }
+                    buf.extend_from_slice(data);
+                }
+            }
+            match ctx
+                .waf
+                .verify_pow_submission(&compiled_waf, peer_ip, is_https, &buf)
+            {
+                Ok(set_cookie) => {
+                    record_status(&counters, StatusCode::OK);
+                    let mut resp = Response::new(
+                        Full::new(Bytes::from_static(br#"{"ok":true}"#))
+                            .map_err(|never| match never {})
+                            .boxed(),
+                    );
+                    *resp.status_mut() = StatusCode::OK;
+                    resp.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    if let Ok(val) = HeaderValue::from_str(&set_cookie) {
+                        resp.headers_mut().insert(SET_COOKIE, val);
+                    }
+                    return Ok(resp);
+                }
+                Err(_) => {
+                    counters.waf_blocked.fetch_add(1, Ordering::Relaxed);
+                    record_status(&counters, StatusCode::FORBIDDEN);
+                    return Ok(simple_response(
+                        StatusCode::FORBIDDEN,
+                        "PoW verification failed\n",
+                    ));
+                }
+            }
+        }
     }
 
     if let Some(ref expected) = route.basic_auth_header {
@@ -1085,6 +1216,8 @@ mod tests {
                     force_https: false,
                     enable_websocket: true,
                     basic_auth_header: None,
+                    waf: conduit_deck_shared::models::EdgeWafConfig::default(),
+                    pow_secret: String::new(),
                 },
                 NodeEdgeRoute {
                     site_id: 2,
@@ -1097,6 +1230,8 @@ mod tests {
                     force_https: false,
                     enable_websocket: false,
                     basic_auth_header: Some("Basic b3BzOnB3".into()),
+                    waf: conduit_deck_shared::models::EdgeWafConfig::default(),
+                    pow_secret: String::new(),
                 },
                 NodeEdgeRoute {
                     site_id: 3,
@@ -1109,6 +1244,8 @@ mod tests {
                     force_https: true,
                     enable_websocket: false,
                     basic_auth_header: None,
+                    waf: conduit_deck_shared::models::EdgeWafConfig::default(),
+                    pow_secret: String::new(),
                 },
             ],
         };
@@ -1180,6 +1317,92 @@ mod tests {
         )
         .await;
         assert!(r_new.starts_with("HTTP/1.1 200 OK"));
+
+        mgr.shutdown().await;
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn edge_proxy_enforces_waf_block_and_observe_modes() {
+        use conduit_deck_shared::models::{EdgeWafConfig, EdgeWafMode};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (backend_port, backend_task) = spawn_mock_backend().await;
+        let http_port = pick_free_port().await;
+        let https_port = pick_free_port().await;
+
+        let mut mgr = EdgeManager::new_with_bind_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let cfg = NodeEdgeConfig {
+            http_port,
+            https_port,
+            certs: vec![],
+            routes: vec![
+                NodeEdgeRoute {
+                    site_id: 10,
+                    domains: vec!["waf.example.test".into()],
+                    origin_url: format!("http://127.0.0.1:{backend_port}"),
+                    origin_host_header: String::new(),
+                    preserve_host: false,
+                    origin_insecure_tls: false,
+                    enable_https: false,
+                    force_https: false,
+                    enable_websocket: false,
+                    basic_auth_header: None,
+                    waf: EdgeWafConfig {
+                        enabled: true,
+                        mode: EdgeWafMode::Block,
+                        block_sensitive_paths: true,
+                        ..EdgeWafConfig::default()
+                    },
+                    pow_secret: String::new(),
+                },
+                NodeEdgeRoute {
+                    site_id: 11,
+                    domains: vec!["obs.example.test".into()],
+                    origin_url: format!("http://127.0.0.1:{backend_port}"),
+                    origin_host_header: String::new(),
+                    preserve_host: false,
+                    origin_insecure_tls: false,
+                    enable_https: false,
+                    force_https: false,
+                    enable_websocket: false,
+                    basic_auth_header: None,
+                    waf: EdgeWafConfig {
+                        enabled: true,
+                        mode: EdgeWafMode::Observe,
+                        block_sensitive_paths: true,
+                        ..EdgeWafConfig::default()
+                    },
+                    pow_secret: String::new(),
+                },
+            ],
+        };
+        mgr.apply_config(Some(&cfg)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let r_block = send_raw_http(
+            http_port,
+            "GET /.env HTTP/1.1\r\nHost: waf.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_block.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let r_obs = send_raw_http(
+            http_port,
+            "GET /.env HTTP/1.1\r\nHost: obs.example.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_obs.starts_with("HTTP/1.1 200 OK"));
+
+        let st = mgr.snapshot_status().unwrap();
+        let d_block = st.site_deltas.iter().find(|d| d.site_id == 10).unwrap();
+        assert_eq!(d_block.waf_blocked, 1);
+        let d_obs = st.site_deltas.iter().find(|d| d.site_id == 11).unwrap();
+        assert_eq!(d_obs.waf_observed, 1);
+        assert_eq!(st.waf_events.len(), 2);
+        assert_eq!(st.waf_events[0].rule, "sensitive_path");
+        assert_eq!(st.waf_events[0].action, "block");
+        assert_eq!(st.waf_events[1].action, "observe");
 
         mgr.shutdown().await;
         backend_task.abort();

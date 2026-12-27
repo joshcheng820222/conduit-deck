@@ -5,11 +5,11 @@ use std::str::FromStr;
 use chrono::{DateTime, NaiveDate, Utc};
 use conduit_deck_shared::models::{
     filter_displayable_interfaces, infer_country_from_text, normalize_node_country,
-    BlockedProtocol, EdgeRegion, EdgeSite, EdgeTlsCert, ForwardRule, IpStack, IxNodePair,
-    LandingProtocolDeploySpec, LandingProtocolSummary, ListenerError, LoadBalanceStrategy, Node,
-    NodeInterfaceInfo, NodeRole, NodeTcpState, Protocol, ProxyProtocolVersion, RuleGroup,
-    RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget, TcpTuningConfig, TrafficCountMode,
-    TrafficQuotaCycle,
+    BlockedProtocol, EdgeRegion, EdgeSite, EdgeTlsCert, EdgeWafConfig, EdgeWafEvent, ForwardRule,
+    IpStack, IxNodePair, LandingProtocolDeploySpec, LandingProtocolSummary, ListenerError,
+    LoadBalanceStrategy, Node, NodeInterfaceInfo, NodeRole, NodeTcpState, Protocol,
+    ProxyProtocolVersion, RuleGroup, RuleHopEndpoint, RuleHopStage, RuleMode, RuleTarget,
+    TcpTuningConfig, TrafficCountMode, TrafficQuotaCycle,
 };
 use conduit_deck_shared::protocol::{
     CreateNodeRequest, CreateRuleRequest, EdgeSiteTrafficDelta, McpSettingsView, NodeEdgeStatus,
@@ -766,11 +766,72 @@ impl Db {
                 status_2xx_total INTEGER NOT NULL DEFAULT 0,
                 status_4xx_total INTEGER NOT NULL DEFAULT 0,
                 status_5xx_total INTEGER NOT NULL DEFAULT 0,
+                waf_config_json TEXT NOT NULL DEFAULT '{}',
+                waf_blocked_total INTEGER NOT NULL DEFAULT 0,
+                waf_challenged_total INTEGER NOT NULL DEFAULT 0,
+                waf_observed_total INTEGER NOT NULL DEFAULT 0,
                 remark TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        let edge_site_cols = sqlx::query("PRAGMA table_info(edge_sites)")
+            .fetch_all(&self.pool)
+            .await?;
+        let edge_site_col_names: std::collections::HashSet<String> = edge_site_cols
+            .into_iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect();
+        for (col, ddl) in [
+            (
+                "waf_config_json",
+                "ALTER TABLE edge_sites ADD COLUMN waf_config_json TEXT NOT NULL DEFAULT '{}'",
+            ),
+            (
+                "waf_blocked_total",
+                "ALTER TABLE edge_sites ADD COLUMN waf_blocked_total INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "waf_challenged_total",
+                "ALTER TABLE edge_sites ADD COLUMN waf_challenged_total INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "waf_observed_total",
+                "ALTER TABLE edge_sites ADD COLUMN waf_observed_total INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !edge_site_col_names.contains(col) {
+                sqlx::query(ddl).execute(&self.pool).await?;
+            }
+        }
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS edge_waf_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site_id INTEGER NOT NULL REFERENCES edge_sites(id) ON DELETE CASCADE,
+                node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+                client_ip TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL DEFAULT '',
+                method TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                rule TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT '',
+                status INTEGER NOT NULL DEFAULT 0,
+                user_agent TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_edge_waf_events_site_id ON edge_waf_events(site_id, id DESC)",
         )
         .execute(&self.pool)
         .await?;
@@ -1456,6 +1517,7 @@ impl Db {
             .map(|st| {
                 let mut stripped = st.clone();
                 stripped.site_deltas.clear();
+                stripped.waf_events.clear();
                 serde_json::to_string(&stripped).unwrap_or_default()
             })
             .unwrap_or_default();
@@ -1508,6 +1570,10 @@ impl Db {
         if let Some(edge_status) = report.edge_status.as_ref() {
             if !edge_status.site_deltas.is_empty() {
                 self.record_edge_site_deltas(&edge_status.site_deltas).await?;
+            }
+            if !edge_status.waf_events.is_empty() {
+                self.insert_edge_waf_events(node_id, &edge_status.waf_events)
+                    .await?;
             }
         }
 
@@ -2427,7 +2493,8 @@ impl Db {
              enable_websocket, basic_auth_enabled, basic_auth_user, basic_auth_pass, \
              dns_sync_enabled, dns_sync_status, dns_last_error, dns_synced_ips_json, cert_id, \
              requests_total, bytes_in_total, bytes_out_total, status_2xx_total, status_4xx_total, \
-             status_5xx_total, remark, created_at, updated_at \
+             status_5xx_total, waf_config_json, waf_blocked_total, waf_challenged_total, \
+             waf_observed_total, remark, created_at, updated_at \
              FROM edge_sites ORDER BY id ASC",
         )
         .fetch_all(&self.pool)
@@ -2442,7 +2509,8 @@ impl Db {
              enable_websocket, basic_auth_enabled, basic_auth_user, basic_auth_pass, \
              dns_sync_enabled, dns_sync_status, dns_last_error, dns_synced_ips_json, cert_id, \
              requests_total, bytes_in_total, bytes_out_total, status_2xx_total, status_4xx_total, \
-             status_5xx_total, remark, created_at, updated_at \
+             status_5xx_total, waf_config_json, waf_blocked_total, waf_challenged_total, \
+             waf_observed_total, remark, created_at, updated_at \
              FROM edge_sites WHERE id = ?",
         )
         .bind(id)
@@ -2457,13 +2525,15 @@ impl Db {
         let regions_json = serde_json::to_string(&site.regions).unwrap_or_else(|_| "[]".into());
         let synced_ips_json =
             serde_json::to_string(&site.dns_synced_ips).unwrap_or_else(|_| "[]".into());
+        let waf_config_json =
+            serde_json::to_string(&site.waf_config).unwrap_or_else(|_| "{}".into());
         let res = sqlx::query(
             "INSERT INTO edge_sites (name, enabled, domains_json, regions_json, origin_url, origin_node_id, \
              origin_host_header, preserve_host, origin_insecure_tls, enable_https, force_https, \
              enable_websocket, basic_auth_enabled, basic_auth_user, basic_auth_pass, \
              dns_sync_enabled, dns_sync_status, dns_last_error, dns_synced_ips_json, cert_id, \
-             remark, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             waf_config_json, remark, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(site.name.trim())
         .bind(if site.enabled { 1i64 } else { 0i64 })
@@ -2493,6 +2563,7 @@ impl Db {
         .bind(&site.dns_last_error)
         .bind(&synced_ips_json)
         .bind(site.cert_id)
+        .bind(&waf_config_json)
         .bind(site.remark.trim())
         .bind(&now)
         .bind(&now)
@@ -2508,12 +2579,14 @@ impl Db {
         let now = Utc::now().to_rfc3339();
         let domains_json = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".into());
         let regions_json = serde_json::to_string(&site.regions).unwrap_or_else(|_| "[]".into());
+        let waf_config_json =
+            serde_json::to_string(&site.waf_config).unwrap_or_else(|_| "{}".into());
         let res = sqlx::query(
             "UPDATE edge_sites SET name = ?, enabled = ?, domains_json = ?, regions_json = ?, \
              origin_url = ?, origin_node_id = ?, origin_host_header = ?, preserve_host = ?, \
              origin_insecure_tls = ?, enable_https = ?, force_https = ?, enable_websocket = ?, \
              basic_auth_enabled = ?, basic_auth_user = ?, basic_auth_pass = ?, \
-             dns_sync_enabled = ?, cert_id = ?, remark = ?, updated_at = ? WHERE id = ?",
+             dns_sync_enabled = ?, cert_id = ?, waf_config_json = ?, remark = ?, updated_at = ? WHERE id = ?",
         )
         .bind(site.name.trim())
         .bind(if site.enabled { 1i64 } else { 0i64 })
@@ -2532,6 +2605,7 @@ impl Db {
         .bind(&site.basic_auth_pass)
         .bind(if site.dns_sync_enabled { 1i64 } else { 0i64 })
         .bind(site.cert_id)
+        .bind(&waf_config_json)
         .bind(site.remark.trim())
         .bind(&now)
         .bind(site.id)
@@ -2596,6 +2670,9 @@ impl Db {
                 && d.status_2xx == 0
                 && d.status_4xx == 0
                 && d.status_5xx == 0
+                && d.waf_blocked == 0
+                && d.waf_challenged == 0
+                && d.waf_observed == 0
             {
                 continue;
             }
@@ -2606,7 +2683,10 @@ impl Db {
                  bytes_out_total = bytes_out_total + ?, \
                  status_2xx_total = status_2xx_total + ?, \
                  status_4xx_total = status_4xx_total + ?, \
-                 status_5xx_total = status_5xx_total + ? \
+                 status_5xx_total = status_5xx_total + ?, \
+                 waf_blocked_total = waf_blocked_total + ?, \
+                 waf_challenged_total = waf_challenged_total + ?, \
+                 waf_observed_total = waf_observed_total + ? \
                  WHERE id = ?",
             )
             .bind(i64::try_from(d.requests).unwrap_or(i64::MAX))
@@ -2615,9 +2695,123 @@ impl Db {
             .bind(i64::try_from(d.status_2xx).unwrap_or(i64::MAX))
             .bind(i64::try_from(d.status_4xx).unwrap_or(i64::MAX))
             .bind(i64::try_from(d.status_5xx).unwrap_or(i64::MAX))
+            .bind(i64::try_from(d.waf_blocked).unwrap_or(i64::MAX))
+            .bind(i64::try_from(d.waf_challenged).unwrap_or(i64::MAX))
+            .bind(i64::try_from(d.waf_observed).unwrap_or(i64::MAX))
             .bind(d.site_id)
             .execute(&self.pool)
             .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn insert_edge_waf_events(
+        &self,
+        node_id: i64,
+        events: &[EdgeWafEvent],
+    ) -> Result<(), sqlx::Error> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        for ev in events.iter().take(100) {
+            let created_at = if ev.created_at.trim().is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                ev.created_at.clone()
+            };
+            let _ = sqlx::query(
+                "INSERT INTO edge_waf_events \
+                 (site_id, node_id, client_ip, host, method, path, rule, action, status, user_agent, created_at) \
+                 SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                 WHERE EXISTS (SELECT 1 FROM edge_sites WHERE id = ?)",
+            )
+            .bind(ev.site_id)
+            .bind(node_id)
+            .bind(ev.client_ip.trim())
+            .bind(ev.host.trim())
+            .bind(ev.method.trim())
+            .bind(ev.path.chars().take(512).collect::<String>())
+            .bind(ev.rule.trim())
+            .bind(ev.action.trim())
+            .bind(ev.status as i64)
+            .bind(ev.user_agent.chars().take(256).collect::<String>())
+            .bind(&created_at)
+            .bind(ev.site_id)
+            .execute(&self.pool)
+            .await?;
+        }
+        sqlx::query(
+            "DELETE FROM edge_waf_events WHERE id NOT IN (SELECT id FROM edge_waf_events ORDER BY id DESC LIMIT 1000)",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_edge_waf_events(
+        &self,
+        site_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<EdgeWafEvent>, sqlx::Error> {
+        let clamped = limit.clamp(1, 500);
+        let rows = if let Some(sid) = site_id {
+            sqlx::query(
+                "SELECT e.id, e.site_id, COALESCE(s.name, '') AS site_name, e.node_id, COALESCE(n.name, '') AS node_name, \
+                 e.client_ip, e.host, e.method, e.path, e.rule, e.action, e.status, e.user_agent, e.created_at \
+                 FROM edge_waf_events e \
+                 LEFT JOIN edge_sites s ON s.id = e.site_id \
+                 LEFT JOIN nodes n ON n.id = e.node_id \
+                 WHERE e.site_id = ? \
+                 ORDER BY e.id DESC LIMIT ?",
+            )
+            .bind(sid)
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT e.id, e.site_id, COALESCE(s.name, '') AS site_name, e.node_id, COALESCE(n.name, '') AS node_name, \
+                 e.client_ip, e.host, e.method, e.path, e.rule, e.action, e.status, e.user_agent, e.created_at \
+                 FROM edge_waf_events e \
+                 LEFT JOIN edge_sites s ON s.id = e.site_id \
+                 LEFT JOIN nodes n ON n.id = e.node_id \
+                 ORDER BY e.id DESC LIMIT ?",
+            )
+            .bind(clamped)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| EdgeWafEvent {
+                id: r.get("id"),
+                site_id: r.get("site_id"),
+                site_name: r.get("site_name"),
+                node_id: r.get("node_id"),
+                node_name: r.get("node_name"),
+                client_ip: r.get("client_ip"),
+                host: r.get("host"),
+                method: r.get("method"),
+                path: r.get("path"),
+                rule: r.get("rule"),
+                action: r.get("action"),
+                status: r.get::<i64, _>("status").clamp(0, u16::MAX as i64) as u16,
+                user_agent: r.get("user_agent"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn clear_edge_waf_events(&self, site_id: Option<i64>) -> Result<(), sqlx::Error> {
+        if let Some(sid) = site_id {
+            sqlx::query("DELETE FROM edge_waf_events WHERE site_id = ?")
+                .bind(sid)
+                .execute(&self.pool)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM edge_waf_events")
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }
@@ -2674,6 +2868,13 @@ fn row_to_edge_site(row: sqlx::sqlite::SqliteRow) -> EdgeSite {
         status_2xx_total: row.get::<i64, _>("status_2xx_total").max(0) as u64,
         status_4xx_total: row.get::<i64, _>("status_4xx_total").max(0) as u64,
         status_5xx_total: row.get::<i64, _>("status_5xx_total").max(0) as u64,
+        waf_config: {
+            let raw: String = row.get("waf_config_json");
+            serde_json::from_str::<EdgeWafConfig>(&raw).unwrap_or_default()
+        },
+        waf_blocked_total: row.get::<i64, _>("waf_blocked_total").max(0) as u64,
+        waf_challenged_total: row.get::<i64, _>("waf_challenged_total").max(0) as u64,
+        waf_observed_total: row.get::<i64, _>("waf_observed_total").max(0) as u64,
         remark: row.get("remark"),
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
@@ -3964,6 +4165,14 @@ mod tests {
                 status_2xx_total: 0,
                 status_4xx_total: 0,
                 status_5xx_total: 0,
+                waf_config: EdgeWafConfig {
+                    enabled: true,
+                    block_sensitive_paths: true,
+                    ..EdgeWafConfig::default()
+                },
+                waf_blocked_total: 0,
+                waf_challenged_total: 0,
+                waf_observed_total: 0,
                 remark: "edge test".into(),
                 created_at: String::new(),
                 updated_at: String::new(),
@@ -4006,6 +4215,25 @@ mod tests {
                     status_2xx: 40,
                     status_4xx: 2,
                     status_5xx: 0,
+                    waf_blocked: 3,
+                    waf_challenged: 1,
+                    waf_observed: 2,
+                }],
+                waf_events: vec![EdgeWafEvent {
+                    id: 0,
+                    site_id: site.id,
+                    site_name: String::new(),
+                    node_id: node.id,
+                    node_name: String::new(),
+                    client_ip: "198.51.100.7".into(),
+                    host: "app.example.com".into(),
+                    method: "GET".into(),
+                    path: "/.env".into(),
+                    rule: "sensitive_path".into(),
+                    action: "block".into(),
+                    status: 403,
+                    user_agent: "curl/8.0".into(),
+                    created_at: String::new(),
                 }],
             }),
         };
@@ -4017,6 +4245,23 @@ mod tests {
         assert_eq!(updated_site.bytes_out_total, 98000);
         assert_eq!(updated_site.status_2xx_total, 40);
         assert_eq!(updated_site.status_4xx_total, 2);
+        assert!(updated_site.waf_config.enabled);
+        assert!(updated_site.waf_config.block_sensitive_paths);
+        assert_eq!(updated_site.waf_blocked_total, 3);
+        assert_eq!(updated_site.waf_challenged_total, 1);
+        assert_eq!(updated_site.waf_observed_total, 2);
+
+        let waf_events = db.list_edge_waf_events(Some(site.id), 20).await.unwrap();
+        assert_eq!(waf_events.len(), 1);
+        assert_eq!(waf_events[0].site_name, "Demo Web");
+        assert_eq!(waf_events[0].node_name, "JP-Edge-1");
+        assert_eq!(waf_events[0].rule, "sensitive_path");
+        db.clear_edge_waf_events(Some(site.id)).await.unwrap();
+        assert!(db
+            .list_edge_waf_events(Some(site.id), 20)
+            .await
+            .unwrap()
+            .is_empty());
 
         let views = db.list_node_views().await.unwrap();
         let edge_st = views
@@ -4029,6 +4274,7 @@ mod tests {
             .unwrap();
         assert!(edge_st.running);
         assert!(edge_st.site_deltas.is_empty());
+        assert!(edge_st.waf_events.is_empty());
 
         db.update_edge_site_dns_state(site.id, "synced", "", &["203.0.113.10".into()])
             .await

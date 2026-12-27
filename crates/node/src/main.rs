@@ -1,6 +1,7 @@
 mod client;
 mod config;
 mod edge;
+mod edge_waf;
 mod forwarder;
 mod landing;
 mod metrics;
