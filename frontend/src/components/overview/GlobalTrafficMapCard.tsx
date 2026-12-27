@@ -20,6 +20,7 @@ import type {
   NodeView,
   RuleLiveRate,
 } from '../../api/types';
+import { OverlayPortal } from '../ui';
 import {
   formatBytes,
   formatRate,
@@ -1199,27 +1200,29 @@ export function GlobalTrafficMapCard({
 
       {/* Expanded Fullscreen Overlay Modal */}
       {expanded && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
-          role="dialog"
-          aria-modal="true"
-          aria-label="全网实时流量航线大图"
-        >
+        <OverlayPortal>
           <div
-            className="fixed inset-0 rd-scrim"
-            onClick={() => setExpanded(false)}
-          />
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface-solid)',
-              borderColor: 'var(--border)',
-              boxShadow: 'var(--shadow-dialog)',
-            }}
-            className="relative z-10 flex h-[88vh] w-full max-w-[1440px] flex-col overflow-hidden rounded-[var(--r-md)] border"
+            className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5"
+            role="dialog"
+            aria-modal="true"
+            aria-label="全网实时流量航线大图"
           >
-            {renderCanvasCard(true)}
+            <div
+              className="fixed inset-0 rd-scrim"
+              onClick={() => setExpanded(false)}
+            />
+            <div
+              style={{
+                backgroundColor: 'var(--bg-surface-solid)',
+                borderColor: 'var(--border)',
+                boxShadow: 'var(--shadow-dialog)',
+              }}
+              className="relative z-10 flex h-[88vh] w-full max-w-[1440px] flex-col overflow-hidden rounded-[var(--r-md)] border"
+            >
+              {renderCanvasCard(true)}
+            </div>
           </div>
-        </div>
+        </OverlayPortal>
       )}
     </>
   );

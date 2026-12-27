@@ -5,6 +5,7 @@ import '@xterm/xterm/css/xterm.css';
 import { Maximize2, Minimize2, RotateCcw, Terminal as TerminalIcon, X } from 'lucide-react';
 import { getToken } from '../api/client';
 import type { NodeView } from '../api/types';
+import { OverlayPortal } from './ui';
 
 interface TerminalModalProps {
   node: NodeView | null;
@@ -232,14 +233,15 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
         : '#fa4d56';
 
   return (
-    <div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/65 ${
-        fullscreen ? 'p-0' : 'p-3 sm:p-6'
-      }`}
-      role="dialog"
-      aria-modal="true"
-      aria-label={`节点终端 ${node.name}`}
-    >
+    <OverlayPortal>
+      <div
+        className={`fixed inset-0 z-50 flex items-center justify-center bg-black/65 ${
+          fullscreen ? 'p-0' : 'p-3 sm:p-6'
+        }`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`节点终端 ${node.name}`}
+      >
       <div
         className={`flex flex-col overflow-hidden border border-[#393939] bg-[#161616] shadow-2xl ${
           fullscreen
@@ -313,5 +315,6 @@ export function TerminalModal({ node, onClose }: TerminalModalProps) {
         />
       </div>
     </div>
+    </OverlayPortal>
   );
 }

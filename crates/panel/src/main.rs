@@ -34,6 +34,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = PanelConfig::load();
+    crate::api::init_upstream_agent_version(&cfg.downloads_dir);
     let db = Db::connect(&cfg.db_path).await?;
     let jwt_secret =
         auth::ensure_admin_initialized(&db, cfg.admin_password.as_deref()).await?;

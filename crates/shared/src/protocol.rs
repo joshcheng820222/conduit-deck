@@ -1037,6 +1037,8 @@ pub struct OverviewResponse {
     pub hop_latencies: Vec<HopLatencyReport>,
     #[serde(default)]
     pub current_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

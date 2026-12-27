@@ -59,7 +59,7 @@ import {
   pickRandomFreePort,
 } from '../utils/ruleCanvas';
 import { RuleCanvasComposer } from './RuleCanvasComposer';
-import { Badge, Drawer, StatusLed } from './ui';
+import { Badge, Drawer, OverlayPortal, StatusLed } from './ui';
 
 interface RuleDrawerProps {
   open: boolean;
@@ -1441,12 +1441,13 @@ export function RuleDrawer({
 
   if (open && editorView === 'canvas') {
     return (
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5"
-        role="dialog"
-        aria-modal="true"
-        aria-label={editing ? `编辑规则 · ${editing.name}` : '新建转发规则'}
-      >
+      <OverlayPortal>
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-5"
+          role="dialog"
+          aria-modal="true"
+          aria-label={editing ? `编辑规则 · ${editing.name}` : '新建转发规则'}
+        >
         <div className="fixed inset-0 rd-scrim" onClick={onClose} />
         <div className="rd-dialog relative z-10 flex max-h-[93vh] w-full max-w-[1380px] flex-col overflow-hidden">
           {/* Workspace Masthead */}
@@ -1596,6 +1597,7 @@ export function RuleDrawer({
           </div>
         </div>
       </div>
+      </OverlayPortal>
     );
   }
 

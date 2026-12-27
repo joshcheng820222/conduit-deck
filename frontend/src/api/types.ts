@@ -505,6 +505,7 @@ export interface OverviewResponse {
   rule_latencies?: RuleLatencyReport[];
   hop_latencies?: HopLatencyReport[];
   current_revision?: number;
+  target_node_version?: string | null;
 }
 
 export interface RuleLiveRate {

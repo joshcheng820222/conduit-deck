@@ -115,6 +115,64 @@ impl LoginThrottle {
 
 const EMBEDDED_SS_RUST_SCRIPT: &str = include_str!("../../../scripts/ss-rust.sh");
 
+static UPSTREAM_AGENT_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn parse_agent_version_output(raw: &str) -> Option<String> {
+    let token = raw
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                trimmed
+                    .strip_prefix("conduit-deck-node ")
+                    .or_else(|| trimmed.strip_prefix("relay-desk-node "))
+                    .or(Some(trimmed))
+            }
+        })?
+        .trim();
+    let cleaned = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token)
+        .trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+pub fn init_upstream_agent_version(downloads_dir: &std::path::Path) {
+    let detected = ["conduit-deck-node-linux-amd64", "relay-desk-node-linux-amd64"]
+        .into_iter()
+        .find_map(|name| {
+            let bin = downloads_dir.join(name);
+            if !bin.is_file() {
+                return None;
+            }
+            let out = std::process::Command::new(&bin)
+                .arg("--version")
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            parse_agent_version_output(&text)
+        })
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let _ = UPSTREAM_AGENT_VERSION.set(detected);
+}
+
+pub fn upstream_agent_version() -> String {
+    UPSTREAM_AGENT_VERSION
+        .get()
+        .cloned()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string())
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Db,
@@ -1167,6 +1225,7 @@ pub(crate) async fn build_overview_response(state: &AppState) -> Result<Overview
         rule_latencies,
         hop_latencies,
         current_revision: state.current_revision(),
+        target_node_version: Some(upstream_agent_version()),
     })
 }
 
@@ -9076,5 +9135,22 @@ mod tests {
             .unwrap();
         let cfg_after = state.build_node_config(jp_view.node.id).await.unwrap();
         assert!(cfg_after.edge.unwrap().routes.is_empty());
+    }
+
+    #[test]
+    fn parse_agent_version_output_extracts_clean_semver() {
+        assert_eq!(
+            parse_agent_version_output("conduit-deck-node 1.9.0\n"),
+            Some("1.9.0".to_string())
+        );
+        assert_eq!(
+            parse_agent_version_output("relay-desk-node v1.8.2\n"),
+            Some("1.8.2".to_string())
+        );
+        assert_eq!(
+            parse_agent_version_output("v2.0.0"),
+            Some("2.0.0".to_string())
+        );
+        assert_eq!(parse_agent_version_output("   \n  "), None);
     }
 }

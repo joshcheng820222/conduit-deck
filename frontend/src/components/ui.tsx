@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, Check, CheckCircle2, Copy, X } from 'lucide-react';
 import type { HealthLevel } from '../api/types';
+
+export function OverlayPortal({ children }: { children: React.ReactNode }) {
+  if (typeof document === 'undefined') return <>{children}</>;
+  return createPortal(children, document.body);
+}
 
 export type BadgeTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'err' | 'info';
 
@@ -229,57 +235,59 @@ export function Drawer({
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end"
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-    >
-      <div className="fixed inset-0 rd-scrim" onClick={onClose} />
-      <div className="rd-drawer rd-drawer-enter relative z-10 flex h-full w-full max-w-xl flex-col">
-        {/* Drawer masthead */}
-        <div className="relative flex items-start justify-between gap-4 px-6 pb-4 pt-5">
-          <div className="min-w-0">
-            <div className="rd-kicker mb-1.5 text-[9.5px]">
-              <span className="rd-led is-accent" style={{ width: 5, height: 5 }} />
-              Module
+    <OverlayPortal>
+      <div
+        className="fixed inset-0 z-50 flex justify-end"
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+      >
+        <div className="fixed inset-0 rd-scrim" onClick={onClose} />
+        <div className="rd-drawer rd-drawer-enter relative z-10 flex h-full w-full max-w-xl flex-col">
+          {/* Drawer masthead */}
+          <div className="relative flex items-start justify-between gap-4 px-6 pb-4 pt-5">
+            <div className="min-w-0">
+              <div className="rd-kicker mb-1.5 text-[9.5px]">
+                <span className="rd-led is-accent" style={{ width: 5, height: 5 }} />
+                Module
+              </div>
+              <h2 className="truncate text-[17px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+                {title}
+              </h2>
+              {subtitle && (
+                <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                  {subtitle}
+                </p>
+              )}
             </div>
-            <h2 className="truncate text-[17px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
-              {title}
-            </h2>
-            {subtitle && (
-              <p className="mt-1 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                {subtitle}
-              </p>
-            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭抽屉"
+              title="关闭 (Esc)"
+              className="rd-btn-icon -mr-1.5 -mt-0.5"
+            >
+              <X className="h-4 w-4" strokeWidth={1.75} />
+            </button>
+            <div className="rd-hairline absolute inset-x-0 bottom-0" />
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭抽屉"
-            title="关闭 (Esc)"
-            className="rd-btn-icon -mr-1.5 -mt-0.5"
-          >
-            <X className="h-4 w-4" strokeWidth={1.75} />
-          </button>
-          <div className="rd-hairline absolute inset-x-0 bottom-0" />
+
+          <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
+
+          {footer && (
+            <div
+              style={{
+                borderColor: 'var(--border)',
+                background: 'color-mix(in srgb, var(--bg-surface-solid) 94%, var(--bg-canvas))',
+              }}
+              className="flex items-center justify-end gap-2.5 border-t px-6 py-3.5"
+            >
+              {footer}
+            </div>
+          )}
         </div>
-
-        <div className="flex-1 overflow-y-auto px-6 py-5">{children}</div>
-
-        {footer && (
-          <div
-            style={{
-              borderColor: 'var(--border)',
-              background: 'color-mix(in srgb, var(--bg-surface-solid) 94%, var(--bg-canvas))',
-            }}
-            className="flex items-center justify-end gap-2.5 border-t px-6 py-3.5"
-          >
-            {footer}
-          </div>
-        )}
       </div>
-    </div>
+    </OverlayPortal>
   );
 }
 
@@ -314,55 +322,57 @@ export function ConfirmDialog({
   if (!open) return null;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="alertdialog"
-      aria-modal="true"
-      aria-label={title}
-    >
-      <div className="fixed inset-0 rd-scrim" onClick={onCancel} />
-      <div className="rd-dialog relative z-10 w-full max-w-md overflow-hidden">
-        <div className="flex gap-4 p-5">
+    <OverlayPortal>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="alertdialog"
+        aria-modal="true"
+        aria-label={title}
+      >
+        <div className="fixed inset-0 rd-scrim" onClick={onCancel} />
+        <div className="rd-dialog relative z-10 w-full max-w-md overflow-hidden">
+          <div className="flex gap-4 p-5">
+            <div
+              style={{
+                color: danger ? 'var(--err)' : 'var(--accent-text)',
+              }}
+              className="rd-well flex h-10 w-10 shrink-0 items-center justify-center"
+            >
+              <AlertTriangle className="h-[18px] w-[18px]" strokeWidth={1.75} />
+            </div>
+            <div className="min-w-0 pt-0.5">
+              <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+                {title}
+              </h3>
+              <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                {description}
+              </p>
+            </div>
+          </div>
           <div
-            style={{
-              color: danger ? 'var(--err)' : 'var(--accent-text)',
-            }}
-            className="rd-well flex h-10 w-10 shrink-0 items-center justify-center"
+            style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-muted)' }}
+            className="flex justify-end gap-2.5 border-t px-5 py-3"
           >
-            <AlertTriangle className="h-[18px] w-[18px]" strokeWidth={1.75} />
+            <button
+              type="button"
+              className="rd-btn-secondary"
+              onClick={onCancel}
+              disabled={busy}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className={danger ? 'rd-btn-danger' : 'rd-btn-primary'}
+              onClick={onConfirm}
+              disabled={busy}
+            >
+              {busy ? '处理中...' : confirmLabel}
+            </button>
           </div>
-          <div className="min-w-0 pt-0.5">
-            <h3 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
-              {title}
-            </h3>
-            <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
-              {description}
-            </p>
-          </div>
-        </div>
-        <div
-          style={{ borderColor: 'var(--border-hairline)', backgroundColor: 'var(--bg-muted)' }}
-          className="flex justify-end gap-2.5 border-t px-5 py-3"
-        >
-          <button
-            type="button"
-            className="rd-btn-secondary"
-            onClick={onCancel}
-            disabled={busy}
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            className={danger ? 'rd-btn-danger' : 'rd-btn-primary'}
-            onClick={onConfirm}
-            disabled={busy}
-          >
-            {busy ? '处理中...' : confirmLabel}
-          </button>
         </div>
       </div>
-    </div>
+    </OverlayPortal>
   );
 }
 
@@ -492,43 +502,45 @@ export interface ToastItem {
 export function ToastViewport({ items }: { items: ToastItem[] }) {
   if (items.length === 0) return null;
   return (
-    <div
-      className="pointer-events-none fixed bottom-5 right-5 z-[60] flex flex-col items-end gap-2"
-      role="status"
-      aria-live="polite"
-    >
-      {items.map((item) => (
-        <div
-          key={item.id}
-          style={{
-            borderColor:
-              item.tone === 'ok'
-                ? 'color-mix(in srgb, var(--ok) 30%, var(--border-strong))'
-                : 'color-mix(in srgb, var(--err) 45%, var(--border-strong))',
-          }}
-          className="rd-toast pointer-events-auto"
-        >
-          <span
+    <OverlayPortal>
+      <div
+        className="pointer-events-none fixed bottom-5 right-5 z-[60] flex flex-col items-end gap-2"
+        role="status"
+        aria-live="polite"
+      >
+        {items.map((item) => (
+          <div
+            key={item.id}
             style={{
-              color: item.tone === 'ok' ? 'var(--ok)' : 'var(--err)',
-              backgroundColor: item.tone === 'ok' ? 'var(--ok-soft)' : 'var(--err-soft)',
+              borderColor:
+                item.tone === 'ok'
+                  ? 'color-mix(in srgb, var(--ok) 30%, var(--border-strong))'
+                  : 'color-mix(in srgb, var(--err) 45%, var(--border-strong))',
             }}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--r-sm)]"
+            className="rd-toast pointer-events-auto"
           >
-            {item.tone === 'ok' ? (
-              <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2} />
-            ) : (
-              <AlertTriangle className="h-3.5 w-3.5" strokeWidth={2} />
-            )}
-          </span>
-          <span
-            style={{ color: item.tone === 'ok' ? 'var(--text-primary)' : 'var(--err-soft-fg)' }}
-            className="min-w-0 leading-snug"
-          >
-            {item.text}
-          </span>
-        </div>
-      ))}
-    </div>
+            <span
+              style={{
+                color: item.tone === 'ok' ? 'var(--ok)' : 'var(--err)',
+                backgroundColor: item.tone === 'ok' ? 'var(--ok-soft)' : 'var(--err-soft)',
+              }}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--r-sm)]"
+            >
+              {item.tone === 'ok' ? (
+                <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={2} />
+              ) : (
+                <AlertTriangle className="h-3.5 w-3.5" strokeWidth={2} />
+              )}
+            </span>
+            <span
+              style={{ color: item.tone === 'ok' ? 'var(--text-primary)' : 'var(--err-soft-fg)' }}
+              className="min-w-0 leading-snug"
+            >
+              {item.text}
+            </span>
+          </div>
+        ))}
+      </div>
+    </OverlayPortal>
   );
 }

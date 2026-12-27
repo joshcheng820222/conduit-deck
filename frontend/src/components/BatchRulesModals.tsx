@@ -18,7 +18,7 @@ import { RULE_GROUP_OPTIONS, roleLabel } from '../utils/format';
 import { countryTextFlag, resolveNodeCountry } from '../utils/country';
 import { getPairedExitIdsForEntry } from '../utils/ixPairs';
 import { MAX_EXTRA_EGRESS_STAGES } from '../utils/ruleHops';
-import { Badge, Drawer } from './ui';
+import { Badge, Drawer, OverlayPortal } from './ui';
 
 interface ParsedBatchLine {
   lineNo: number;
@@ -1021,12 +1021,13 @@ export function BatchSwitchNodesModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="批量切线换节点"
-    >
+    <OverlayPortal>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="批量切线换节点"
+      >
       <div className="fixed inset-0 rd-scrim" onClick={() => !busy && onClose()} />
       <div
         style={{
@@ -1235,6 +1236,7 @@ export function BatchSwitchNodesModal({
         </form>
       </div>
     </div>
+    </OverlayPortal>
   );
 }
 
@@ -1329,12 +1331,13 @@ export function BatchReplaceTargetsModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="批量修改目标落地地址"
-    >
+    <OverlayPortal>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="批量修改目标落地地址"
+      >
       <div className="fixed inset-0 rd-scrim" onClick={() => !busy && onClose()} />
       <div
         style={{
@@ -1495,6 +1498,7 @@ export function BatchReplaceTargetsModal({
         </form>
       </div>
     </div>
+    </OverlayPortal>
   );
 }
 
@@ -1520,12 +1524,13 @@ export function BatchDiagnoseModal({
   const okTotal = results.filter(isRuleAllOk).length;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      role="dialog"
-      aria-modal="true"
-      aria-label="批量逐跳诊断汇总"
-    >
+    <OverlayPortal>
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+        aria-label="批量逐跳诊断汇总"
+      >
       <div className="fixed inset-0 rd-scrim" onClick={() => !busy && onClose()} />
       <div
         style={{
@@ -1679,5 +1684,6 @@ export function BatchDiagnoseModal({
         </div>
       </div>
     </div>
+    </OverlayPortal>
   );
 }

@@ -36,7 +36,7 @@ import {
   splitRate,
   type RailNavGroup,
 } from './components/shell/ConsoleShell';
-import { ToastItem, ToastViewport } from './components/ui';
+import { OverlayPortal, ToastItem, ToastViewport } from './components/ui';
 import { formatMbps } from './utils/format';
 import { LoginPage } from './pages/LoginPage';
 import { EdgePage } from './pages/EdgePage';
@@ -476,19 +476,21 @@ export default function App() {
 
         {/* Mobile drawer nav */}
         {!isFullscreenFlow && mobileNavOpen && (
-          <div className="fixed inset-0 z-50 flex lg:hidden">
-            <div className="fixed inset-0 rd-scrim" onClick={() => setMobileNavOpen(false)} />
-            <aside
-              className="relative z-10 m-2 h-[calc(100%-1rem)] w-[272px] overflow-hidden rd-surface"
-              style={{
-                borderRadius: 'var(--r-xl)',
-                backgroundColor: 'var(--bg-surface-solid)',
-                animation: 'rd-fade-in 200ms ease',
-              }}
-            >
-              {rail(() => setMobileNavOpen(false))}
-            </aside>
-          </div>
+          <OverlayPortal>
+            <div className="fixed inset-0 z-50 flex lg:hidden">
+              <div className="fixed inset-0 rd-scrim" onClick={() => setMobileNavOpen(false)} />
+              <aside
+                className="relative z-10 m-2 h-[calc(100%-1rem)] w-[272px] overflow-hidden rd-surface"
+                style={{
+                  borderRadius: 'var(--r-xl)',
+                  backgroundColor: 'var(--bg-surface-solid)',
+                  animation: 'rd-fade-in 200ms ease',
+                }}
+              >
+                {rail(() => setMobileNavOpen(false))}
+              </aside>
+            </div>
+          </OverlayPortal>
         )}
 
         <div className="flex min-w-0 flex-1 flex-col">
@@ -650,6 +652,7 @@ export default function App() {
                 nodes={nodes}
                 live={liveTraffic}
                 loading={loading}
+                targetNodeVersion={overview?.target_node_version}
                 onCreate={openCreateNode}
                 onEdit={openEditNode}
                 onManageLanding={(node) => setLandingNodeId(node.id)}

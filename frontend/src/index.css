@@ -849,7 +849,7 @@ h3 {
     border: 1px solid var(--border);
     border-radius: var(--r-xl);
     box-shadow: var(--shadow-dialog);
-    animation: rd-dialog-in 260ms var(--ease-out) both;
+    animation: rd-dialog-in 260ms var(--ease-out) backwards;
   }
 
   .rd-toast {
@@ -912,7 +912,7 @@ h3 {
 }
 
 .rd-fade-up {
-  animation: rd-fade-up 420ms var(--ease-out) both;
+  animation: rd-fade-up 420ms var(--ease-out) backwards;
 }
 
 @keyframes rd-dialog-in {

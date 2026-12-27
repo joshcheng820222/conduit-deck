@@ -88,6 +88,7 @@ import {
   CopyButton,
   EmptyState,
   HealthIndicator,
+  OverlayPortal,
   PageHeader,
   StatusLed,
   TableSkeleton,
@@ -1812,12 +1813,13 @@ export function RulesPage({
       )}
 
       {diagRule && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`诊断结果 #${diagRule.id}`}
-        >
+        <OverlayPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`诊断结果 #${diagRule.id}`}
+          >
           <div
             className="fixed inset-0 rd-scrim"
             onClick={() => !diagBusy && setDiagRule(null)}
@@ -1954,6 +1956,7 @@ export function RulesPage({
             </div>
           </div>
         </div>
+        </OverlayPortal>
       )}
 
       <BatchImportDrawer
@@ -2039,12 +2042,13 @@ export function RulesPage({
             : null;
 
         return (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-label="客户端配置"
-          >
+          <OverlayPortal>
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label="客户端配置"
+            >
             <div
               className="fixed inset-0 rd-scrim"
               onClick={() => setShareRule(null)}
@@ -2224,6 +2228,7 @@ export function RulesPage({
               </div>
             </div>
           </div>
+          </OverlayPortal>
         );
       })()}
     </div>

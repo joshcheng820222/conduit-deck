@@ -1,4 +1,4 @@
-import { Fragment, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -64,6 +64,11 @@ import { CountryLabel } from '../components/CountryFlag';
 import { LANDING_PROTOCOL_META } from '../utils/landingShare';
 import { edgeRegionLabel } from '../utils/edge';
 import {
+  isAgentVersionOutdated,
+  normalizeAgentVersion,
+  resolveUpstreamAgentVersion,
+} from '../utils/agentVersion';
+import {
   TCP_BUFFER_PROFILE_OPTIONS,
   TCP_COMMON_CC_OPTIONS,
   TCP_QDISC_OPTIONS,
@@ -95,6 +100,7 @@ import {
   ConfirmDialog,
   EmptyState,
   HealthIndicator,
+  OverlayPortal,
   PageHeader,
   StatusLed,
   TableSkeleton,
@@ -104,6 +110,7 @@ interface NodesPageProps {
   nodes: NodeView[];
   live?: LiveTrafficResponse | null;
   loading: boolean;
+  targetNodeVersion?: string | null;
   onCreate: () => void;
   onEdit: (node: NodeView) => void;
   onManageLanding?: (node: NodeView) => void;
@@ -112,7 +119,6 @@ interface NodesPageProps {
   onNotify: (tone: 'ok' | 'err', text: string) => void;
 }
 
-const TARGET_NODE_VERSION = '1.9.0';
 const WS_DISCONNECTED_BADGE_TOOLTIP =
   'HTTP 心跳正常，但 WebSocket 控制通道未连接；远程终端、规则诊断与一键升级暂不可用，请重启节点服务或升级至 v1.3.1+';
 const WS_DISCONNECTED_ACTION_TOOLTIP =
@@ -122,10 +128,10 @@ function isWsDisconnected(n: NodeView): boolean {
   return n.online && n.ws_connected === false;
 }
 
-function isNodeOutdated(n: NodeView): boolean {
+function isNodeOutdated(n: NodeView, upstreamVersion: string): boolean {
   return (
     !n.security_health ||
-    n.node_version !== TARGET_NODE_VERSION ||
+    isAgentVersionOutdated(n.node_version, upstreamVersion) ||
     n.traffic_quota?.source === 'forward_fallback'
   );
 }
@@ -140,6 +146,7 @@ export function NodesPage({
   nodes,
   live = null,
   loading,
+  targetNodeVersion = null,
   onCreate,
   onEdit,
   onManageLanding,
@@ -147,6 +154,7 @@ export function NodesPage({
   onChanged,
   onNotify,
 }: NodesPageProps) {
+  const upstreamVersion = resolveUpstreamAgentVersion(targetNodeVersion);
   const [query, setQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState<'all' | NodeRole>('all');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
@@ -239,18 +247,32 @@ export function NodesPage({
     [onlineNodes],
   );
   const pendingUpgradeCount = useMemo(
-    () => upgradableOnlineNodes.filter(isNodeOutdated).length,
-    [upgradableOnlineNodes],
+    () => upgradableOnlineNodes.filter((n) => isNodeOutdated(n, upstreamVersion)).length,
+    [upgradableOnlineNodes, upstreamVersion],
   );
   const batchTargets = useMemo(() => {
     return upgradableOnlineNodes.filter((n) => {
       if (batchRole !== 'all' && n.role !== batchRole) return false;
       const stack = n.ip_stack || 'ipv4';
       if (batchIpStack !== 'all' && stack !== batchIpStack) return false;
-      if (batchPendingOnly && !isNodeOutdated(n)) return false;
+      if (batchPendingOnly && !isNodeOutdated(n, upstreamVersion)) return false;
       return true;
     });
-  }, [upgradableOnlineNodes, batchRole, batchIpStack, batchPendingOnly]);
+  }, [upgradableOnlineNodes, batchRole, batchIpStack, batchPendingOnly, upstreamVersion]);
+
+  useEffect(() => {
+    if (!bbrBatchOpen && !batchOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (batchOpen && !batchRunning) {
+        setBatchOpen(false);
+      } else if (bbrBatchOpen && !bbrBatchRunning) {
+        setBbrBatchOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [bbrBatchOpen, bbrBatchRunning, batchOpen, batchRunning]);
 
   const bbrEligibleOnlineNodes = useMemo(
     () =>
@@ -364,7 +386,9 @@ export function NodesPage({
   const openBatchUpgrade = () => {
     setBatchRole(roleFilter);
     setBatchIpStack('all');
-    setBatchPendingOnly(upgradableOnlineNodes.some(isNodeOutdated));
+    setBatchPendingOnly(
+      upgradableOnlineNodes.some((n) => isNodeOutdated(n, upstreamVersion)),
+    );
     setBatchStatuses({});
     setBatchOpen(true);
   };
@@ -519,6 +543,23 @@ export function NodesPage({
         }
         title="节点管理与探针状态"
         subtitle="统一管理前置入口、IX 出口、通用节点、海外直连机与独立出口机，支持运维表格与实时探针状态卡片双视图切换"
+        actions={
+          <div className="rd-well inline-flex items-center gap-2 px-3 py-1.5 font-mono text-[11.5px]">
+            <StatusLed
+              tone={pendingUpgradeCount > 0 ? 'warn' : 'ok'}
+              className="!h-[6px] !w-[6px]"
+            />
+            <span className="text-[var(--text-secondary)]">
+              上游 Agent{' '}
+              <span className="font-semibold text-[var(--text-primary)]">
+                v{upstreamVersion}
+              </span>
+            </span>
+            <Badge tone={pendingUpgradeCount > 0 ? 'warn' : 'ok'}>
+              {pendingUpgradeCount > 0 ? `待升级 ${pendingUpgradeCount} 台` : '全部最新'}
+            </Badge>
+          </div>
+        }
       />
 
       <StickyActionBar>
@@ -642,16 +683,27 @@ export function NodesPage({
                 <button
                   type="button"
                   className="rd-btn-secondary h-8"
-                  disabled={upgradableOnlineNodes.length === 0}
+                  disabled={nodes.length === 0}
                   onClick={openBatchUpgrade}
                   title={
-                    upgradableOnlineNodes.length === 0
-                      ? '当前没有可远程升级的在线节点'
-                      : '按机器类型与 IPv4 / IPv6 / 双栈批量远程升级'
+                    nodes.length === 0
+                      ? '当前暂无节点'
+                      : `按机器类型与 IPv4 / IPv6 / 双栈批量远程升级至 v${upstreamVersion}`
                   }
                 >
                   <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
                   一键远程升级
+                  {pendingUpgradeCount > 0 && (
+                    <span
+                      style={{
+                        backgroundColor: 'var(--warn-soft)',
+                        color: 'var(--warn-soft-fg)',
+                      }}
+                      className="rounded-[var(--r-xs)] px-1.5 py-0 text-[11px] font-mono"
+                    >
+                      {pendingUpgradeCount}
+                    </span>
+                  )}
                 </button>
                 <button type="button" className="rd-btn-primary h-8" onClick={onCreate}>
                   <Plus className="h-3.5 w-3.5" strokeWidth={2} />
@@ -1065,11 +1117,33 @@ export function NodesPage({
                           tooltip="当前节点版本尚未上报内核安全遥测"
                         />
                       )}
-                      {n.node_version && (
-                        <div className="mt-0.5 font-mono text-[10.5px] text-[var(--text-muted)]">
-                          v{n.node_version}
-                        </div>
-                      )}
+                      {(() => {
+                        const cur = normalizeAgentVersion(n.node_version);
+                        const outdated = isAgentVersionOutdated(n.node_version, upstreamVersion);
+                        return (
+                          <div
+                            className="mt-1 flex items-center justify-end gap-1 font-mono text-[10.5px] whitespace-nowrap"
+                            title={
+                              outdated
+                                ? `当前 Agent: ${cur ? `v${cur}` : '未知'} · 上游版本: v${upstreamVersion}`
+                                : `当前 Agent: v${cur} · 上游版本: v${upstreamVersion}（已是最新）`
+                            }
+                          >
+                            {outdated ? (
+                              <span style={{ color: 'var(--warn-soft-fg)' }}>
+                                当前 {cur ? `v${cur}` : '未知'} → 上游 v{upstreamVersion}
+                              </span>
+                            ) : (
+                              <>
+                                <span className="text-[var(--text-muted)]">当前 v{cur}</span>
+                                <Badge tone="ok" className="!h-[16px] !px-1 !text-[9.5px]">
+                                  最新
+                                </Badge>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   </div>
 
@@ -1643,11 +1717,33 @@ export function NodesPage({
                           </Badge>
                         )}
                       </div>
-                      {n.node_version && (
-                        <div className="mt-1 font-mono text-[11px] text-[var(--text-muted)]">
-                          v{n.node_version}
-                        </div>
-                      )}
+                      {(() => {
+                        const cur = normalizeAgentVersion(n.node_version);
+                        const outdated = isAgentVersionOutdated(n.node_version, upstreamVersion);
+                        return (
+                          <div
+                            className="mt-1.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px] whitespace-nowrap"
+                            title={
+                              outdated
+                                ? `当前 Agent: ${cur ? `v${cur}` : '未知'} · 上游版本: v${upstreamVersion}`
+                                : `当前 Agent: v${cur} · 上游版本: v${upstreamVersion}（已是最新）`
+                            }
+                          >
+                            {outdated ? (
+                              <span style={{ color: 'var(--warn-soft-fg)' }}>
+                                当前 {cur ? `v${cur}` : '未知'} → 上游 v{upstreamVersion}
+                              </span>
+                            ) : (
+                              <>
+                                <span className="text-[var(--text-muted)]">当前 v{cur}</span>
+                                <Badge tone="ok" className="!h-[17px] !px-1.5 !text-[10px]">
+                                  最新
+                                </Badge>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
 
                     <td className="px-4 py-3 align-top font-mono text-[12px] whitespace-nowrap">
@@ -1900,12 +1996,13 @@ export function NodesPage({
       <TerminalModal node={termNode} onClose={() => setTermNodeId(null)} />
 
       {bbrBatchOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="一键批量 BBR 与 TCP 调优"
-        >
+        <OverlayPortal>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="一键批量 BBR 与 TCP 调优"
+          >
           <div
             className="fixed inset-0 rd-scrim"
             onClick={() => !bbrBatchRunning && setBbrBatchOpen(false)}
@@ -2229,37 +2326,39 @@ export function NodesPage({
             </div>
           </div>
         </div>
+        </OverlayPortal>
       )}
 
       {batchOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="一键远程升级节点"
-        >
+        <OverlayPortal>
           <div
-            className="fixed inset-0 rd-scrim"
-            onClick={() => !batchRunning && setBatchOpen(false)}
-          />
-          <div
-            style={{
-              backgroundColor: 'var(--bg-surface-solid)',
-              borderColor: 'var(--border)',
-              boxShadow: 'var(--shadow-drawer)',
-            }}
-            className="relative z-10 flex max-h-[85vh] w-full max-w-3xl flex-col rounded-[var(--r-md)] border"
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="一键远程升级节点"
           >
+            <div
+              className="fixed inset-0 rd-scrim"
+              onClick={() => !batchRunning && setBatchOpen(false)}
+            />
+            <div className="rd-dialog relative z-10 flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden">
             <div
               style={{ borderColor: 'var(--border)' }}
               className="flex items-start justify-between gap-4 border-b px-5 py-4"
             >
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
-                  一键远程升级节点
-                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
+                    一键远程升级节点
+                  </h2>
+                  <Badge tone="accent" className="font-mono">
+                    上游 Agent v{upstreamVersion}
+                  </Badge>
+                </div>
                 <p className="mt-0.5 text-[12.5px] text-[var(--text-secondary)]">
-                  按机器类型与 IP 协议栈筛选在线节点，通过独立 systemd 任务原地更新并自动重启（已启用 DISABLE_TERMINAL 的节点会自动跳过）
+                  按机器类型与 IP 协议栈筛选在线节点，通过独立 systemd 任务原地更新至{' '}
+                  <code className="font-mono">v{upstreamVersion}</code>{' '}
+                  并自动重启（已启用 DISABLE_TERMINAL 的节点会自动跳过）
                 </p>
               </div>
               <button
@@ -2374,7 +2473,7 @@ export function NodesPage({
                   className="h-3.5 w-3.5 rounded-[var(--r-xs)] accent-[var(--accent)]"
                 />
                 <span>
-                  仅升级低于最新版本的节点（待升至 v{TARGET_NODE_VERSION}：{pendingUpgradeCount} 台）
+                  仅升级低于最新版本的节点（待升至 v{upstreamVersion}：{pendingUpgradeCount} 台）
                 </span>
               </label>
 
@@ -2421,6 +2520,22 @@ export function NodesPage({
                               {stackLabel}
                             </Badge>
                             {n.is_po_intranet && <Badge tone="warn">PO 代理</Badge>}
+                            {(() => {
+                              const cur = normalizeAgentVersion(n.node_version);
+                              const outdated = isAgentVersionOutdated(
+                                n.node_version,
+                                upstreamVersion,
+                              );
+                              return outdated ? (
+                                <Badge tone="warn" className="font-mono">
+                                  {cur ? `v${cur}` : '未知'} → v{upstreamVersion}
+                                </Badge>
+                              ) : (
+                                <Badge tone="ok" className="font-mono">
+                                  v{cur} · 已最新
+                                </Badge>
+                              );
+                            })()}
                             <span className="font-mono text-[11px] text-[var(--text-muted)]">
                               {serviceName}
                             </span>
@@ -2485,6 +2600,7 @@ export function NodesPage({
             </div>
           </div>
         </div>
+        </OverlayPortal>
       )}
 
       <ConfirmDialog
