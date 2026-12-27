@@ -431,6 +431,9 @@ export function EdgeSiteDrawer({
               </label>
             </div>
           </div>
+          <div className="text-[11px] text-[var(--text-muted)]">
+            当源站为 https://IP:443（如 1Panel / Nginx / Caddy）时，开启「透传访客 Host 头」或填写「回源 Host 头」会自动将该域名作为上游 TLS SNI 发送。
+          </div>
         </div>
 
         <div className="rounded-[var(--r-md)] border border-[var(--border)] bg-[var(--bg-well)] p-3.5 space-y-3">

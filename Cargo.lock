@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-deck-node"
-version = "1.10.0"
+version = "1.10.1"
 dependencies = [
  "bytes",
  "conduit-deck-shared",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-deck-panel"
-version = "1.10.0"
+version = "1.10.1"
 dependencies = [
  "axum",
  "bcrypt",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "conduit-deck-shared"
-version = "1.10.0"
+version = "1.10.1"
 dependencies = [
  "serde",
  "serde_json",

@@ -10,6 +10,7 @@ use bytes::{Buf, Bytes};
 use conduit_deck_shared::protocol::{
     EdgeSiteTrafficDelta, NodeEdgeCertBundle, NodeEdgeConfig, NodeEdgeRoute, NodeEdgeStatus,
 };
+use dashmap::DashMap;
 use http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, LOCATION, PROXY_AUTHENTICATE,
     PROXY_AUTHORIZATION, RETRY_AFTER, SET_COOKIE, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
@@ -20,7 +21,7 @@ use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
-use hyper_rustls::HttpsConnector;
+use hyper_rustls::{FixedServerNameResolver, HttpsConnector};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -45,6 +46,7 @@ type ProxyClient = Client<HttpsConnector<HttpConnector>, ProxyBody>;
 const HEADER_X_FORWARDED_FOR: &str = "x-forwarded-for";
 const HEADER_X_REAL_IP: &str = "x-real-ip";
 const HEADER_X_FORWARDED_PROTO: &str = "x-forwarded-proto";
+const MAX_SNI_CLIENTS: usize = 256;
 
 #[derive(Default)]
 struct CertStore {
@@ -385,7 +387,37 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 }
 
-fn build_proxy_client(insecure_tls: bool, http2: bool) -> ProxyClient {
+fn resolve_origin_sni_override(
+    upstream_uri: &Uri,
+    origin_host_header: &str,
+    preserve_host: bool,
+    raw_host: &str,
+) -> Option<String> {
+    if upstream_uri.scheme_str() != Some("https") {
+        return None;
+    }
+    let uri_host = normalize_host(upstream_uri.host().unwrap_or(""));
+    let cand = if !origin_host_header.trim().is_empty() {
+        normalize_host(origin_host_header)
+    } else if preserve_host && !raw_host.is_empty() {
+        normalize_host(raw_host)
+    } else {
+        return None;
+    };
+    if cand.is_empty() || cand == uri_host {
+        return None;
+    }
+    match ServerName::try_from(cand.clone()) {
+        Ok(ServerName::DnsName(_)) => Some(cand),
+        _ => None,
+    }
+}
+
+fn build_proxy_client(
+    insecure_tls: bool,
+    http2: bool,
+    sni_override: Option<ServerName<'static>>,
+) -> ProxyClient {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls_cfg = if insecure_tls {
         ClientConfig::builder_with_provider(Arc::clone(&provider))
@@ -409,10 +441,13 @@ fn build_proxy_client(insecure_tls: bool, http2: bool) -> ProxyClient {
     http.set_nodelay(true);
     http.set_connect_timeout(Some(Duration::from_secs(10)));
 
-    let builder = hyper_rustls::HttpsConnectorBuilder::new()
+    let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_cfg)
-        .https_or_http()
-        .enable_http1();
+        .https_or_http();
+    if let Some(name) = sni_override {
+        builder = builder.with_server_name_resolver(FixedServerNameResolver::new(name));
+    }
+    let builder = builder.enable_http1();
     let connector = if http2 {
         builder.enable_http2().wrap_connector(http)
     } else {
@@ -434,6 +469,7 @@ struct SharedEdgeContext {
     client_insecure: ProxyClient,
     ws_client_verified: ProxyClient,
     ws_client_insecure: ProxyClient,
+    sni_clients: DashMap<(String, bool, bool), ProxyClient>,
     http_listening: AtomicBool,
     https_listening: AtomicBool,
     loaded_certs: AtomicU64,
@@ -448,14 +484,43 @@ impl SharedEdgeContext {
             metrics: EdgeMetricsStore::default(),
             waf: EdgeWafEngine::new(),
             https_port: AtomicU64::new(443),
-            client_verified: build_proxy_client(false, true),
-            client_insecure: build_proxy_client(true, true),
-            ws_client_verified: build_proxy_client(false, false),
-            ws_client_insecure: build_proxy_client(true, false),
+            client_verified: build_proxy_client(false, true, None),
+            client_insecure: build_proxy_client(true, true, None),
+            ws_client_verified: build_proxy_client(false, false, None),
+            ws_client_insecure: build_proxy_client(true, false, None),
+            sni_clients: DashMap::new(),
             http_listening: AtomicBool::new(false),
             https_listening: AtomicBool::new(false),
             loaded_certs: AtomicU64::new(0),
             last_error: RwLock::new(None),
+        }
+    }
+
+    fn client_for(
+        &self,
+        sni_override: Option<String>,
+        insecure_tls: bool,
+        http2: bool,
+    ) -> ProxyClient {
+        if let Some(host) = sni_override {
+            let key = (host.clone(), insecure_tls, http2);
+            if let Some(existing) = self.sni_clients.get(&key) {
+                return existing.clone();
+            }
+            if let Ok(server_name) = ServerName::try_from(host) {
+                let built = build_proxy_client(insecure_tls, http2, Some(server_name));
+                if self.sni_clients.len() >= MAX_SNI_CLIENTS {
+                    self.sni_clients.clear();
+                }
+                self.sni_clients.insert(key, built.clone());
+                return built;
+            }
+        }
+        match (http2, insecure_tls) {
+            (true, false) => self.client_verified.clone(),
+            (true, true) => self.client_insecure.clone(),
+            (false, false) => self.ws_client_verified.clone(),
+            (false, true) => self.ws_client_insecure.clone(),
         }
     }
 
@@ -1026,7 +1091,16 @@ async fn handle_request(
         None
     };
 
+    let sni_override = resolve_origin_sni_override(
+        &upstream_uri,
+        &route.origin_host_header,
+        route.preserve_host,
+        &raw_host,
+    );
+
+    let client_version = req.version();
     let (mut parts, body) = req.into_parts();
+    parts.version = http::Version::HTTP_11;
     parts.uri = upstream_uri;
     strip_hop_by_hop_headers(&mut parts.headers, want_ws);
 
@@ -1068,17 +1142,8 @@ async fn handle_request(
     .boxed();
     let upstream_req = Request::from_parts(parts, counting_req_body);
 
-    let client = if want_ws {
-        if route.origin_insecure_tls {
-            &ctx.ws_client_insecure
-        } else {
-            &ctx.ws_client_verified
-        }
-    } else if route.origin_insecure_tls {
-        &ctx.client_insecure
-    } else {
-        &ctx.client_verified
-    };
+    let use_h2 = !want_ws && sni_override.is_none();
+    let client = ctx.client_for(sni_override, route.origin_insecure_tls, use_h2);
 
     let upstream_resp = match client.request(upstream_req).await {
         Ok(r) => r,
@@ -1123,6 +1188,7 @@ async fn handle_request(
     }
 
     let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+    resp_parts.version = client_version;
     strip_hop_by_hop_headers(&mut resp_parts.headers, false);
     let counting_resp_body = CountingBody {
         inner: resp_body,
@@ -1403,6 +1469,251 @@ mod tests {
         assert_eq!(st.waf_events[0].rule, "sensitive_path");
         assert_eq!(st.waf_events[0].action, "block");
         assert_eq!(st.waf_events[1].action, "observe");
+
+        mgr.shutdown().await;
+        backend_task.abort();
+    }
+
+    #[test]
+    fn resolve_origin_sni_override_handles_ip_and_domain_origins() {
+        let http_uri: Uri = "http://193.227.109.112:8099/web/".parse().unwrap();
+        assert_eq!(
+            resolve_origin_sni_override(&http_uri, "emby.test", true, "emby.test"),
+            None
+        );
+
+        let https_ip: Uri = "https://193.227.109.112:443/".parse().unwrap();
+        assert_eq!(
+            resolve_origin_sni_override(&https_ip, "", true, "EmbyDesign.com:443"),
+            Some("embydesign.com".to_string())
+        );
+        assert_eq!(
+            resolve_origin_sni_override(&https_ip, "origin.custom.test", true, "visitor.test"),
+            Some("origin.custom.test".to_string())
+        );
+        assert_eq!(
+            resolve_origin_sni_override(&https_ip, "", false, "visitor.test"),
+            None
+        );
+        assert_eq!(
+            resolve_origin_sni_override(&https_ip, "193.227.109.112", true, "visitor.test"),
+            None
+        );
+
+        let https_dom: Uri = "https://emby.test:443/".parse().unwrap();
+        assert_eq!(
+            resolve_origin_sni_override(&https_dom, "emby.test", true, "emby.test"),
+            None
+        );
+        assert_eq!(
+            resolve_origin_sni_override(&https_dom, "vhost.test", true, "emby.test"),
+            Some("vhost.test".to_string())
+        );
+    }
+
+    #[derive(Debug)]
+    struct StrictSniResolver {
+        expected_sni: String,
+        cert: Arc<CertifiedKey>,
+    }
+
+    impl ResolvesServerCert for StrictSniResolver {
+        fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            let sni = client_hello
+                .server_name()
+                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase());
+            if sni.as_deref() == Some(self.expected_sni.as_str()) {
+                Some(Arc::clone(&self.cert))
+            } else {
+                None
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edge_proxy_sends_sni_override_to_https_ip_origin() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = std::env::temp_dir();
+        let tag = format!("cd_edge_sni_{}", std::process::id());
+        let cert_path = tmp.join(format!("{tag}.crt"));
+        let key_path = tmp.join(format!("{tag}.key"));
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=emby.test",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl required for TLS SNI test");
+        assert!(status.success(), "openssl cert generation failed");
+
+        let cert_pem = std::fs::read(&cert_path).unwrap();
+        let key_pem = std::fs::read(&key_path).unwrap();
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
+
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+            .map(|r| r.unwrap())
+            .collect();
+        let key_der = PrivateKeyDer::from_pem_slice(&key_pem).unwrap();
+        let signing_key = rustls::crypto::ring::sign::any_supported_type(&key_der).unwrap();
+        let certified = Arc::new(CertifiedKey::new(certs, signing_key));
+
+        let mut server_cfg = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(StrictSniResolver {
+            expected_sni: "emby.test".into(),
+            cert: certified,
+        }));
+        server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = listener.local_addr().unwrap().port();
+        let backend_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    let sni_seen = tls
+                        .get_ref()
+                        .1
+                        .server_name()
+                        .unwrap_or("")
+                        .to_string();
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let sni_seen = sni_seen.clone();
+                        async move {
+                            let host = req
+                                .headers()
+                                .get(HOST)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            let body = format!("sni={sni_seen};host={host};path={}", req.uri().path());
+                            Ok::<_, hyper::Error>(Response::new(
+                                Full::new(Bytes::from(body)).map_err(|n| match n {}).boxed(),
+                            ))
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+
+        let http_port = pick_free_port().await;
+        let https_port = pick_free_port().await;
+        let mut mgr = EdgeManager::new_with_bind_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let cfg = NodeEdgeConfig {
+            http_port,
+            https_port,
+            certs: vec![],
+            routes: vec![NodeEdgeRoute {
+                site_id: 99,
+                domains: vec!["emby.test".into()],
+                origin_url: format!("https://127.0.0.1:{backend_port}"),
+                origin_host_header: String::new(),
+                preserve_host: true,
+                origin_insecure_tls: true,
+                enable_https: false,
+                force_https: false,
+                enable_websocket: false,
+                basic_auth_header: None,
+                waf: conduit_deck_shared::models::EdgeWafConfig::default(),
+                pow_secret: String::new(),
+            }],
+        };
+        mgr.apply_config(Some(&cfg)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let resp = send_raw_http(
+            http_port,
+            "GET /ping HTTP/1.1\r\nHost: emby.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected resp: {resp}");
+        assert!(
+            resp.contains("sni=emby.test;host=emby.test;path=/ping"),
+            "unexpected body: {resp}"
+        );
+
+        mgr.shutdown().await;
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn edge_proxy_downgrades_http2_client_to_http1_origin() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (backend_port, backend_task) = spawn_mock_backend().await;
+        let http_port = pick_free_port().await;
+        let https_port = pick_free_port().await;
+
+        let mut mgr = EdgeManager::new_with_bind_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let cfg = NodeEdgeConfig {
+            http_port,
+            https_port,
+            certs: vec![],
+            routes: vec![NodeEdgeRoute {
+                site_id: 100,
+                domains: vec!["h2.example.test".into()],
+                origin_url: format!("http://127.0.0.1:{backend_port}"),
+                origin_host_header: String::new(),
+                preserve_host: true,
+                origin_insecure_tls: false,
+                enable_https: false,
+                force_https: false,
+                enable_websocket: false,
+                basic_auth_header: None,
+                waf: conduit_deck_shared::models::EdgeWafConfig::default(),
+                pow_secret: String::new(),
+            }],
+        };
+        mgr.apply_config(Some(&cfg)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let h2_client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new())
+                .http2_only(true)
+                .build(HttpConnector::new());
+        let req = Request::builder()
+            .version(http::Version::HTTP_2)
+            .uri(format!("http://127.0.0.1:{http_port}/h2check"))
+            .header(HOST, "h2.example.test")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = h2_client.request(req).await.expect("h2 request succeeded");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("host=h2.example.test;xff=127.0.0.1;path=/h2check"),
+            "unexpected body: {text}"
+        );
 
         mgr.shutdown().await;
         backend_task.abort();
