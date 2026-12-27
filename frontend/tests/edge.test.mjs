@@ -17,14 +17,15 @@ const { outputText } = ts.transpileModule(tsCode, {
 const modUrl = `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`;
 const edge = await import(modUrl);
 
-test('inferEdgeRegionFromCountry maps known countries to 4 fixed regions', () => {
+test('inferEdgeRegionFromCountry maps known countries to 5 fixed regions', () => {
   assert.equal(edge.inferEdgeRegionFromCountry('JP'), 'jp');
   assert.equal(edge.inferEdgeRegionFromCountry('hk'), 'hk');
   assert.equal(edge.inferEdgeRegionFromCountry('US'), 'us');
   assert.equal(edge.inferEdgeRegionFromCountry('CA'), 'us');
   assert.equal(edge.inferEdgeRegionFromCountry('DE'), 'eu');
   assert.equal(edge.inferEdgeRegionFromCountry('GB'), 'eu');
-  assert.equal(edge.inferEdgeRegionFromCountry('SG'), null);
+  assert.equal(edge.inferEdgeRegionFromCountry('SG'), 'sg');
+  assert.equal(edge.inferEdgeRegionFromCountry('KR'), null);
   assert.equal(edge.inferEdgeRegionFromCountry(''), null);
 });
 

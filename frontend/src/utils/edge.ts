@@ -10,6 +10,7 @@ export interface EdgeRegionMeta {
 export const EDGE_REGIONS: EdgeRegionMeta[] = [
   { value: 'jp', label: '日本', code: 'JP', countries: ['JP'] },
   { value: 'hk', label: '香港', code: 'HK', countries: ['HK'] },
+  { value: 'sg', label: '新加坡', code: 'SG', countries: ['SG'] },
   { value: 'us', label: '美国', code: 'US', countries: ['US', 'CA'] },
   {
     value: 'eu',

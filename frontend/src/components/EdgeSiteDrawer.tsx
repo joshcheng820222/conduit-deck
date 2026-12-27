@@ -329,7 +329,7 @@ export function EdgeSiteDrawer({
           <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
             部署边缘区域
           </label>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             {EDGE_REGIONS.map((r) => {
               const active = regions.includes(r.value);
               const count = nodes.filter(

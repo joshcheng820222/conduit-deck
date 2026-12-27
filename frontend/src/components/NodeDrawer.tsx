@@ -529,7 +529,7 @@ export function NodeDrawer({
       : edgeRegion;
     if (edgeEnabled) {
       if (!resolvedEdgeRegion) {
-        setError('启用边缘反代节点时请选择所属区域（日本 / 香港 / 美国 / 欧洲）');
+        setError('启用边缘反代节点时请选择所属区域（日本 / 香港 / 新加坡 / 美国 / 欧洲）');
         return;
       }
       if (
@@ -1758,7 +1758,7 @@ export function NodeDrawer({
                       <div className="mb-1.5 text-[11.5px] font-medium text-[var(--text-secondary)]">
                         所属边缘区域
                       </div>
-                      <div className="grid grid-cols-4 gap-1.5">
+                      <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5">
                         {EDGE_REGIONS.map((r) => {
                           const active = edgeRegion === r.value;
                           return (

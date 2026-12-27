@@ -683,7 +683,7 @@ fn validate_edge_site_request(
     }
     if regions.is_empty() {
         return Err(AppError::bad_request(
-            "请至少选择一个边缘区域（日本 / 香港 / 美国 / 欧洲）",
+            "请至少选择一个边缘区域（日本 / 香港 / 新加坡 / 美国 / 欧洲）",
         ));
     }
     let origin = req.origin_url.trim();
@@ -1096,7 +1096,7 @@ async fn update_edge_node(
             .or_else(|| EdgeRegion::infer_from_country(&node.country));
         if r.is_none() {
             return Err(AppError::bad_request(
-                "启用边缘节点时必须选择所属区域（日本 / 香港 / 美国 / 欧洲）",
+                "启用边缘节点时必须选择所属区域（日本 / 香港 / 新加坡 / 美国 / 欧洲）",
             ));
         }
         if http_port == https_port {
@@ -2015,7 +2015,7 @@ async fn create_node(
         }
         if req.edge_region.is_none() {
             return Err(AppError::bad_request(
-                "启用边缘节点时必须选择所属区域（日本 / 香港 / 美国 / 欧洲）",
+                "启用边缘节点时必须选择所属区域（日本 / 香港 / 新加坡 / 美国 / 欧洲）",
             ));
         }
         if req.edge_http_port == req.edge_https_port {
@@ -2189,7 +2189,7 @@ async fn update_node(
         }
         if node.edge_region.is_none() {
             return Err(AppError::bad_request(
-                "启用边缘节点时必须选择所属区域（日本 / 香港 / 美国 / 欧洲）",
+                "启用边缘节点时必须选择所属区域（日本 / 香港 / 新加坡 / 美国 / 欧洲）",
             ));
         }
         if node.edge_http_port == node.edge_https_port {
@@ -9221,11 +9221,12 @@ mod tests {
         assert_eq!(ev_list.len(), 1);
         assert_eq!(ev_list[0].rule, "sensitive_path");
 
-        // Overview aggregates 4 regions cleanly
+        // Overview aggregates 5 regions cleanly
         let Json(overview) = edge_overview(AdminAuth, State(state.clone())).await.unwrap();
-        assert_eq!(overview.regions.len(), 4);
+        assert_eq!(overview.regions.len(), 5);
         assert_eq!(overview.regions[0].region, EdgeRegion::Jp);
         assert_eq!(overview.regions[0].total_nodes, 1);
+        assert_eq!(overview.regions[2].region, EdgeRegion::Sg);
         assert_eq!(overview.sites.len(), 1);
 
         // Updating without basic_auth_pass preserves the existing secret

@@ -382,7 +382,7 @@ export function EdgePage({
     <div className="space-y-5">
       <PageHeader
         title="边缘反代"
-        subtitle="ConduitDeck 自研 4 区域纯 Rust L7 边缘反代（日本 / 香港 / 美国 / 欧洲），TLS 证书中心化签发并热推送。"
+        subtitle="ConduitDeck 自研 5 区域纯 Rust L7 边缘反代（日本 / 香港 / 新加坡 / 美国 / 欧洲），TLS 证书中心化签发并热推送。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -417,8 +417,8 @@ export function EdgePage({
         }
       />
 
-      {/* 4 Fixed Region Cards + Global KPIs */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
+      {/* 5 Fixed Region Cards + Global KPIs */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7">
         {EDGE_REGIONS.map((meta) => {
           const summary = overview?.regions.find((r) => r.region === meta.value);
           const total = summary?.total_nodes ?? 0;
@@ -1123,7 +1123,7 @@ export function EdgePage({
                 <div className="mb-1.5 text-[12px] font-medium text-[var(--text-secondary)]">
                   所属区域
                 </div>
-                <div className="grid grid-cols-4 gap-2">
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                   {EDGE_REGIONS.map((r) => {
                     const active = nodeEdgeRegion === r.value;
                     return (

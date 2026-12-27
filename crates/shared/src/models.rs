@@ -1161,17 +1161,19 @@ fn default_reset_month() -> u8 {
 pub enum EdgeRegion {
     Jp,
     Hk,
+    Sg,
     Us,
     Eu,
 }
 
 impl EdgeRegion {
-    pub const ALL: [EdgeRegion; 4] = [Self::Jp, Self::Hk, Self::Us, Self::Eu];
+    pub const ALL: [EdgeRegion; 5] = [Self::Jp, Self::Hk, Self::Sg, Self::Us, Self::Eu];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Jp => "jp",
             Self::Hk => "hk",
+            Self::Sg => "sg",
             Self::Us => "us",
             Self::Eu => "eu",
         }
@@ -1181,6 +1183,7 @@ impl EdgeRegion {
         match s.trim().to_ascii_lowercase().as_str() {
             "jp" | "japan" | "日本" => Some(Self::Jp),
             "hk" | "hong_kong" | "hongkong" | "香港" => Some(Self::Hk),
+            "sg" | "sgp" | "singapore" | "新加坡" | "狮城" => Some(Self::Sg),
             "us" | "usa" | "america" | "美国" => Some(Self::Us),
             "eu" | "europe" | "欧洲" => Some(Self::Eu),
             _ => None,
@@ -1191,6 +1194,7 @@ impl EdgeRegion {
         match self {
             Self::Jp => "日本",
             Self::Hk => "香港",
+            Self::Sg => "新加坡",
             Self::Us => "美国",
             Self::Eu => "欧洲",
         }
@@ -1200,6 +1204,7 @@ impl EdgeRegion {
         match normalize_country_code(code).as_str() {
             "JP" => Some(Self::Jp),
             "HK" => Some(Self::Hk),
+            "SG" => Some(Self::Sg),
             "US" | "CA" => Some(Self::Us),
             "DE" | "GB" | "NL" | "FR" | "IT" | "CH" | "SE" | "PL" | "AT" => Some(Self::Eu),
             _ => None,
@@ -2729,7 +2734,9 @@ mod tests {
         assert_eq!(EdgeRegion::infer_from_country("DE"), Some(EdgeRegion::Eu));
         assert_eq!(EdgeRegion::infer_from_country("NL"), Some(EdgeRegion::Eu));
         assert_eq!(EdgeRegion::infer_from_country("CN"), None);
-        assert_eq!(EdgeRegion::infer_from_country("SG"), None);
+        assert_eq!(EdgeRegion::infer_from_country("SG"), Some(EdgeRegion::Sg));
+        assert_eq!(EdgeRegion::infer_from_country("新加坡"), Some(EdgeRegion::Sg));
+        assert_eq!(EdgeRegion::infer_from_country("KR"), None);
 
         assert_eq!(
             normalize_edge_domain(" APP.Example.COM. "),

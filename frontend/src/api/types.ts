@@ -31,7 +31,7 @@ export interface TcpTuningResult {
 }
 export type LandingProtocolKind = 'ss' | 'socks' | 'snell' | 'anytls' | 'wg';
 export type LandingServiceOp = 'start' | 'stop' | 'restart';
-export type EdgeRegion = 'jp' | 'hk' | 'us' | 'eu';
+export type EdgeRegion = 'jp' | 'hk' | 'sg' | 'us' | 'eu';
 export type EdgeWafMode = 'block' | 'observe';
 
 export interface EdgeWafConfig {
