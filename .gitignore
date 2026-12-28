@@ -11,3 +11,12 @@ frontend/dist/
 .impeccable/
 .env
 .DS_Store
+
+# iOS / Xcode / SwiftPM
+ios/DerivedData/
+ios/LocalSigning.xcconfig
+ios/.build/
+ios/Packages/ConduitDeckKit/.build/
+ios/ConduitDeck.xcodeproj/xcuserdata/
+ios/ConduitDeck.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcuserstate
